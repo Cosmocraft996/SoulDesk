@@ -470,7 +470,7 @@ fn ensure_capacity(
     if [count(&keys, "usd_m"), count(&keys, "spot")]
         .into_iter()
         .zip(before)
-        .any(|(next, current)| next > 900 && next > current)
+        .any(|(next, current)| next > market::STREAM_LIMIT && next > current)
     {
         return Err("LIMIT: 新增消费者会超过对应市场的行情流上限".into());
     }
@@ -562,21 +562,48 @@ pub async fn gateway(
     args: Value,
 ) -> AppResult<Value> {
     let core = app.state::<Core>();
-    if matches!(method, "market.candles" | "market.openInterest") {
+    if matches!(
+        method,
+        "market.candles" | "market.openInterest" | "market.candleLive"
+    ) {
         let require = || {
             widgets::require_capability(&core.store, &core.sessions, window, token, "market.chart")
         };
         require()?;
+        if method == "market.candleLive" {
+            let request: crate::market_history::LiveRequest =
+                serde_json::from_value(args).map_err(err)?;
+            request.key.validate()?;
+            let feed = core.business.feed_for(&request.key.market);
+            let state = feed.state.lock().map_err(err)?;
+            if !request.release
+                && !state
+                    .catalog
+                    .iter()
+                    .any(|entry| entry.symbol == request.key.symbol)
+            {
+                return Err("DATA_UNAVAILABLE: 目录尚未确认该标的".into());
+            }
+            return core.business.charts.live(
+                &core.store.root,
+                &feed.candles,
+                token,
+                request,
+                state.generation,
+                state.status == "connected",
+            );
+        }
         let request: crate::market_history::Request = serde_json::from_value(args).map_err(err)?;
         request.key.validate()?;
         let feed = core.business.feed_for(&request.key.market);
-        if !feed
-            .state
-            .lock()
-            .map_err(err)?
-            .catalog
-            .iter()
-            .any(|entry| entry.symbol == request.key.symbol)
+        if !request.cached_only
+            && !feed
+                .state
+                .lock()
+                .map_err(err)?
+                .catalog
+                .iter()
+                .any(|entry| entry.symbol == request.key.symbol)
         {
             return Err("DATA_UNAVAILABLE: 目录尚未确认该标的".into());
         }
@@ -584,7 +611,13 @@ pub async fn gateway(
         let value = core
             .business
             .charts
-            .get(request, &config, method == "market.openInterest")
+            .get(
+                request,
+                &config,
+                method == "market.openInterest",
+                &core.store,
+                feed.source_now(),
+            )
             .await?;
         require()?;
         if feed.desired.borrow().network != config {

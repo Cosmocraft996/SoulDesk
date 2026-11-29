@@ -117,14 +117,18 @@ API Host仅接受用户专属`*.qweatherapi.com`的HTTPS默认端口，不含路
 | 清单能力 | 接口 |
 |---|---|
 | `market.read` | `market.catalog`、`market.instruments`、`watchlist.get/set`、`watchlist.getItems/setItems`、`market.subscribe/unsubscribe/poll`、`market.preferences` |
-| `market.chart` | `market.candles/openInterest`、行情详情页、`view.resizeMarket` |
+| `market.chart` | `market.candles/openInterest/candleLive`、行情详情页、`view.resizeMarket` |
 | `alerts.manage` | `alerts.list/save/delete/history/historySettings/historyClear/retry` |
 
 行情键为 `{exchange:'binance',market:'usd_m',symbol:'BTCUSDT',priceKind:'last'|'mark'}`。价格、阈值和步长均为字符串。`watchlist.set` 替换本实例有序列表，最多20项，后台持续保留Last/Mark消费者；规则是独立宿主对象，不随实例删除。
 
 现货使用 `market:'spot'`，仅支持 `priceKind:'last'`。`market.instruments` 合并两个独立目录并返回 `market`、`symbol`、`baseAsset`、`quoteAsset`、`contractType`、`status` 和 `tickSize`。`watchlist.getItems/setItems` 读写 `{market,symbol,alias?}` 的有序数组，最多20项，兼容旧有纯合约列表。订阅快照新增 `marketStatus` 和以 `market:symbol` 索引的 `marketTickers`，保留旧 `tickers` 的永续索引。新鲜报价的 `direction` 为 `-1/0/1`，首次或恢复后尚无有效前一笔时为 `null`。
 
-`market.candles/openInterest` 接收 `{key,interval,limit,endTime?}`，最多500项，返回 `{key,interval,rows}`。K 线提供开高低收、开收时间、成交量，标记价的成交量为 `null`。未平仓量仅用于 USDT 永续，最短5分钟，按交易所提供的时间点返回 `{time,value}`。请求经宿主网络配置读取固定币安公开接口，共用短期缓存和并发控制。历史数据仅用于展示，警报仍由实时新鲜报价驱动。
+`market.candles/openInterest` 接收 `{key,interval,limit,endTime?}`，最多500项，返回 `{key,interval,rows}`。K 线提供开高低收、开收时间、成交量，标记价的成交量为 `null`。未平仓量仅用于 USDT 永续，最短5分钟，按交易所提供的时间点返回 `{time,value}`。历史数据用于展示，警报仍由实时新鲜报价驱动。
+
+`market.candles` 可指定 `startTime` 缩小补齐区间，或指定 `cachedOnly:true` 立即读取本机已收盘 K 线。宿主用独立 SQLite 缓存已收盘数据并跨组件复用。网络请求失败且有对应缓存时，响应额外返回 `stale:true` 和 `warning`。小图可传 `background:true` 使用后台并发额度。宿主按网络出口和限流类别共享退避状态。
+
+`market.candleLive({key,interval})` 为已有成交价报价订阅的行情键刷新本会话的 K 线推送租约，返回 `{generation,connected,rows}`。每行额外提供 `closed` 收盘标志。连接代次变化时用历史接口补缺，关闭、隐藏或切换周期时发送同一参数加 `release:true`。租约 12 秒未续期会自动回收。现货和永续成交价推送使用各自行情连接的剩余容量，容量不足时可继续通过历史接口刷新图表。
 
 `market.preferences` 原子更新已声明的 `layout`、`rangeHours` 或 `maPeriods` 字段。`view.openDetails({page:'market-chart:spot:BTCUSDT'})` 或 `market-chart:usd_m:BTCUSDT` 打开该实例的独立行情详情。`view.resizeMarket({size:'small'|'medium'|'large'})` 只接受固定尺寸并按当前主组件归属保存布局。后台价格规则没有总条数上限，同一来源的规则共享相同订阅，市场连接仍受独立源流容量限制。
 

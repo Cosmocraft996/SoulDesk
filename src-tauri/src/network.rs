@@ -75,6 +75,16 @@ pub async fn http_get_bounded_headers(
     max_bytes: usize,
     headers: &[(&str, &str)],
 ) -> AppResult<Vec<u8>> {
+    http_get_bounded_observed(config, url, max_bytes, headers, |_, _| {}).await
+}
+
+pub(crate) async fn http_get_bounded_observed(
+    config: &NetworkConfig,
+    url: &str,
+    max_bytes: usize,
+    headers: &[(&str, &str)],
+    observe: impl FnOnce(reqwest::StatusCode, &reqwest::header::HeaderMap),
+) -> AppResult<Vec<u8>> {
     config.validate()?;
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -88,6 +98,7 @@ pub async fn http_get_bounded_headers(
         request = request.header(*name, *value);
     }
     let mut response = request.send().await.map_err(err)?;
+    observe(response.status(), response.headers());
     if !response.status().is_success() {
         return Err(format!(
             "DATA_UNAVAILABLE: 内容源HTTP {}",

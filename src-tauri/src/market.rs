@@ -19,6 +19,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const STREAM_LIMIT: usize = 900;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Contract {
@@ -300,6 +302,7 @@ pub struct Feed {
     pub cancel: CancellationToken,
     pub origin: Instant,
     source_clock: Mutex<Option<(u64, Instant)>>,
+    pub candles: crate::market_history::ChartStreams,
 }
 pub struct Input {
     pub observation: Observation,
@@ -433,6 +436,7 @@ impl Feed {
                 cancel: CancellationToken::new(),
                 origin: Instant::now(),
                 source_clock: Mutex::new(None),
+                candles: Default::default(),
             }),
             rx,
             tx,
@@ -534,6 +538,20 @@ impl Feed {
     pub fn reconnect(&self) {
         self.invalidate();
         self.desired.send_modify(|d| d.reconnect += 1);
+    }
+
+    fn connection_streams(&self, keys: &HashSet<MarketKey>) -> AppResult<BTreeSet<String>> {
+        let mut set = streams(keys);
+        if self.market == "spot" {
+            set.remove("!contractInfo");
+            set.remove("tradingSession");
+        }
+        let chart_slots = STREAM_LIMIT
+            .checked_sub(set.len())
+            .ok_or_else(|| format!("LIMIT: 行情订阅超过{STREAM_LIMIT}条"))?;
+        // 图表只用报价流剩余的容量，租约在有空位时会重新进入订阅集合。
+        set.extend(self.candles.streams(keys).into_iter().take(chart_slots));
+        Ok(set)
     }
 }
 pub fn streams(keys: &HashSet<MarketKey>) -> BTreeSet<String> {
@@ -663,18 +681,7 @@ async fn connection(
             .collect::<HashSet<_>>()
     };
     let mut keys = supported(&config.keys);
-    let stream_set = |keys: &HashSet<MarketKey>| {
-        let mut set = streams(keys);
-        if feed.market == "spot" {
-            set.remove("!contractInfo");
-            set.remove("tradingSession");
-        }
-        set
-    };
-    let mut active = stream_set(&keys);
-    if active.len() > 900 {
-        return Err("LIMIT: 行情订阅超过900条".into());
-    }
+    let mut active = feed.connection_streams(&keys)?;
     if active.is_empty() {
         return Err("DATA_UNAVAILABLE: 所需合约均不在可交易目录".into());
     }
@@ -703,14 +710,14 @@ async fn connection(
     heartbeat.tick().await;
     let mut controls = tokio::time::interval(Duration::from_secs(1));
     controls.tick().await;
-    let mut target = active.clone();
     let mut ack: Option<(String, Instant)> = None;
     let mut request = 0u64;
     loop {
         tokio::select! {biased;
             _=feed.cancel.cancelled()=>return Err("CANCELLED".into()),
-            changed=desired.changed()=>{changed.map_err(err)?;let next=desired.borrow_and_update().clone();if next.network!=config.network||next.reconnect!=config.reconnect||next.keys.is_empty(){return Ok(());}keys=supported(&next.keys);target=stream_set(&keys);if target.len()>900{return Err("LIMIT: 行情订阅超过900条".into());}},
+            changed=desired.changed()=>{changed.map_err(err)?;let next=desired.borrow_and_update().clone();if next.network!=config.network||next.reconnect!=config.reconnect||next.keys.is_empty(){return Ok(());}keys=supported(&next.keys);},
             _=controls.tick()=>{
+                let target=feed.connection_streams(&keys)?;
                 if ack.as_ref().is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(10)){return Err("SUBSCRIBE_TIMEOUT: 订阅确认超时".into());}
                 if ack.is_none()&&target!=active {let removed=active.difference(&target).cloned().collect::<Vec<_>>();let added=target.difference(&active).cloned().collect::<Vec<_>>();let(method,params)=if !removed.is_empty(){("UNSUBSCRIBE",removed)}else{("SUBSCRIBE",added)};request+=1;let id=format!("g{generation:x}r{request:x}");ws.send(Message::Text(json!({"method":method,"params":params,"id":id}).to_string().into())).await.map_err(err)?;ack=Some((id,Instant::now()));if method=="UNSUBSCRIBE"{for p in params{active.remove(&p);}}else{active.extend(params);}feed.state.lock().map_err(err)?.subscriptions=active.len();}
             },
@@ -726,6 +733,10 @@ async fn connection(
                     let v:Value=serde_json::from_str(&text).map_err(err)?;
                     if let Some(id)=v["id"].as_str(){if v.get("code").is_some(){return Err("SUBSCRIBE_FAILED: 交易所拒绝订阅".into());}if ack.as_ref().is_some_and(|(pending,_)|pending==id){ack=None;}continue;}
                     let mono=feed.origin.elapsed().as_millis() as u64;let source_now=source+anchor.elapsed().as_millis() as u64;
+                    if v["data"]["e"] == "kline" {
+                        feed.candles.record(&v, generation, source_now);
+                        continue;
+                    }
                     match parse_market_frame(&text,&catalog,&keys,feed.market)? {
                         Some(Parsed::Session{event,mut value})=>{value["generation"]=json!(generation);feed.state.lock().map_err(err)?.sessions.insert(event,value);},
                         Some(Parsed::ContractUpdate{symbol,status})=>{if catalog.iter().find(|c|c.symbol==symbol).is_none_or(|c|c.status!=status){return Ok(());}},
@@ -809,6 +820,42 @@ mod tests {
             .unwrap()
             .is_none());
     }
+
+    #[test]
+    fn candle_leases_yield_to_a_full_quote_connection_and_resume_with_free_slots() {
+        use crate::market_history::{History, LiveRequest};
+
+        let (feed, _, _, _) = Feed::new(NetworkConfig::Direct);
+        let key_for = |n| MarketKey::binance(&format!("CAP{n:03}USDT"), PriceKind::Last);
+        let mut keys: HashSet<_> = (0..449).map(key_for).collect();
+        let quotes = streams(&keys);
+        assert_eq!(quotes.len(), STREAM_LIMIT);
+        let history = History::default();
+        history
+            .live(
+                &std::env::temp_dir(),
+                &feed.candles,
+                "window",
+                LiveRequest {
+                    key: key_for(1),
+                    interval: "5m".into(),
+                    release: false,
+                },
+                1,
+                true,
+            )
+            .unwrap();
+        assert_eq!(feed.connection_streams(&keys).unwrap(), quotes);
+
+        assert!(keys.remove(&key_for(0)));
+        let mut quotes_with_candle = streams(&keys);
+        quotes_with_candle.insert("cap001usdt@kline_5m".into());
+        assert_eq!(feed.connection_streams(&keys).unwrap(), quotes_with_candle);
+
+        keys.insert(key_for(0));
+        assert_eq!(feed.connection_streams(&keys).unwrap(), quotes);
+    }
+
     async fn local_endpoints(burst: bool) -> (Endpoints, Vec<tokio::task::JoinHandle<()>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
