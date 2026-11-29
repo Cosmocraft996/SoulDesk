@@ -210,10 +210,14 @@ export function App() {
       setNotificationHistory({ id: event.payload });
     });
     const geometry = listen<{ effective_ratio: number }>('host:panel-geometry', e => setEffective(e.payload.effective_ratio));
-    const offPage = listen<string>('host:detail-page', e => setDetailPage(e.payload));
     const timer = setInterval(refresh, 3000);
-    return () => { clearInterval(timer); for (const item of [off, nav, notificationNav, geometry, offPage]) void item.then(fn => fn()); };
+    return () => { clearInterval(timer); for (const item of [off, nav, notificationNav, geometry]) void item.then(fn => fn()); };
   }, [refresh, edge, trial]);
+  useEffect(() => {
+    if (!isTauri() || !detail) return;
+    const off = listen<string>('host:detail-page', e => setDetailPage(e.payload), { target: `detail-${detail}` });
+    return () => { void off.then(unlisten => unlisten()); };
+  }, [detail]);
   useEffect(() => {
     if (!isTauri() || !(panel || edge)) return;
     const off = listen<EdgeVisual>('host:panel-edge', e => setEdgeVisual(e.payload));

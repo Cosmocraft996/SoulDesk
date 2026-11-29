@@ -38,7 +38,7 @@ function moduleUrl(name) {
   if (name.endsWith('.png') || name.endsWith('.svg')) return dataUrl('export default ' + JSON.stringify(new URL('../src/' + name, import.meta.url).href) + ';');
   if (name.endsWith('.json')) return dataUrl('export default ' + readFileSync(new URL('../src/' + name, import.meta.url), 'utf8') + ';');
   const source = name === 'host' ? 'export const invoke=(...args)=>globalThis.panelFixture.invoke(...args);'
-    : name === 'WidgetFrame' ? `import {useEffect,createElement} from 'react';export function WidgetFrame({instance}){useEffect(()=>{const f=globalThis.panelFixture;f.mounted.add(instance);f.mounts.push(instance);return()=>f.mounted.delete(instance);},[instance]);return createElement('div',{'data-instance':instance});}`
+    : name === 'WidgetFrame' ? `import {useEffect,createElement} from 'react';export function WidgetFrame({instance,page}){useEffect(()=>{const f=globalThis.panelFixture;f.mounted.add(instance);f.mounts.push(instance);return()=>f.mounted.delete(instance);},[instance]);return createElement('div',{'data-instance':instance,'data-page':page});}`
     : name === 'NetworkSettings' ? 'export const NetworkSettings=()=>null;'
     : name === 'UpdateSettings' ? 'export const UpdateSettings=()=>null;'
     : readFileSync(new URL(`../src/${name}${name.endsWith('.ts') ? '' : name === 'panel-layout' ? '.ts' : '.tsx'}`, import.meta.url), 'utf8');
@@ -48,7 +48,16 @@ function moduleUrl(name) {
       : specifier.endsWith('.svg') ? moduleUrl(specifier)
       : specifier.startsWith('./') ? moduleUrl(specifier.slice(2))
       : specifier === '@tauri-apps/api/core' ? dataUrl('export const isTauri=()=>true;')
-      : specifier === '@tauri-apps/api/event' ? dataUrl('export const listen=async(name,callback)=>{const listeners=globalThis.panelFixture?.listeners;if(!listeners)return()=>{};const set=listeners.get(name)??new Set();listeners.set(name,set);set.add(callback);return()=>set.delete(callback);};') : import.meta.resolve(specifier);
+      : specifier === '@tauri-apps/api/event' ? dataUrl(`
+        export const listen=async(name,callback,{target}={})=>{
+          const listeners=globalThis.panelFixture?.listeners;
+          if(!listeners)return()=>{};
+          const set=listeners.get(name)??new Set();
+          listeners.set(name,set);
+          const receive=event=>{if(!target||event.target===target)callback(event);};
+          set.add(receive);
+          return()=>set.delete(receive);
+        };`) : import.meta.resolve(specifier);
     return 'from ' + JSON.stringify(url);
   });
   const url = dataUrl(compiled); cache.set(name, url); return url;
@@ -158,6 +167,29 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
   return f;
 }
 test.after(() => dom.window.close());
+
+test('独立详情只响应投递给本实例窗口的切页事件', async () => {
+  for (const [current, other] of [['a', 'b'], ['b', 'a']]) {
+    const f = await fixture({ query: `?detail=${current}&page=quotes` });
+    const handlers = f.listeners.get('host:detail-page');
+    const page = () => document.querySelector(`[data-instance="${current}"]`).dataset.page;
+    const navigate = (id, payload) => act(async () => {
+      for (const receive of handlers) receive({ target: `detail-${id}`, payload });
+    });
+    try {
+      assert.equal(page(), 'quotes');
+      await navigate(other, 'rules');
+      assert.equal(page(), 'quotes');
+      await navigate(current, 'history');
+      assert.equal(page(), 'history');
+      await navigate(other, 'quotes');
+      assert.equal(page(), 'history');
+    } finally {
+      await f.close();
+    }
+    assert.equal(handlers.size, 0);
+  }
+});
 
 test('按组跨窗口记住两轴滚动，屏外组件滚近才加载，显式恢复可以加载提前指定的目标', async () => {
   const positions = new Map();
