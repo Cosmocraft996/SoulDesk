@@ -48,6 +48,15 @@ pub async fn http_get(
     url: &str,
     cancel: &CancellationToken,
 ) -> AppResult<String> {
+    http_get_observed(config, url, cancel, |_, _| {}).await
+}
+
+pub(crate) async fn http_get_observed(
+    config: &NetworkConfig,
+    url: &str,
+    cancel: &CancellationToken,
+    observe: impl FnOnce(reqwest::StatusCode, &reqwest::header::HeaderMap),
+) -> AppResult<String> {
     config.validate()?;
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -56,7 +65,14 @@ pub async fn http_get(
         builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(err)?);
     }
     let client = builder.build().map_err(err)?;
-    tokio::select! { biased; _=cancel.cancelled()=>Err("CANCELLED".into()), result=async { client.get(url).send().await.map_err(err)?.error_for_status().map_err(err)?.text().await.map_err(err) }=>result }
+    tokio::select! { biased;
+        _=cancel.cancelled()=>Err("CANCELLED".into()),
+        result=async {
+            let response = client.get(url).send().await.map_err(err)?;
+            observe(response.status(), response.headers());
+            response.error_for_status().map_err(err)?.text().await.map_err(err)
+        }=>result
+    }
 }
 
 /// 公开内容读取：固定上层地址，限制体积、总超时并禁止重定向。

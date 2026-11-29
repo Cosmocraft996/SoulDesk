@@ -54,6 +54,7 @@ mod launcher;
 pub mod market;
 mod market_history;
 mod market_replay;
+mod market_rest;
 mod market_runtime;
 mod media;
 pub mod network;
@@ -984,11 +985,16 @@ async fn business_settings(
 ) -> AppResult<Value> {
     let core = app.state::<Core>();
     match action.as_str() {
-        "get" => Ok(
-            json!({"config":core.store.preference("network").and_then(|v|serde_json::from_str::<Value>(&v).ok()).unwrap_or(json!({"mode":"system"})),
-                "market":core.business.feed.snapshot()?,
-                "monitorGaps":market_replay::history(&core.store)?}),
-        ),
+        "get" => {
+            let separate = core.market_role.is_desktop();
+            Ok(json!({
+                "config":core.store.preference("network").and_then(|v|serde_json::from_str::<Value>(&v).ok()).unwrap_or(json!({"mode":"system"})),
+                "markets":{"usd_m":core.business.feed.health()?,"spot":core.business.spot.health()?},
+                "separateAlertWorker":separate,
+                "alertMarkets":if separate { market_runtime::worker_health(&core.store.root) } else { None },
+                "monitorGaps":market_replay::history(&core.store)?
+            }))
+        }
         "set" => {
             let config = config.ok_or("INVALID_ARGUMENT: 缺少网络配置")?;
             let network = business::resolve_network(&config)?;

@@ -108,7 +108,7 @@ mod tests {
                 alias: "现货观察".into(),
             },
         );
-        save_watch_items(&store, "market", &items).unwrap();
+        save_watch_items(&store, "market", &items, None).unwrap();
         let read = watch_items(&store, "market").unwrap();
         assert_eq!((&*read[0].market, &*read[0].alias), ("spot", "现货观察"));
         assert_eq!(watchlist(&store, "market").unwrap(), vec!["BTCUSDT"]);
@@ -125,6 +125,68 @@ mod tests {
             persistent_keys(&store).unwrap(),
             HashSet::from([MarketKey::spot("BTCUSDT")])
         );
+    }
+
+    #[test]
+    fn watchlist_waits_for_a_background_writer_and_rejects_a_stale_list() {
+        let store = Store::open(std::env::temp_dir().join(format!(
+            "souldesk-watchlist-conflict-{}",
+            uuid::Uuid::new_v4()
+        )))
+        .unwrap();
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO widget_packages VALUES('test','{}','test','test');
+             INSERT INTO widget_instances(id,package_id,settings) VALUES('market','test','{}');
+             INSERT INTO watchlist VALUES('market','BTCUSDT',0);",
+            )
+            .unwrap();
+        let original = watch_items(&store, "market").unwrap();
+        let mut next = original.clone();
+        next.push(WatchItem::legacy("ETHUSDT"));
+        let worker = Store::open_market_worker(store.root.clone(), "watchlist-test").unwrap();
+        let (locked, acquire) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut db = worker.db.lock().unwrap();
+                let tx = db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+                tx.execute("INSERT INTO app_settings VALUES('worker-test','1')", [])
+                    .unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                tx.commit().unwrap();
+            });
+            acquire.recv().unwrap();
+            save_watch_items(&store, "market", &next, Some(&original)).unwrap();
+        });
+        let mut stale = original.clone();
+        stale[0].alias = "别名".into();
+        let error = save_watch_items(&store, "market", &stale, Some(&original)).unwrap_err();
+        assert!(error.starts_with("WATCHLIST_CONFLICT"));
+        assert_eq!(watch_items(&store, "market").unwrap(), next);
+    }
+
+    #[tokio::test]
+    async fn live_context_rechecks_a_quote_that_expired_while_waiting_for_replay() {
+        let (feed, _, tx, mut input) = market::Feed::new(NetworkConfig::Direct);
+        let now = crate::store::now_ms();
+        let key = MarketKey::binance("BTCUSDT", PriceKind::Last);
+        market::isolation_quote(&feed, &tx, &key, "100", now - 9_000, 1, Some(1))
+            .await
+            .unwrap();
+        let first = input.recv().await.unwrap();
+        assert!(current_quote_context(&feed, &first).is_some());
+        // 用后续源时钟样本推进有效期，无需等待真实网络或墙钟。
+        market::isolation_quote(&feed, &tx, &key, "99", now + 2_000, 2, Some(2))
+            .await
+            .unwrap();
+        assert!(current_quote_context(&feed, &first).is_none());
+        assert!(current_quote_context(&feed, &input.recv().await.unwrap()).is_some());
     }
     #[test]
     fn more_than_200_rules_share_spot_feed_and_keep_recovery_and_cooldown() {
@@ -334,7 +396,7 @@ pub fn resolve_network(value: &Value) -> AppResult<NetworkConfig> {
         Ok(c)
     }
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct WatchItem {
     market: String,
@@ -372,6 +434,9 @@ impl WatchItem {
 }
 fn watch_items(store: &Store, instance: &str) -> AppResult<Vec<WatchItem>> {
     let db = store.db.lock().map_err(err)?;
+    watch_items_in(&db, instance)
+}
+fn watch_items_in(db: &rusqlite::Connection, instance: &str) -> AppResult<Vec<WatchItem>> {
     let mut query = db
         .prepare("SELECT symbol FROM watchlist WHERE instance_id=?1 ORDER BY position")
         .map_err(err)?;
@@ -400,10 +465,20 @@ pub fn save_watchlist(store: &Store, instance: &str, symbols: &[String]) -> AppR
                 .unwrap_or_else(|| WatchItem::legacy(symbol))
         })
         .collect::<Vec<_>>();
-    items.extend(previous.into_iter().filter(|item| item.market == "spot"));
-    save_watch_items(store, instance, &items)
+    items.extend(
+        previous
+            .iter()
+            .filter(|item| item.market == "spot")
+            .cloned(),
+    );
+    save_watch_items(store, instance, &items, Some(&previous))
 }
-fn save_watch_items(store: &Store, instance: &str, items: &[WatchItem]) -> AppResult<()> {
+fn save_watch_items(
+    store: &Store,
+    instance: &str,
+    items: &[WatchItem],
+    expected: Option<&[WatchItem]>,
+) -> AppResult<()> {
     let distinct = items
         .iter()
         .map(|item| (&item.market, &item.symbol))
@@ -418,7 +493,9 @@ fn save_watch_items(store: &Store, instance: &str, items: &[WatchItem]) -> AppRe
         }
     }
     let mut db = store.db.lock().map_err(err)?;
-    let tx = db.transaction().map_err(err)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
     let exists: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM widget_instances WHERE id=?1)",
@@ -428,6 +505,11 @@ fn save_watch_items(store: &Store, instance: &str, items: &[WatchItem]) -> AppRe
         .map_err(err)?;
     if !exists {
         return Err("SESSION_EXPIRED: 实例已移除".into());
+    }
+    if let Some(expected) = expected {
+        if watch_items_in(&tx, instance)? != expected {
+            return Err("WATCHLIST_CONFLICT: 自选已在其他窗口更新，请确认最新列表后重试".into());
+        }
     }
     tx.execute("DELETE FROM watchlist WHERE instance_id=?1", [instance])
         .map_err(err)?;
@@ -445,6 +527,17 @@ fn save_watch_items(store: &Store, instance: &str, items: &[WatchItem]) -> AppRe
         .map_err(err)?;
     }
     tx.commit().map_err(err)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WatchItemsChange {
+    Checked {
+        #[serde(rename = "expectedItems")]
+        expected: Vec<WatchItem>,
+        items: Vec<WatchItem>,
+    },
+    Legacy(Vec<WatchItem>),
 }
 fn ensure_capacity(
     store: &Store,
@@ -709,7 +802,10 @@ pub async fn gateway(
         "watchlist.get" => Ok(json!(watchlist(&core.store, &session.instance)?)),
         "watchlist.getItems" => Ok(json!(watch_items(&core.store, &session.instance)?)),
         "watchlist.setItems" => {
-            let items: Vec<WatchItem> = serde_json::from_value(args).map_err(err)?;
+            let (items, expected) = match serde_json::from_value(args).map_err(err)? {
+                WatchItemsChange::Checked { expected, items } => (items, Some(expected)),
+                WatchItemsChange::Legacy(items) => (items, None),
+            };
             let previous = watch_items(&core.store, &session.instance)?;
             for item in &items {
                 if !previous
@@ -721,7 +817,7 @@ pub async fn gateway(
             }
             let subs = core.business.subscriptions.lock().map_err(err)?;
             ensure_capacity(&core.store, &subs, items.iter().flat_map(WatchItem::keys))?;
-            save_watch_items(&core.store, &session.instance, &items)?;
+            save_watch_items(&core.store, &session.instance, &items, expected.as_deref())?;
             Ok(json!(items))
         }
         "watchlist.set" => {
@@ -834,9 +930,11 @@ pub async fn gateway(
     result
 }
 
-pub(crate) fn market_log_status(feed: &market::Feed) -> AppResult<String> {
+pub(crate) fn market_log_status(feed: &market::Feed, role: &str) -> AppResult<String> {
     #[derive(serde::Serialize)]
     struct Status<'a> {
+        market: &'a str,
+        role: &'a str,
         error: Option<&'a str>,
         generation: u64,
         status: &'a str,
@@ -845,6 +943,8 @@ pub(crate) fn market_log_status(feed: &market::Feed) -> AppResult<String> {
 
     let state = feed.state.lock().map_err(err)?;
     serde_json::to_string(&Status {
+        market: feed.market,
+        role,
         error: state.error.as_deref(),
         generation: state.generation,
         status: &state.status,
@@ -874,7 +974,8 @@ pub fn start_feed(
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        market::run(runner, rx, tx).await;
+        let store = market_app.state::<Core>().store.clone();
+        market::run_shared(runner, rx, tx, Some(store)).await;
     });
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -909,17 +1010,10 @@ pub(crate) async fn consume_feed(
         if input.observation.generation != feed.generation.load(Ordering::SeqCst) {
             continue;
         }
-        let Some(source_now) = feed.source_now() else {
+        let Some(context) = current_quote_context(&feed, &input) else {
             continue;
         };
-        input.context.clock = crate::alerts::Clock {
-            utc_ms: crate::store::now_ms(),
-            mono_ms: feed.origin.elapsed().as_millis() as u64,
-        };
-        input.context.source_now_utc_ms = source_now;
-        if !crate::alerts::quote_fresh(&input.observation, input.context) {
-            continue;
-        }
+        input.context = context;
         if maintenance.elapsed() > std::time::Duration::from_secs(30) {
             if let Err(e) = engine.retain_rules(&store) {
                 report(&e);
@@ -957,7 +1051,10 @@ pub(crate) async fn consume_feed(
         {
             continue;
         }
-        match engine.process_live(&store, &input.observation, input.context, progress) {
+        let Some(context) = current_quote_context(&feed, &input) else {
+            continue;
+        };
+        match engine.process_live(&store, &input.observation, context, progress) {
             Ok(events) => {
                 if recovery.is_some() && save_checkpoint {
                     checkpoints.insert(key.clone(), std::time::Instant::now());
@@ -986,13 +1083,28 @@ pub(crate) async fn consume_feed(
         }
     }
 }
+
+fn current_quote_context(
+    feed: &market::Feed,
+    input: &market::Input,
+) -> Option<crate::alerts::Context> {
+    let context = crate::alerts::Context {
+        clock: crate::alerts::Clock {
+            utc_ms: crate::store::now_ms(),
+            mono_ms: feed.origin.elapsed().as_millis() as u64,
+        },
+        source_now_utc_ms: feed.source_now()?,
+        ..input.context
+    };
+    crate::alerts::quote_fresh(&input.observation, context).then_some(context)
+}
 pub fn start(app: &AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
         // 每次只检查当前订阅和连接状态，跳过休眠期间错过的刷新。
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut previous = String::new();
+        let mut previous = [String::new(), String::new()];
         let mut last_history_cleanup: Option<std::time::Instant> = None;
         let mut prune_alert_backlog = false;
         loop {
@@ -1067,14 +1179,18 @@ pub fn start(app: &AppHandle) {
             if let Err(e) = refresh() {
                 core.report(e);
             }
-            let status = market_log_status(&core.business.feed).unwrap_or_else(|_| {
-                r#"{"error":null,"generation":null,"status":null,"subscriptions":null}"#.into()
-            });
-            if previous != status {
-                if let Err(e) = core.store.log("market", &status) {
-                    core.report(e);
+            for (feed, previous) in core.business.feeds().into_iter().zip(&mut previous) {
+                let status = market_log_status(feed, "desktop");
+                match status {
+                    Ok(status) if *previous != status => {
+                        if let Err(e) = core.store.log("market", &status) {
+                            core.report(e);
+                        }
+                        *previous = status;
+                    }
+                    Err(e) => core.report(e),
+                    _ => {}
                 }
-                previous = status;
             }
             let _ = handle.emit("business:changed", ());
         }

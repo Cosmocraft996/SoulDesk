@@ -2,7 +2,8 @@
 use crate::{
     alerts::{self, MarketKey, Observation, PriceKind},
     market::Input,
-    network::{self, NetworkConfig},
+    market_rest::{self, Budget},
+    network::NetworkConfig,
     reminder_store,
     store::{err, AppResult, Store},
 };
@@ -151,7 +152,7 @@ impl Session {
                 from: None,
                 reason: "缺少可验证的重启前行情断点",
             },
-            Some(baseline) => match self.trades(&baseline, input, network).await {
+            Some(baseline) => match self.trades(store, &baseline, input, network).await {
                 Ok(trades) => Coverage::Verified { baseline, trades },
                 Err(reason) => Coverage::Gap {
                     from: Some(baseline.time.min(quote.source_utc_ms)),
@@ -164,6 +165,7 @@ impl Session {
 
     async fn trades(
         &self,
+        store: &Store,
         baseline: &Checkpoint,
         input: &Input,
         network_config: &NetworkConfig,
@@ -197,11 +199,23 @@ impl Session {
             let deadline = self.fetch_deadline()?;
             tokio::time::timeout_at(
                 deadline.into(),
-                network::http_get_bounded(network_config, url.as_str(), 512 * 1024),
+                market_rest::get(
+                    Some(store),
+                    network_config,
+                    Budget::for_market(&quote.key.market),
+                    url.as_str(),
+                    512 * 1024,
+                ),
             )
             .await
             .map_err(|_| "原行情补查超时")?
-            .map_err(|_| "本次原行情补查不可用")?
+            .map_err(|error| {
+                if error.starts_with("RATE_LIMITED") {
+                    "原行情接口处于限流冷却"
+                } else {
+                    "本次原行情补查不可用"
+                }
+            })?
         };
         verify_trades(&bytes, baseline, quote, end, count)
             .map_err(|_| "原聚合成交编号、价格或时间无法连续核实")

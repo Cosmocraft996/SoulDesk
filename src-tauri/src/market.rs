@@ -446,6 +446,14 @@ impl Feed {
     pub fn snapshot(&self) -> AppResult<Value> {
         self.snapshot_inner(None)
     }
+    pub(crate) fn health(&self) -> AppResult<Value> {
+        let state = self.state.lock().map_err(err)?;
+        Ok(json!({
+            "status":state.status,"error":state.error,"generation":state.generation,
+            "subscriptions":state.subscriptions,"received":state.received,
+            "interruptions":state.interruptions,"queueOverflows":state.queue_overflows,
+        }))
+    }
     pub fn snapshot_for(&self, keys: &HashSet<MarketKey>) -> AppResult<Value> {
         self.snapshot_inner(Some(keys))
     }
@@ -591,6 +599,15 @@ impl Default for Endpoints {
     }
 }
 pub async fn run(feed: Arc<Feed>, desired: watch::Receiver<Desired>, tx: mpsc::Sender<Input>) {
+    run_shared(feed, desired, tx, None).await;
+}
+
+pub(crate) async fn run_shared(
+    feed: Arc<Feed>,
+    desired: watch::Receiver<Desired>,
+    tx: mpsc::Sender<Input>,
+    store: Option<Arc<crate::store::Store>>,
+) {
     let endpoints = if feed.market == "spot" {
         Endpoints {
             time: "https://data-api.binance.vision/api/v3/time".into(),
@@ -600,13 +617,14 @@ pub async fn run(feed: Arc<Feed>, desired: watch::Receiver<Desired>, tx: mpsc::S
     } else {
         Endpoints::default()
     };
-    run_endpoints(feed, desired, tx, endpoints).await;
+    run_endpoints(feed, desired, tx, endpoints, store).await;
 }
 async fn run_endpoints(
     feed: Arc<Feed>,
     mut desired: watch::Receiver<Desired>,
     tx: mpsc::Sender<Input>,
     endpoints: Endpoints,
+    store: Option<Arc<crate::store::Store>>,
 ) {
     let mut attempt = 0u32;
     loop {
@@ -614,7 +632,7 @@ async fn run_endpoints(
             break;
         }
         let config = desired.borrow_and_update().clone();
-        let result = tokio::select! {biased;_=feed.cancel.cancelled()=>Err("CANCELLED".into()),result=connection(&feed, &mut desired, &config, &tx,&endpoints)=>result};
+        let result = tokio::select! {biased;_=feed.cancel.cancelled()=>Err("CANCELLED".into()),result=connection(&feed, &mut desired, &config, &tx,&endpoints,store.as_deref())=>result};
         feed.invalidate();
         if feed.cancel.is_cancelled() {
             break;
@@ -640,12 +658,16 @@ async fn connection(
     config: &Desired,
     tx: &mpsc::Sender<Input>,
     endpoints: &Endpoints,
+    store: Option<&crate::store::Store>,
 ) -> AppResult<()> {
+    use crate::market_rest::{self, Budget};
     feed.status("connecting", None);
     let cancel = feed.cancel.child_token();
     let bootstrap = async {
         let start = Instant::now();
-        let time = network::http_get(&config.network, &endpoints.time, &cancel).await?;
+        let budget = Budget::for_market(feed.market);
+        let time = market_rest::bootstrap(store, &config.network, budget, &endpoints.time, &cancel)
+            .await?;
         let server: Value = serde_json::from_str(&time).map_err(err)?;
         let source = server["serverTime"]
             .as_u64()
@@ -656,10 +678,10 @@ async fn connection(
         }
         let anchor = Instant::now();
         let source = source + latency / 2;
-        let catalog = parse_market_catalog(
-            &network::http_get(&config.network, &endpoints.catalog, &cancel).await?,
-            feed.market,
-        )?;
+        let catalog =
+            market_rest::bootstrap(store, &config.network, budget, &endpoints.catalog, &cancel)
+                .await?;
+        let catalog = parse_market_catalog(&catalog, feed.market)?;
         Ok::<_, String>((source, anchor, catalog))
     };
     let (source, anchor, catalog) = tokio::select! {biased;_=feed.cancel.cancelled()=>return Err("CANCELLED".into()),_=desired.changed()=>return Ok(()),r=bootstrap=>r?};
@@ -951,7 +973,7 @@ mod tests {
                 MarketKey::binance("ETHUSDT", PriceKind::Mark),
             ])
         });
-        let run = tokio::spawn(run_endpoints(feed.clone(), rx, tx, endpoints));
+        let run = tokio::spawn(run_endpoints(feed.clone(), rx, tx, endpoints, None));
         let first = tokio::time::timeout(Duration::from_secs(3), input.recv())
             .await
             .unwrap()
@@ -1006,7 +1028,7 @@ mod tests {
         feed.desired.send_modify(|d| {
             d.keys = HashSet::from([MarketKey::binance("BTCUSDT", PriceKind::Mark)])
         });
-        let run = tokio::spawn(run_endpoints(feed.clone(), rx, tx, endpoints));
+        let run = tokio::spawn(run_endpoints(feed.clone(), rx, tx, endpoints, None));
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if feed.state.lock().unwrap().queue_overflows > 0 {

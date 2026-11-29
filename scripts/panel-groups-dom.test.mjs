@@ -40,6 +40,7 @@ function moduleUrl(name) {
   const source = name === 'host' ? 'export const invoke=(...args)=>globalThis.panelFixture.invoke(...args);'
     : name === 'WidgetFrame' ? `import {useEffect,createElement} from 'react';export function WidgetFrame({instance,page}){useEffect(()=>{const f=globalThis.panelFixture;f.mounted.add(instance);f.mounts.push(instance);return()=>f.mounted.delete(instance);},[instance]);return createElement('div',{'data-instance':instance,'data-page':page});}`
     : name === 'NetworkSettings' ? 'export const NetworkSettings=()=>null;'
+    : name === 'ActualNetworkSettings' ? readFileSync(new URL('../src/NetworkSettings.tsx', import.meta.url), 'utf8')
     : name === 'UpdateSettings' ? 'export const UpdateSettings=()=>null;'
     : readFileSync(new URL(`../src/${name}${name.endsWith('.ts') ? '' : name === 'panel-layout' ? '.ts' : '.tsx'}`, import.meta.url), 'utf8');
   let compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX } }).outputText;
@@ -65,6 +66,7 @@ function moduleUrl(name) {
 const { App } = await import(moduleUrl('App'));
 const { PanelCanvas } = await import(moduleUrl('PanelCanvas'));
 const { WidgetSurface } = await import(moduleUrl('WidgetSurface'));
+const { NetworkSettings } = await import(moduleUrl('ActualNetworkSettings'));
 const highlighted = node => [...node.querySelectorAll('.snap-highlight.active')].map(n => n.dataset.edge).sort();
 const click = async node => { assert.ok(node, '目标按钮存在'); await act(async () => node.click()); };
 const input = async (node, value) => { await act(async () => { Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(node, value); node.dispatchEvent(new dom.window.Event('input', { bubbles: true })); }); };
@@ -72,6 +74,25 @@ const submit = async node => { await act(async () => node.dispatchEvent(new dom.
 const button = label => document.querySelector(`[aria-label="${label}"]`);
 const textButton = (scope, text) => [...scope.querySelectorAll('button')].find(node => node.textContent === text);
 const tab = name => [...document.querySelectorAll('[role="tab"]')].find(node => node.title === name);
+
+test('公开行情分别显示桌面两市和警报后台状态', async () => {
+  const connected = { status: 'connected', generation: 5, subscriptions: 3, received: 10, interruptions: 0, queueOverflows: 0 };
+  const spot = { ...connected, status: 'reconnecting', error: '现货测试中断', interruptions: 1 };
+  const data = { config: { mode: 'direct' }, markets: { spot, usd_m: connected }, separateAlertWorker: true, alertMarkets: null, monitorGaps: [] };
+  const root = createRoot(document.getElementById('root'));
+  globalThis.panelFixture = { invoke: async () => data };
+  try {
+    await act(async () => root.render(h(NetworkSettings)));
+    const panel = document.getElementById('market-network');
+    assert.match(panel.querySelector('li:first-child').textContent, /币安现货.*正在恢复/);
+    assert.match(panel.querySelector('li:nth-child(2)').textContent, /币安永续.*连接正常/);
+    assert.equal(panel.querySelector('[role="alert"]').textContent, '现货测试中断');
+    assert.equal(panel.querySelector('[role="status"]').textContent, '警报后台状态暂不可用');
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.panelFixture;
+  }
+});
 
 async function fixture({ legacy = false, active = null, locked = false, query = '?panel=1', positions = new Map(), outside, shortcutRegistered = true, appTheme } = {}) {
   dom.reconfigure({ url: `http://fixture.local/${query}` });

@@ -126,7 +126,9 @@ API Host仅接受用户专属`*.qweatherapi.com`的HTTPS默认端口，不含路
 
 `market.candles/openInterest` 接收 `{key,interval,limit,endTime?}`，最多500项，返回 `{key,interval,rows}`。K 线提供开高低收、开收时间、成交量，标记价的成交量为 `null`。未平仓量仅用于 USDT 永续，最短5分钟，按交易所提供的时间点返回 `{time,value}`。历史数据用于展示，警报仍由实时新鲜报价驱动。
 
-`market.candles` 可指定 `startTime` 缩小补齐区间，或指定 `cachedOnly:true` 立即读取本机已收盘 K 线。宿主用独立 SQLite 缓存已收盘数据并跨组件复用。网络请求失败且有对应缓存时，响应额外返回 `stale:true` 和 `warning`。小图可传 `background:true` 使用后台并发额度。宿主按网络出口和限流类别共享退避状态。
+`watchlist.setItems` 支持 `{expectedItems,items}`。将打开编辑时读到的有序列表作为 `expectedItems`，宿主在同一事务内检查列表并保存。收到 `WATCHLIST_CONFLICT` 后重新读取，保留编辑输入，请用户确认最新列表后重试。旧数组请求仍兼容。
+
+`market.candles` 可指定 `startTime` 缩小补齐区间，或指定 `cachedOnly:true` 立即读取本机已收盘 K 线。每项 `closed:true` 表示宿主在原始采样时确认该根已收盘。宿主用独立 SQLite 缓存已收盘数据并跨组件复用。网络请求失败且有对应缓存时，响应额外返回 `stale:true` 和 `warning`。小图可传 `background:true` 使用后台并发额度。宿主按网络出口和限流类别共享退避状态。
 
 `market.candleLive({key,interval})` 为已有成交价报价订阅的行情键刷新本会话的 K 线推送租约，返回 `{generation,connected,rows}`。每行额外提供 `closed` 收盘标志。连接代次变化时用历史接口补缺，关闭、隐藏或切换周期时发送同一参数加 `release:true`。租约 12 秒未续期会自动回收。现货和永续成交价推送使用各自行情连接的剩余容量，容量不足时可继续通过历史接口刷新图表。
 

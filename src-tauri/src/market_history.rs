@@ -1,7 +1,8 @@
 //! 币安公开历史行情。请求只接受已登记的标的身份和受限时间参数。
 use crate::{
     alerts::{parse_price, MarketKey, PriceKind},
-    network::{self, NetworkConfig},
+    market_rest::{self, Budget},
+    network::NetworkConfig,
     store::{err, AppResult},
 };
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -100,7 +101,6 @@ pub struct History {
     samples: Mutex<HashMap<(String, url::Url), Sample>>,
     slots: Semaphore,
     background: Semaphore,
-    limits: StdMutex<HashMap<(String, &'static str), Cooldown>>,
     disk: Arc<Disk>,
 }
 impl Default for History {
@@ -109,7 +109,6 @@ impl Default for History {
             samples: Default::default(),
             slots: Semaphore::new(8),
             background: Semaphore::new(1),
-            limits: Default::default(),
             disk: Default::default(),
         }
     }
@@ -132,7 +131,11 @@ impl History {
         } else {
             self.cached(&store.root, &args, now).await
         };
-        if args.cached_only || (args.end_time.is_some() && disk_read.complete) {
+        if args.cached_only
+            || (args.end_time.is_some()
+                && disk_read.complete
+                && (args.start_time.is_none() || disk_has_every_candle(&disk_read.rows, &args)))
+        {
             return Ok(json!({"key":args.key,"interval":args.interval,"rows":disk_read.rows}));
         }
         let fill = !interest
@@ -156,14 +159,11 @@ impl History {
         }
         let url = args.url(interest)?;
         let key = (serde_json::to_string(config).map_err(err)?, url.clone());
-        let bucket = if interest {
-            "openInterestHist"
-        } else if args.key.market == "spot" {
-            "spot"
+        let budget = if interest {
+            Budget::OpenInterest
         } else {
-            "usd_m"
+            Budget::for_market(&args.key.market)
         };
-        let limit_key = (key.0.clone(), bucket);
         let sample = {
             let mut cache = self.samples.lock().await;
             if cache.len() >= 256 && !cache.contains_key(&key) {
@@ -189,39 +189,28 @@ impl History {
             {
                 return Ok(value.clone());
             }
-            self.check_limit(&limit_key)?;
             let background = if args.background {
                 Some(self.background.acquire().await.map_err(err)?)
             } else {
                 None
             };
             let permit = self.slots.acquire().await.map_err(err)?;
-            self.check_limit(&limit_key)?;
-            let bytes = network::http_get_bounded_observed(
-                config,
-                url.as_str(),
-                512 * 1024,
-                &[],
-                |status, headers| {
-                    self.observe(&limit_key, url.path(), status, headers, store);
-                },
-            )
-            .await?;
+            let bytes =
+                market_rest::get(Some(store), config, budget, url.as_str(), 512 * 1024).await?;
             drop(permit);
             drop(background);
-            let value = parse(
+            let mut value = parse(
                 &args,
                 interest,
                 serde_json::from_slice(&bytes).map_err(err)?,
             )?;
-            if let Some(cutoff) = source_now.filter(|_| !interest) {
-                self.save_rest(
-                    &store.root,
-                    &args,
-                    value["rows"].as_array().unwrap(),
-                    cutoff.saturating_sub(5_000),
-                )
-                .await;
+            if !interest {
+                let rows = value["rows"].as_array_mut().unwrap();
+                mark_rest_candles(rows, source_now);
+                if let Some(cutoff) = source_now {
+                    self.save_rest(&store.root, &args, rows, cutoff.saturating_sub(5_000))
+                        .await;
+                }
             }
             *entry = Some((Instant::now(), value.clone()));
             Ok(value)
@@ -252,83 +241,6 @@ impl History {
         Ok(value)
     }
 
-    fn check_limit(&self, key: &(String, &'static str)) -> AppResult<()> {
-        let limits = self.limits.lock().map_err(err)?;
-        if let Some(wait) = limits
-            .get(key)
-            .and_then(|state| state.until.checked_duration_since(Instant::now()))
-        {
-            return Err(format!(
-                "RATE_LIMITED: 币安行情限流，约 {} 秒后重试",
-                wait.as_secs() + 1
-            ));
-        }
-        Ok(())
-    }
-
-    fn observe(
-        &self,
-        key: &(String, &'static str),
-        path: &str,
-        status: reqwest::StatusCode,
-        headers: &reqwest::header::HeaderMap,
-        store: &crate::store::Store,
-    ) {
-        let Ok(mut limits) = self.limits.lock() else {
-            return;
-        };
-        let now = Instant::now();
-        if !matches!(status.as_u16(), 429 | 418) {
-            if status.is_success() && limits.get(key).is_some_and(|state| now >= state.until) {
-                limits.remove(key);
-            }
-            return;
-        }
-        limits.retain(|_, state| {
-            now.saturating_duration_since(state.until) < Duration::from_secs(3600)
-        });
-        let state = limits.entry(key.clone()).or_insert(Cooldown {
-            until: now,
-            attempts: 0,
-        });
-        let retry_after = headers
-            .get("retry-after")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| {
-                value.parse::<u64>().ok().or_else(|| {
-                    chrono::DateTime::parse_from_rfc2822(value)
-                        .ok()
-                        .map(|at| (at.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
-                })
-            });
-        let was_cooling = now < state.until;
-        let fallback = if status.as_u16() == 418 {
-            120
-        } else {
-            15 << state.attempts.min(4)
-        };
-        let seconds = retry_after.unwrap_or(fallback).clamp(1, 3 * 24 * 3600);
-        if !was_cooling || retry_after.is_some() || status.as_u16() == 418 {
-            state.until = state.until.max(now + Duration::from_secs(seconds));
-        }
-        if !was_cooling {
-            state.attempts = state.attempts.saturating_add(1);
-        }
-        let wait = state.until.saturating_duration_since(now).as_secs();
-        drop(limits);
-        let weight = headers
-            .get("x-mbx-used-weight-1m")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        let _ = store.log(
-            "market_history",
-            &format!(
-                "{path} HTTP {}，冷却 {wait} 秒，本分钟已用权重 {weight:?}",
-                status.as_u16()
-            ),
-        );
-    }
-
     async fn cached(&self, root: &Path, args: &Request, now: u64) -> Cached {
         let series = args.series();
         let limit = args.limit;
@@ -345,6 +257,9 @@ impl History {
                 .collect::<Result<Vec<_>, _>>()?.into_iter()
                 .filter_map(|row| serde_json::from_str::<Value>(&row).ok()).collect::<Vec<_>>();
             rows.retain(|row| row["time"].is_u64());
+            for row in &mut rows {
+                row["closed"] = json!(true);
+            }
             if !oldest_first {
                 rows.reverse();
             }
@@ -418,6 +333,36 @@ impl History {
         let _ = live.cache.set((root.to_path_buf(), self.disk.clone()));
         live.poll(owner, request, generation, connected)
     }
+}
+
+fn mark_rest_candles(rows: &mut [Value], sampled_at: Option<u64>) {
+    let cutoff = sampled_at.map_or(0, |time| time.saturating_sub(5_000));
+    for index in 0..rows.len() {
+        let close = rows[index]["closeTime"].as_u64().unwrap();
+        let next = rows.get(index + 1).and_then(|row| row["time"].as_u64());
+        if close < cutoff || next.is_some_and(|time| time > close) {
+            rows[index]["closed"] = json!(true);
+        }
+    }
+}
+
+fn disk_has_every_candle(rows: &[Value], args: &Request) -> bool {
+    let (Some(start), Some(end)) = (args.start_time, args.end_time) else {
+        return false;
+    };
+    let step = interval_ms(&args.interval);
+    let available = (end - start) / step + 1;
+    let count = available.min(u64::from(args.limit));
+    let first = if args.key.market == "spot" {
+        start
+    } else {
+        start + (available - count) * step
+    };
+    count == rows.len() as u64
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(index, row)| row["time"].as_u64() == Some(first + index as u64 * step))
 }
 
 #[derive(Default)]
@@ -747,11 +692,6 @@ struct Cached {
     covered_rows: bool,
 }
 
-struct Cooldown {
-    until: Instant,
-    attempts: u32,
-}
-
 fn interval_ms(interval: &str) -> u64 {
     let (count, unit) = interval.split_at(interval.len() - 1);
     let minutes = match unit {
@@ -852,6 +792,36 @@ mod tests {
     }
 
     #[test]
+    fn rest_candle_finality_stays_with_the_cached_sample_across_close() {
+        let row = json!({"time":60_000,"closeTime":119_999});
+        let mut early = vec![row.clone()];
+        mark_rest_candles(&mut early, Some(119_800));
+        let cached = (Instant::now(), early.clone());
+        assert!(cached.1[0].get("closed").is_none());
+        let mut later = vec![row.clone()];
+        mark_rest_candles(&mut later, Some(125_500));
+        assert_eq!(later[0]["closed"], true);
+        assert!(cached.1[0].get("closed").is_none());
+        let mut with_successor = vec![row, json!({"time":120_000,"closeTime":179_999})];
+        mark_rest_candles(&mut with_successor, None);
+        assert_eq!(with_successor[0]["closed"], true);
+    }
+
+    #[test]
+    fn refill_checks_rows_even_when_the_disk_claims_coverage() {
+        let mut args = request(MarketKey::spot("BTCUSDT"));
+        args.interval = "1m".into();
+        args.start_time = Some(60_000);
+        args.end_time = Some(180_000);
+        args.limit = 3;
+        let head = json!({"time":60_000});
+        let missing = json!({"time":120_000});
+        let tail = json!({"time":180_000});
+        assert!(!disk_has_every_candle(&[head.clone(), tail.clone()], &args));
+        assert!(disk_has_every_candle(&[head, missing, tail], &args));
+    }
+
+    #[test]
     fn endpoints_and_payloads_keep_price_and_market_identity() {
         let mut request = request(MarketKey::spot("BTCUSDT"));
         assert_eq!(request.url(false).unwrap().path(), "/api/v3/klines");
@@ -916,20 +886,25 @@ mod tests {
         request.end_time = Some(1_499_999);
         let now = 1_560_000;
         let rows = (1..=4)
-            .map(|n| json!({"time": n * 300_000, "closeTime": (n + 1) * 300_000 - 1}))
+            .map(
+                |n| json!({"time": n * 300_000, "closeTime": (n + 1) * 300_000 - 1, "closed":true}),
+            )
             .collect::<Vec<_>>();
         history
             .save_rest(&store.root, &request, &rows[..2], now)
             .await;
 
         // 模拟补齐时网络限流，部分缓存只能作为带警告的回退数据。
-        history.observe(
-            &(serde_json::to_string(&config).unwrap(), "spot"),
+        market_rest::observe(
+            &store,
+            &serde_json::to_string(&config).unwrap(),
+            Budget::Spot,
             "/api/v3/klines",
             reqwest::StatusCode::TOO_MANY_REQUESTS,
             &Default::default(),
-            &store,
-        );
+            crate::store::now_ms(),
+        )
+        .unwrap();
         request.limit = 4;
         let partial = history
             .get(request.clone(), &config, false, &store, Some(now))
@@ -985,7 +960,10 @@ mod tests {
         }
         let history = History::default();
         let cached = history.cached(&root, &request, 1_560_000).await;
-        assert_eq!(cached.rows, rows);
+        assert_eq!(
+            cached.rows,
+            [json!({"time":300_000, "closeTime":599_999, "closed":true})]
+        );
         assert!(!cached.complete);
         assert!(!cached.covered_rows);
     }
@@ -1047,35 +1025,5 @@ mod tests {
         })
         .await
         .unwrap();
-    }
-
-    #[test]
-    fn cooldown_honors_retry_after_and_separates_open_interest_budget() {
-        let store = crate::store::Store::open(test_dir()).unwrap();
-        let history = History::default();
-        let futures = ("direct".to_owned(), "usd_m");
-        let oi = ("direct".to_owned(), "openInterestHist");
-        let other_route = ("proxy".to_owned(), "usd_m");
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("retry-after", "37".parse().unwrap());
-        headers.insert("x-mbx-used-weight-1m", "2350".parse().unwrap());
-        history.observe(
-            &futures,
-            "/fapi/v1/klines",
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
-            &headers,
-            &store,
-        );
-        assert!(history.check_limit(&futures).unwrap_err().contains("37"));
-        assert!(history.check_limit(&oi).is_ok());
-        assert!(history.check_limit(&other_route).is_ok());
-        history.observe(
-            &futures,
-            "/fapi/v1/markPriceKlines",
-            reqwest::StatusCode::OK,
-            &Default::default(),
-            &store,
-        );
-        assert!(history.check_limit(&futures).is_err());
     }
 }

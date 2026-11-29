@@ -289,6 +289,44 @@ fn source_now(root: &Path) -> Option<u64> {
     (age < 3000).then(|| clock.source_now.saturating_add(age))
 }
 
+fn publish_worker_health(root: &Path, markets: Value, sampled_at: u64) -> AppResult<()> {
+    let directory = runtime_dir(root);
+    let staged = directory.join("core-health.tmp");
+    let bytes =
+        serde_json::to_vec(&json!({"sampledAt":sampled_at,"markets":markets})).map_err(err)?;
+    fs::write(&staged, bytes).map_err(err)?;
+    fs::rename(staged, directory.join("core-health.json")).map_err(err)
+}
+
+fn worker_health_at(root: &Path, now: u64) -> Option<Value> {
+    let bytes = fs::read(runtime_dir(root).join("core-health.json")).ok()?;
+    let mut sample: Value = serde_json::from_slice(&bytes).ok()?;
+    let age = now.checked_sub(sample["sampledAt"].as_u64()?)?;
+    (age < 3000 && sample["markets"]["usd_m"].is_object() && sample["markets"]["spot"].is_object())
+        .then(|| sample["markets"].take())
+}
+
+pub(crate) fn worker_health(root: &Path) -> Option<Value> {
+    worker_health_at(root, session_uptime_ms())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_health_reports_each_market_and_expires_after_worker_stops() {
+        let root =
+            std::env::temp_dir().join(format!("souldesk-market-health-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(runtime_dir(&root)).unwrap();
+        let markets = json!({"usd_m":{"status":"connected"},"spot":{"status":"reconnecting","error":"测试中断"}});
+        publish_worker_health(&root, markets.clone(), 28_000).unwrap();
+        assert_eq!(worker_health_at(&root, 29_000), Some(markets));
+        assert_eq!(worker_health_at(&root, 31_000), None);
+        assert_eq!(worker_health_at(&root, 10_000), None);
+    }
+}
+
 pub(crate) fn run_worker(args: &[String]) -> Option<AppResult<()>> {
     (args.get(1).is_some_and(|arg| arg == WORKER_FLAG)).then(|| {
         if !(4..=5).contains(&args.len()) {
@@ -355,6 +393,7 @@ async fn run_core(store: Arc<Store>, check: bool) -> AppResult<()> {
     let mut child = None;
     let mut child_check = None;
     let mut previous_status = [String::new(), String::new()];
+    let mut last_health: Option<Instant> = None;
     let mut timer = tokio::time::interval(Duration::from_millis(300));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     if check {
@@ -441,17 +480,29 @@ async fn run_core(store: Arc<Store>, check: bool) -> AppResult<()> {
                 });
                 if config.is_ok() {
                     if let Some((desired, tx)) = channels.take() {
-                        tokio::spawn(market::run(feed.clone(), desired, tx));
+                        tokio::spawn(market::run_shared(
+                            feed.clone(),
+                            desired,
+                            tx,
+                            Some(store.clone()),
+                        ));
                     }
                 }
             }
             reconnect = next_reconnect;
         }
         for ((feed, _), previous) in feeds.iter().zip(&mut previous_status) {
-            let status = business::market_log_status(feed)?;
+            let status = business::market_log_status(feed, "alerts")?;
             if status != *previous {
                 store.log("market", &status)?;
                 *previous = status;
+            }
+        }
+        if last_health.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            last_health = Some(Instant::now());
+            let markets = json!({"usd_m":feeds[0].0.health()?,"spot":feeds[1].0.health()?});
+            if let Err(error) = publish_worker_health(&store.root, markets, session_uptime_ms()) {
+                let _ = store.log("error", &format!("警报后台状态同步失败：{error}"));
             }
         }
         if let Some(now) = feeds.iter().find_map(|(feed, _)| feed.source_now()) {
