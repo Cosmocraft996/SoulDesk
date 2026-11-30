@@ -188,6 +188,108 @@ mod tests {
         assert!(current_quote_context(&feed, &first).is_none());
         assert!(current_quote_context(&feed, &input.recv().await.unwrap()).is_some());
     }
+
+    #[tokio::test]
+    async fn market_reconnect_replays_proven_touches_and_keeps_each_unproven_gap() {
+        use crate::alerts::{Condition, Direction, Mode};
+        use crate::market_replay::{history, read_checkpoint, Session};
+        use std::time::Duration;
+
+        for (market, key) in [
+            ("spot", MarketKey::spot("BTCUSDT")),
+            ("usd_m", MarketKey::binance("BTCUSDT", PriceKind::Last)),
+        ] {
+            let store = Arc::new(
+                Store::open(std::env::temp_dir().join(format!(
+                    "souldesk-market-reconnect-{}",
+                    uuid::Uuid::new_v4()
+                )))
+                .unwrap(),
+            );
+            let rule = Rule {
+                id: uuid::Uuid::new_v4().to_string(),
+                revision: 1,
+                name: "断线期间触价".into(),
+                key: key.clone(),
+                direction: Direction::Up,
+                threshold: "100".into(),
+                mode: Mode::Repeat,
+                condition: Condition::Cross,
+                notification_channel: Default::default(),
+                cooldown_ms: 0,
+                enabled: true,
+                notification: true,
+                sound: false,
+            };
+            alert_store::save_rule(&store, &rule, None).unwrap();
+            let recovery = Session::begin(&store, true).unwrap();
+            let since = crate::store::now_ms().saturating_sub(1_000);
+            let fixture = store.root.join("market-runtime");
+            std::fs::create_dir_all(&fixture).unwrap();
+            std::fs::write(
+                fixture.join("recovery-trades.json"),
+                json!([
+                    {"a":10,"p":"99","T":since},
+                    {"a":11,"p":"101","T":since+100},
+                    {"a":12,"p":"99","T":since+200},
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            let (feed, _, tx, inputs) = market::Feed::for_market(NetworkConfig::Direct, market);
+            let consumer = tokio::spawn(consume_feed(
+                store.clone(),
+                feed.clone(),
+                inputs,
+                Some(Arc::new(recovery)),
+            ));
+            let wait_until_committed = |time| {
+                let store = &store;
+                let key = &key;
+                async move {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        loop {
+                            if read_checkpoint(store, key)
+                                .unwrap()
+                                .is_some_and(|saved| saved.time == time)
+                            {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+            };
+            for (time, id) in [
+                (since, 10),
+                (since + 300, 13),
+                (since + 600, 16),
+                (since + 900, 19),
+            ] {
+                feed.generation.fetch_add(1, Ordering::SeqCst);
+                market::isolation_quote(&feed, &tx, &key, "99", time, 1, Some(id))
+                    .await
+                    .unwrap();
+                wait_until_committed(time).await;
+            }
+            drop(tx);
+            consumer.await.unwrap();
+
+            let alerts = alert_store::list_events(&store, 0, 10).unwrap();
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0]["replayed"], true);
+            assert_eq!(alerts[0]["sourceUtcMs"], since + 100);
+            assert_eq!(alerts[0]["observedPrice"], "101");
+            let gaps = history(&store).unwrap();
+            assert_eq!(gaps.len(), 2);
+            assert_eq!(gaps[0]["fromUtcMs"], since + 600);
+            assert_eq!(gaps[0]["toUtcMs"], since + 900);
+            assert_eq!(gaps[1]["fromUtcMs"], since + 300);
+            assert_eq!(gaps[1]["toUtcMs"], since + 600);
+        }
+    }
     #[test]
     fn more_than_200_rules_share_spot_feed_and_keep_recovery_and_cooldown() {
         use crate::alerts::{Clock, Context, Direction, Mode, Observation};
@@ -844,6 +946,18 @@ pub async fn gateway(
                 }
             }
             let mut subs = core.business.subscriptions.lock().map_err(err)?;
+            let keys = keys.into_iter().collect::<HashSet<_>>();
+            // 行情详情只持有一组报价监听。确认消息超时后的重试应得到同一个订阅。
+            if manifest.id == "local.souldesk.market"
+                && window == format!("detail-{}", session.instance)
+            {
+                if let Some((id, _)) = subs
+                    .iter()
+                    .find(|(_, sub)| sub.owner == token && sub.keys == keys)
+                {
+                    return Ok(json!({"subscriptionId":id}));
+                }
+            }
             if subs.values().filter(|s| s.owner == token).count() >= 4 {
                 return Err("LIMIT: 每会话最多4个订阅".into());
             }
@@ -853,7 +967,7 @@ pub async fn gateway(
                 id.clone(),
                 Subscription {
                     owner: token.into(),
-                    keys: keys.into_iter().collect(),
+                    keys,
                     sequence: 0,
                 },
             );
@@ -995,9 +1109,14 @@ pub(crate) async fn consume_feed(
     mut inputs: tokio::sync::mpsc::Receiver<market::Input>,
     recovery: Option<Arc<crate::market_replay::Session>>,
 ) {
+    struct LiveCheckpoint {
+        saved_at: std::time::Instant,
+        generation: u64,
+        data: crate::market_replay::Checkpoint,
+    }
     let mut engine = alert_store::Engine::default();
     let mut maintenance = std::time::Instant::now();
-    let mut checkpoints = HashMap::<MarketKey, std::time::Instant>::new();
+    let mut checkpoints = HashMap::<MarketKey, LiveCheckpoint>::new();
     let report = |error: &str| {
         if let Err(log_error) = store.log("error", error) {
             eprintln!("行情后台：{error}（保存日志失败：{log_error}）");
@@ -1027,11 +1146,23 @@ pub(crate) async fn consume_feed(
         }
         let key = &input.observation.key;
         let last = checkpoints.get(key);
-        let save_checkpoint = last.is_none_or(|at| at.elapsed().as_secs() >= 1);
-        let progress = if let Some(recovery) = &recovery {
+        let reconnect = last.filter(|last| last.generation != input.observation.generation);
+        input.observation.recovered |= reconnect.is_some();
+        let save_checkpoint =
+            reconnect.is_some() || last.is_none_or(|last| last.saved_at.elapsed().as_secs() >= 1);
+        let mut progress = if let Some(recovery) = &recovery {
             let network = feed.desired.borrow().network.clone();
             match recovery
-                .prepare(&store, &input, last.is_none(), save_checkpoint, &network)
+                .prepare(
+                    &store,
+                    &input,
+                    last.is_none(),
+                    save_checkpoint,
+                    &network,
+                    reconnect
+                        .filter(|prior| !prior.data.rules.is_empty())
+                        .map(|prior| &prior.data),
+                )
                 .await
             {
                 Ok(progress) => Some(progress),
@@ -1054,10 +1185,20 @@ pub(crate) async fn consume_feed(
         let Some(context) = current_quote_context(&feed, &input) else {
             continue;
         };
-        match engine.process_live(&store, &input.observation, context, progress) {
+        match engine.process_live(&store, &input.observation, context, progress.as_mut()) {
             Ok(events) => {
-                if recovery.is_some() && save_checkpoint {
-                    checkpoints.insert(key.clone(), std::time::Instant::now());
+                if let Some(progress) = progress {
+                    let saved_at = last
+                        .filter(|_| !save_checkpoint)
+                        .map_or_else(std::time::Instant::now, |last| last.saved_at);
+                    checkpoints.insert(
+                        key.clone(),
+                        LiveCheckpoint {
+                            saved_at,
+                            generation: input.observation.generation,
+                            data: progress.checkpoint,
+                        },
+                    );
                 }
                 for event in events {
                     if let Err(e) = store.log(

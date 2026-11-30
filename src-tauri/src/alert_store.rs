@@ -81,7 +81,7 @@ impl Engine {
         store: &Store,
         quote: &Observation,
         context: Context,
-        progress: Option<Progress>,
+        progress: Option<&mut Progress>,
     ) -> AppResult<Vec<AlertEvent>> {
         let mut db = store.db.lock().map_err(err)?;
         let tx = db
@@ -239,10 +239,12 @@ impl Engine {
             }
             updates.push((rule.id, (rule.revision, result.state)));
         }
-        if let Some(mut progress) = progress.filter(|p| tracked && (p.save_checkpoint || changed)) {
+        if let Some(progress) = progress {
             versions.sort_unstable();
             progress.checkpoint.rules = versions;
-            market_replay::save_checkpoint(&tx, &key, &progress.checkpoint)?;
+            if tracked && (progress.save_checkpoint || changed) {
+                market_replay::save_checkpoint(&tx, &key, &progress.checkpoint)?;
+            }
         }
         tx.commit().map_err(err)?;
         // 只有事务提交成功才推进内存去重、单调时钟和运行状态。

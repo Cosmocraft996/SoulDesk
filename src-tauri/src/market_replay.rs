@@ -1,4 +1,4 @@
-//! 用原聚合成交序列补查异常重启区间；无法证明连续覆盖时记录缺口。
+//! 用原聚合成交序列补查重连或异常重启区间，无法证明连续覆盖时记录缺口。
 use crate::{
     alerts::{self, MarketKey, Observation, PriceKind},
     market::Input,
@@ -30,9 +30,31 @@ pub(crate) fn install(db: &Connection) -> AppResult<()> {
         "CREATE TABLE IF NOT EXISTS market_checkpoints(key TEXT PRIMARY KEY, checkpoint TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS market_monitor_gaps(
            epoch INTEGER NOT NULL, key TEXT NOT NULL, started INTEGER, ended INTEGER NOT NULL,
-           reason TEXT NOT NULL, PRIMARY KEY(epoch,key)
+           reason TEXT NOT NULL, PRIMARY KEY(epoch,key,ended)
          );",
-    ).map_err(err)
+    ).map_err(err)?;
+    let legacy: bool = db
+        .query_row(
+            "SELECT pk=0 FROM pragma_table_info('market_monitor_gaps') WHERE name='ended'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if legacy {
+        let tx = db.unchecked_transaction().map_err(err)?;
+        tx.execute_batch(
+            "ALTER TABLE market_monitor_gaps RENAME TO market_monitor_gaps_legacy;
+             CREATE TABLE market_monitor_gaps(
+               epoch INTEGER NOT NULL, key TEXT NOT NULL, started INTEGER, ended INTEGER NOT NULL,
+               reason TEXT NOT NULL, PRIMARY KEY(epoch,key,ended)
+             );
+             INSERT INTO market_monitor_gaps SELECT * FROM market_monitor_gaps_legacy;
+             DROP TABLE market_monitor_gaps_legacy;",
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+    }
+    Ok(())
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -43,9 +65,22 @@ struct Boot {
 
 pub(crate) struct Session {
     boot: Boot,
-    budget: Mutex<Option<(Instant, u8)>>,
+    budget: Mutex<FetchWindows>,
     eligible: HashSet<MarketKey>,
     fixture: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct FetchWindows {
+    restart: Option<FetchWindow>,
+    spot: Option<FetchWindow>,
+    futures: Option<FetchWindow>,
+}
+
+struct FetchWindow {
+    generation: u64,
+    deadline: Instant,
+    count: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -102,7 +137,7 @@ impl Session {
             isolated_check.then(|| store.root.join("market-runtime/recovery-trades.json"));
         Ok(Self {
             boot,
-            budget: Mutex::new(None),
+            budget: Mutex::default(),
             eligible,
             fixture,
         })
@@ -126,6 +161,7 @@ impl Session {
         first: bool,
         save: bool,
         network: &NetworkConfig,
+        reconnect: Option<&Checkpoint>,
     ) -> AppResult<Progress> {
         let quote = &input.observation;
         let mut progress = Progress {
@@ -139,20 +175,27 @@ impl Session {
             save_checkpoint: first || save,
             coverage: None,
         };
-        if !first
-            || !self.eligible.contains(&quote.key)
-            || self.boot.epoch <= self.boot.clean_through.saturating_add(1)
+        let baseline = if let Some(baseline) = reconnect {
+            Some(baseline.clone())
+        } else if first
+            && self.eligible.contains(&quote.key)
+            && self.boot.epoch > self.boot.clean_through.saturating_add(1)
         {
+            read_checkpoint(store, &quote.key)?.filter(|prior| {
+                prior.epoch > self.boot.clean_through && prior.epoch < self.boot.epoch
+            })
+        } else {
             return Ok(progress);
-        }
-        let baseline = read_checkpoint(store, &quote.key)?
-            .filter(|prior| prior.epoch > self.boot.clean_through && prior.epoch < self.boot.epoch);
+        };
         progress.coverage = Some(match baseline {
             None => Coverage::Gap {
                 from: None,
                 reason: "缺少可验证的重启前行情断点",
             },
-            Some(baseline) => match self.trades(store, &baseline, input, network).await {
+            Some(baseline) => match self
+                .trades(store, &baseline, input, network, reconnect.is_some())
+                .await
+            {
                 Ok(trades) => Coverage::Verified { baseline, trades },
                 Err(reason) => Coverage::Gap {
                     from: Some(baseline.time.min(quote.source_utc_ms)),
@@ -169,6 +212,7 @@ impl Session {
         baseline: &Checkpoint,
         input: &Input,
         network_config: &NetworkConfig,
+        reconnected: bool,
     ) -> Result<Vec<Trade>, &'static str> {
         let quote = &input.observation;
         if quote.key.price_kind != PriceKind::Last {
@@ -196,7 +240,7 @@ impl Session {
         let bytes = if let Some(path) = &self.fixture {
             std::fs::read(path).map_err(|_| "隔离验收缺少原行情响应夹具")?
         } else {
-            let deadline = self.fetch_deadline()?;
+            let deadline = self.fetch_deadline(quote, reconnected)?;
             tokio::time::timeout_at(
                 deadline.into(),
                 market_rest::get(
@@ -221,14 +265,35 @@ impl Session {
             .map_err(|_| "原聚合成交编号、价格或时间无法连续核实")
     }
 
-    fn fetch_deadline(&self) -> Result<Instant, &'static str> {
+    fn fetch_deadline(
+        &self,
+        quote: &Observation,
+        reconnected: bool,
+    ) -> Result<Instant, &'static str> {
         let mut budget = self.budget.lock().map_err(|_| "无法安排原行情补查")?;
-        let (deadline, count) = budget.get_or_insert_with(|| (Instant::now() + FETCH_BUDGET, 0));
-        if *count >= MAX_FETCHES || Instant::now() >= *deadline {
+        let (window, generation) = if !reconnected {
+            (&mut budget.restart, 0)
+        } else if quote.key.market == "spot" {
+            (&mut budget.spot, quote.generation)
+        } else {
+            (&mut budget.futures, quote.generation)
+        };
+        if window
+            .as_ref()
+            .is_none_or(|window| window.generation != generation)
+        {
+            *window = Some(FetchWindow {
+                generation,
+                deadline: Instant::now() + FETCH_BUDGET,
+                count: 0,
+            });
+        }
+        let window = window.as_mut().unwrap();
+        if window.count >= MAX_FETCHES || Instant::now() >= window.deadline {
             return Err("本轮原行情补查额度已用完");
         }
-        *count += 1;
-        Ok(*deadline)
+        window.count += 1;
+        Ok(window.deadline)
     }
 }
 
@@ -358,6 +423,39 @@ pub(crate) fn history(store: &Store) -> AppResult<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn market_gap_history_migrates_without_discarding_previous_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE market_monitor_gaps(
+               epoch INTEGER NOT NULL, key TEXT NOT NULL, started INTEGER, ended INTEGER NOT NULL,
+               reason TEXT NOT NULL, PRIMARY KEY(epoch,key)
+             );
+             INSERT INTO market_monitor_gaps VALUES(1,'test',10,20,'旧缺口');",
+        )
+        .unwrap();
+        install(&db).unwrap();
+        let checkpoint = Checkpoint {
+            epoch: 1,
+            time: 40,
+            price: "100".into(),
+            id: Some(3),
+            rules: Vec::new(),
+        };
+        save_gap(&db, "test", &checkpoint, Some(30), "新缺口").unwrap();
+        save_gap(&db, "test", &checkpoint, Some(30), "重复").unwrap();
+        install(&db).unwrap();
+        let mut query = db
+            .prepare("SELECT reason FROM market_monitor_gaps ORDER BY ended")
+            .unwrap();
+        let reasons = query
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(reasons, ["旧缺口", "新缺口"]);
+    }
 
     #[test]
     fn requires_exact_source_boundary_and_complete_trade_sequence() {

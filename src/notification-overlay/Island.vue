@@ -64,7 +64,7 @@ onBeforeUnmount(() => clearInterval(timer));
   <article class="island" :class="kind" :style="{ height: `${height}px` }"
     @mouseenter="request('hover', { entered: true })" @mouseleave="request('hover', { entered: false })">
     <button class="history-hit" type="button" :aria-label="market ? '查看 K 线' : '查看通知历史'"
-      :title="market ? `${notification.title} · 警报价 ${market.threshold} · ${notification.message}${replayLabel ? ` · 重启补报 · 触发于 ${replayLabel}` : ''}` : undefined"
+      :title="market ? `${notification.title} · 警报价 ${market.threshold} · ${notification.message}${replayLabel ? ` · 行情补报 · 触发于 ${replayLabel}` : ''}` : undefined"
       @pointerdown="startDrag" @click="openNotice" />
     <div v-if="market" class="market-card">
       <div class="market-instrument">

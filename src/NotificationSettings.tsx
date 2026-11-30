@@ -260,7 +260,7 @@ export function NotificationSettings({ shortcutsOnly, historyRequest }: { shortc
         return <li key={entry.id} ref={selected ? selectedEntry : undefined} aria-current={selected || undefined}>
           <div><strong>{entry.title || entry.message}</strong><time dateTime={date.toISOString()}>{date.toLocaleString()}</time></div>
           {entry.title && entry.message && <p>{entry.message}</p>}
-          {entry.triggeredAt !== undefined && <p>重启补报 · 触发于 {new Date(entry.triggeredAt).toLocaleString('zh-CN', { hour12: false, fractionalSecondDigits: 3, second: '2-digit', minute: '2-digit', hour: '2-digit', year: 'numeric', month: '2-digit', day: '2-digit' })}</p>}
+          {entry.triggeredAt !== undefined && <p>行情补报 · 触发于 {new Date(entry.triggeredAt).toLocaleString('zh-CN', { hour12: false, fractionalSecondDigits: 3, second: '2-digit', minute: '2-digit', hour: '2-digit', year: 'numeric', month: '2-digit', day: '2-digit' })}</p>}
           <small>{entry.source} · {entry.kind === 'market-alert' ? '行情通知' : entry.kind === 'call' ? '来电' : samples.find(([kind]) => kind === entry.kind)?.[1]}</small>
         </li>;
       })}

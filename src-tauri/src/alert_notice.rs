@@ -224,7 +224,7 @@ pub(crate) fn content(event: &AlertEvent) -> (String, String) {
                     .to_string()
             })
             .unwrap_or_else(|| event.source_utc_ms.to_string());
-        message = format!("重启补报 · {when} · {message}");
+        message = format!("行情补报 · {when} · {message}");
     }
     (
         format!("{} · {market} · {price}", event.key.symbol),

@@ -378,12 +378,15 @@ pub(crate) async fn isolation_quote(
     let generation = feed.generation.load(Ordering::SeqCst);
     *feed.source_clock.lock().map_err(err)? = Some((now_ms().max(time), Instant::now()));
     let symbol = key.symbol.to_ascii_lowercase();
-    let frame = match id {
+    let mut frame = match id {
         Some(id) => json!({"stream":format!("{symbol}@aggTrade"),
             "data":{"e":"aggTrade","s":key.symbol,"p":price,"E":time,"T":time,"a":id,"st":1}}),
         None => json!({"stream":format!("{symbol}@markPrice@1s"),
             "data":{"e":"markPriceUpdate","s":key.symbol,"p":price,"E":time,"st":1}}),
     };
+    if feed.market == "spot" {
+        frame["data"].as_object_mut().unwrap().remove("st");
+    }
     let Some(Parsed::Price {
         key,
         price,
@@ -499,19 +502,24 @@ impl Feed {
             serde_json::to_value(&*state).map_err(err)?
         };
         let mono = self.origin.elapsed().as_millis() as u64;
+        let source_now = self.source_now();
         for (row, q) in v["quotes"].as_array_mut().unwrap().iter_mut().zip(quotes) {
+            let age = mono
+                .saturating_sub(q.received)
+                .max(source_now.map_or(0, |now| now.saturating_sub(q.source_utc_ms)));
             row["quality"] = json!(if state.status != "connected"
                 || q.generation != state.generation
+                || source_now.is_none_or(|now| q.source_utc_ms > now.saturating_add(5_000))
             {
                 "unavailable"
-            } else if mono.saturating_sub(q.received) > 10_000 {
+            } else if age > 10_000 {
                 "stale"
             } else {
                 &q.quality
             });
-            row["ageMs"] = json!(mono.saturating_sub(q.received));
+            row["ageMs"] = json!(age);
         }
-        v["sourceNow"] = json!(self.source_now());
+        v["sourceNow"] = json!(source_now);
         v["queueDepth"] = json!(self
             .queue
             .upgrade()
@@ -1347,6 +1355,29 @@ mod tests {
             feed.snapshot().unwrap()["quotes"][0]["quality"],
             "unavailable"
         );
+    }
+    #[test]
+    fn snapshot_counts_age_from_the_exchange_even_when_the_quote_arrived_recently() {
+        let (feed, _, _, _) = Feed::new(NetworkConfig::Direct);
+        let source_now = 1_700_000_000_000;
+        *feed.source_clock.lock().unwrap() = Some((source_now, Instant::now()));
+        {
+            let mut state = feed.state.lock().unwrap();
+            state.status = "connected".into();
+            state.generation = 1;
+            state.quotes.push(Quote {
+                key: MarketKey::spot("BTCUSDT"),
+                price: "100".into(),
+                source_utc_ms: source_now - 10_001,
+                generation: 1,
+                quality: "fresh".into(),
+                direction: None,
+                received: feed.origin.elapsed().as_millis() as u64,
+            });
+        }
+        let quote = &feed.snapshot().unwrap()["quotes"][0];
+        assert_eq!(quote["quality"], "stale");
+        assert!(quote["ageMs"].as_u64().unwrap() >= 10_001);
     }
     fn catalog() -> Vec<Contract> {
         vec![Contract {

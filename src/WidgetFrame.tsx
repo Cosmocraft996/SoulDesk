@@ -56,6 +56,9 @@ export function WidgetFrame({ instance, probe = false, page, assistantShell = fa
       if (s.verify) resource.searchParams.set('verify', s.verificationMode ?? '1');
       if (s.role) resource.searchParams.set('role', s.role);
       if (page) resource.searchParams.set('page', page);
+      if (s.packageId === 'local.souldesk.market' && s.role === 'details' && page?.startsWith('market-chart:')) {
+        resource.searchParams.set('chartSubscriptionRetry', '1');
+      }
       let handshake = 0;
       listener = async e => {
         if (e.source === frame.current?.contentWindow && e.origin === resource.origin && e.data?.type === 'souldesk:user-pointer' && e.data?.protocol === 1) {
