@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const STREAM_LIMIT: usize = 900;
+const CATALOG_MAX_AGE: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,6 +276,8 @@ pub struct Quote {
 pub struct Snapshot {
     pub sessions: HashMap<String, Value>,
     pub catalog: Vec<Contract>,
+    #[serde(skip)]
+    catalog_sample: Option<CatalogSample>,
     pub quotes: Vec<Quote>,
     pub tickers: HashMap<String, Value>,
     pub status: String,
@@ -292,6 +295,23 @@ pub struct Desired {
     pub keys: HashSet<MarketKey>,
     pub reconnect: u64,
 }
+
+struct CatalogSample {
+    checked_at: Instant,
+    network: NetworkConfig,
+    refresh: u64,
+}
+
+impl Snapshot {
+    fn reusable_catalog(&self, config: &Desired, now: Instant) -> Option<Vec<Contract>> {
+        let sample = self.catalog_sample.as_ref()?;
+        (sample.network == config.network
+            && sample.refresh == config.reconnect
+            && now.saturating_duration_since(sample.checked_at) < CATALOG_MAX_AGE)
+            .then(|| self.catalog.clone())
+    }
+}
+
 pub struct Feed {
     pub market: &'static str,
     queue: tokio::sync::mpsc::WeakSender<Input>,
@@ -598,6 +618,45 @@ impl Default for Endpoints {
         }
     }
 }
+
+#[derive(Default)]
+struct RetryBackoff {
+    failures: usize,
+    route_missing: bool,
+}
+
+impl RetryBackoff {
+    fn next_delay(&mut self) -> Duration {
+        let seconds = [1, 2, 4, 8, 16, 30][self.failures.min(5)];
+        self.failures = self.failures.saturating_add(1);
+        Duration::from_millis(seconds * 1000 + now_ms() % 251)
+    }
+
+    async fn wait_for_route_recovery(&mut self, read_route: impl Fn() -> Option<bool>) {
+        let mut checks = tokio::time::interval(Duration::from_secs(1));
+        checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            checks.tick().await;
+            if let Some(available) = read_route() {
+                let was_missing = std::mem::replace(&mut self.route_missing, !available);
+                if was_missing && available {
+                    self.failures = 0;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn log_route_recovery(store: Option<&crate::store::Store>, market: &str) {
+    if let Some(store) = store {
+        let _ = store.log(
+            "market",
+            &json!({"market":market,"event":"route-restored"}).to_string(),
+        );
+    }
+}
+
 pub async fn run(feed: Arc<Feed>, desired: watch::Receiver<Desired>, tx: mpsc::Sender<Input>) {
     run_shared(feed, desired, tx, None).await;
 }
@@ -626,28 +685,38 @@ async fn run_endpoints(
     endpoints: Endpoints,
     store: Option<Arc<crate::store::Store>>,
 ) {
-    let mut attempt = 0u32;
+    let mut retry = RetryBackoff::default();
     loop {
         if feed.cancel.is_cancelled() {
             break;
         }
         let config = desired.borrow_and_update().clone();
-        let result = tokio::select! {biased;_=feed.cancel.cancelled()=>Err("CANCELLED".into()),result=connection(&feed, &mut desired, &config, &tx,&endpoints,store.as_deref())=>result};
+        let result = tokio::select! {
+            biased;
+            _=feed.cancel.cancelled()=>Err("CANCELLED".into()),
+            result=connection(&feed, &mut desired, &config, &tx, &endpoints, store.as_deref(), &mut retry)=>result,
+        };
         feed.invalidate();
         if feed.cancel.is_cancelled() {
             break;
         }
         match result {
             Ok(()) => {
-                attempt = 0;
+                retry = RetryBackoff::default();
                 continue;
             }
             Err(e) => feed.status("reconnecting", Some(e)),
         }
-        let seconds = [1, 2, 4, 8, 16, 30][attempt.min(5) as usize];
-        attempt = attempt.saturating_add(1);
-        let jitter = now_ms() % 251;
-        tokio::select! {_=feed.cancel.cancelled()=>break,_=desired.changed()=>{attempt=0;},_=tokio::time::sleep(Duration::from_millis(seconds*1000+jitter))=>{}}
+        let delay = retry.next_delay();
+        tokio::select! {
+            biased;
+            _=feed.cancel.cancelled()=>break,
+            _=desired.changed()=>{retry = RetryBackoff::default();},
+            _=retry.wait_for_route_recovery(network::has_default_route), if cfg!(windows)=>{
+                log_route_recovery(store.as_deref(), feed.market);
+            },
+            _=tokio::time::sleep(delay)=>{}
+        }
     }
     feed.status("stopped", None);
 }
@@ -659,6 +728,7 @@ async fn connection(
     tx: &mpsc::Sender<Input>,
     endpoints: &Endpoints,
     store: Option<&crate::store::Store>,
+    retry: &mut RetryBackoff,
 ) -> AppResult<()> {
     use crate::market_rest::{self, Budget};
     feed.status("connecting", None);
@@ -678,15 +748,47 @@ async fn connection(
         }
         let anchor = Instant::now();
         let source = source + latency / 2;
-        let catalog =
-            market_rest::bootstrap(store, &config.network, budget, &endpoints.catalog, &cancel)
+        let cached = feed
+            .state
+            .lock()
+            .map_err(err)?
+            .reusable_catalog(config, Instant::now());
+        let catalog = match cached {
+            Some(catalog) => catalog,
+            None => {
+                let text = market_rest::bootstrap(
+                    store,
+                    &config.network,
+                    budget,
+                    &endpoints.catalog,
+                    &cancel,
+                )
                 .await?;
-        let catalog = parse_market_catalog(&catalog, feed.market)?;
+                let catalog = parse_market_catalog(&text, feed.market)?;
+                let mut state = feed.state.lock().map_err(err)?;
+                state.catalog.clone_from(&catalog);
+                state.catalog_sample = Some(CatalogSample {
+                    checked_at: Instant::now(),
+                    network: config.network.clone(),
+                    refresh: config.reconnect,
+                });
+                catalog
+            }
+        };
         Ok::<_, String>((source, anchor, catalog))
     };
-    let (source, anchor, catalog) = tokio::select! {biased;_=feed.cancel.cancelled()=>return Err("CANCELLED".into()),_=desired.changed()=>return Ok(()),r=bootstrap=>r?};
+    let watching_route = retry.route_missing;
+    let (source, anchor, catalog) = tokio::select! {
+        biased;
+        _=feed.cancel.cancelled()=>return Err("CANCELLED".into()),
+        _=desired.changed()=>return Ok(()),
+        _=retry.wait_for_route_recovery(network::has_default_route), if watching_route=>{
+            log_route_recovery(store, feed.market);
+            return Ok(());
+        },
+        r=bootstrap=>r?,
+    };
     *feed.source_clock.lock().map_err(err)? = Some((source, anchor));
-    feed.state.lock().map_err(err)?.catalog = catalog.clone();
     if config.keys.is_empty() {
         feed.status("idle", None);
         tokio::select! {_=feed.cancel.cancelled()=>{},_=desired.changed()=>{},_=tokio::time::sleep(Duration::from_secs(600))=>{}}
@@ -713,7 +815,15 @@ async fn connection(
         active.iter().cloned().collect::<Vec<_>>().join("/")
     );
     let url = url::Url::parse(&url).map_err(err)?.to_string();
-    let mut ws = tokio::select! {biased;_=desired.changed()=>return Ok(()),r=network::connect_ws(&config.network,&url,&cancel)=>r?};
+    let mut ws = tokio::select! {
+        biased;
+        _=desired.changed()=>return Ok(()),
+        _=retry.wait_for_route_recovery(network::has_default_route), if watching_route=>{
+            log_route_recovery(store, feed.market);
+            return Ok(());
+        },
+        r=network::connect_ws(&config.network,&url,&cancel)=>r?,
+    };
     let generation = {
         let _guard = feed.processing.lock().map_err(err)?;
         feed.generation.fetch_add(1, Ordering::SeqCst) + 1
@@ -746,7 +856,10 @@ async fn connection(
             _=heartbeat.tick()=>{
                 if last_frame.elapsed()>Duration::from_secs(60){return Err("HEARTBEAT_TIMEOUT: 60秒未收到任何数据或心跳".into());}
                 // 定期校正源时钟并轮换连接，寿命远短于官方24小时上限。
-                if anchor.elapsed()>Duration::from_secs(600){return Ok(());}
+                if anchor.elapsed()>CATALOG_MAX_AGE {
+                    feed.state.lock().map_err(err)?.catalog_sample = None;
+                    return Ok(());
+                }
                 ws.send(Message::Ping(Vec::new().into())).await.map_err(err)?;
             },
             frame=ws.next()=>{let frame=frame.ok_or("DISCONNECTED: 行情连接结束")?.map_err(err)?;last_frame=Instant::now();match frame {
@@ -761,7 +874,12 @@ async fn connection(
                     }
                     match parse_market_frame(&text,&catalog,&keys,feed.market)? {
                         Some(Parsed::Session{event,mut value})=>{value["generation"]=json!(generation);feed.state.lock().map_err(err)?.sessions.insert(event,value);},
-                        Some(Parsed::ContractUpdate{symbol,status})=>{if catalog.iter().find(|c|c.symbol==symbol).is_none_or(|c|c.status!=status){return Ok(());}},
+                        Some(Parsed::ContractUpdate{symbol,status})=>{
+                            if catalog.iter().find(|c|c.symbol==symbol).is_none_or(|c|c.status!=status) {
+                                feed.state.lock().map_err(err)?.catalog_sample = None;
+                                return Ok(());
+                            }
+                        },
                         Some(Parsed::Ticker{symbol,value})=>{feed.state.lock().map_err(err)?.tickers.insert(symbol,value);},
                         Some(Parsed::Price{key,price,time,trade_id})=>{
                             if time>source_now.saturating_add(5000)||source_now.saturating_sub(time)>10000 {continue;}
@@ -771,6 +889,7 @@ async fn connection(
                             last.insert(key.clone(),(time,price.clone(),trade_id,mono));ordinal+=1;
                             let input=Input{trade_id,observation:Observation{key:key.clone(),price:price.clone(),source_utc_ms:time,received_mono_ms:mono,generation,ordinal,recovered,valid:true},context:Context{clock:Clock{utc_ms:now_ms(),mono_ms:mono},generation,source_now_utc_ms:source_now}};
                             if tx.try_send(input).is_err(){feed.state.lock().map_err(err)?.queue_overflows+=1;return Err("QUEUE_OVERFLOW: 警报输入队列已满，停止该代次并恢复".into());}
+                            if ordinal==1 {*retry=RetryBackoff::default();}
                             let mut s=feed.state.lock().map_err(err)?;s.received+=1;s.source_now=Some(source_now);s.quotes.retain(|q|q.key!=key&&keys.contains(&q.key));s.quotes.push(Quote{key,price,source_utc_ms:time,generation,quality:"fresh".into(),direction,received:mono});
                         },None=>{}
                     }
@@ -783,6 +902,40 @@ async fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn restored_route_interrupts_capped_backoff_only_once() {
+        let mut retry = RetryBackoff::default();
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            assert_eq!(retry.next_delay().as_secs(), seconds);
+        }
+        let checks = std::cell::Cell::new(0);
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            retry.wait_for_route_recovery(|| {
+                let checked = checks.get();
+                checks.set(checked + 1);
+                match checked {
+                    0 => Some(false),
+                    1 => None,
+                    _ => Some(true),
+                }
+            }),
+        )
+        .await
+        .expect("默认路由恢复应提前结束 30 秒退避");
+        assert_eq!(retry.next_delay().as_secs(), 1);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(60),
+                retry.wait_for_route_recovery(|| Some(true)),
+            )
+            .await
+            .is_err(),
+            "路由持续在线时，交易所异常仍应按退避节奏重试"
+        );
+        assert_eq!(retry.next_delay().as_secs(), 2);
+    }
+
     #[test]
     fn spot_catalog_and_trade_keep_market_identity_and_do_not_admit_mark_prices() {
         let data = json!({"symbols":[{"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","status":"TRADING","isSpotTradingAllowed":true,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"}]}]});
@@ -878,13 +1031,18 @@ mod tests {
         assert_eq!(feed.connection_streams(&keys).unwrap(), quotes);
     }
 
-    async fn local_endpoints(burst: bool) -> (Endpoints, Vec<tokio::task::JoinHandle<()>>) {
+    async fn local_endpoints(
+        burst: bool,
+    ) -> (Endpoints, Vec<tokio::task::JoinHandle<()>>, Arc<AtomicU64>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = http.local_addr().unwrap().port();
+        let catalog_requests = Arc::new(AtomicU64::new(0));
+        let counted = catalog_requests.clone();
         let http_task = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = http.accept().await.unwrap();
+                let counted = counted.clone();
                 tokio::spawn(async move {
                     let mut buf = [0; 2048];
                     let n = stream.read(&mut buf).await.unwrap();
@@ -893,6 +1051,7 @@ mod tests {
                     let body = if request.contains("/time") {
                         json!({"serverTime":now_ms()})
                     } else {
+                        counted.fetch_add(1, Ordering::SeqCst);
                         json!({"symbols":rows})
                     }
                     .to_string();
@@ -961,11 +1120,101 @@ mod tests {
                 ws: format!("ws://127.0.0.1:{ws_port}/stream"),
             },
             vec![http_task, ws_task],
+            catalog_requests,
         )
     }
+
+    #[tokio::test]
+    async fn warm_reconnect_uses_fresh_catalog_and_explicit_refresh_fetches_again() {
+        let (endpoints, servers, catalog_requests) = local_endpoints(false).await;
+        let (feed, mut desired, tx, mut input) = Feed::new(NetworkConfig::Direct);
+        let mut retry = RetryBackoff::default();
+        for (refresh, requests) in [(false, 1), (false, 1), (true, 2)] {
+            feed.desired.send_modify(|current| {
+                current.keys = HashSet::from([MarketKey::binance("BTCUSDT", PriceKind::Mark)]);
+                current.reconnect += u64::from(refresh);
+            });
+            let config = desired.borrow_and_update().clone();
+            let (session, ()) = tokio::join!(
+                connection(
+                    &feed,
+                    &mut desired,
+                    &config,
+                    &tx,
+                    &endpoints,
+                    None,
+                    &mut retry
+                ),
+                async {
+                    let input = tokio::time::timeout(Duration::from_secs(3), input.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(input.observation.recovered);
+                    feed.desired.send_modify(|current| current.keys.clear());
+                },
+            );
+            session.unwrap();
+            assert_eq!(catalog_requests.load(Ordering::SeqCst), requests);
+        }
+        let mut config = desired.borrow().clone();
+        let state = feed.state.lock().unwrap();
+        let now = Instant::now();
+        assert!(state.reusable_catalog(&config, now).is_some());
+        assert!(state
+            .reusable_catalog(&config, now + CATALOG_MAX_AGE)
+            .is_none());
+        config.network = NetworkConfig::Http {
+            host: "localhost".into(),
+            port: 8181,
+        };
+        assert!(state.reusable_catalog(&config, now).is_none());
+        for task in servers {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_market_data_resets_failures_before_the_next_disconnection() {
+        let (endpoints, servers, _) = local_endpoints(false).await;
+        let (feed, mut desired, tx, mut input) = Feed::new(NetworkConfig::Direct);
+        feed.desired.send_modify(|current| {
+            current.keys = HashSet::from([MarketKey::binance("BTCUSDT", PriceKind::Mark)]);
+        });
+        let config = desired.borrow_and_update().clone();
+        let mut retry = RetryBackoff {
+            failures: 6,
+            route_missing: false,
+        };
+        let (session, ()) = tokio::join!(
+            connection(
+                &feed,
+                &mut desired,
+                &config,
+                &tx,
+                &endpoints,
+                None,
+                &mut retry
+            ),
+            async {
+                let received = tokio::time::timeout(Duration::from_secs(3), input.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(received.observation.recovered);
+                feed.cancel.cancel();
+            },
+        );
+        assert!(session.is_err());
+        assert_eq!(retry.next_delay().as_secs(), 1);
+        for task in servers {
+            task.abort();
+        }
+    }
+
     #[tokio::test]
     async fn reconnect_recovers_each_stream_independently_and_cancels_the_live_reader() {
-        let (endpoints, servers) = local_endpoints(false).await;
+        let (endpoints, servers, _) = local_endpoints(false).await;
         let (feed, rx, tx, mut input) = Feed::new(NetworkConfig::Direct);
         feed.desired.send_modify(|d| {
             d.keys = HashSet::from([
@@ -1022,7 +1271,7 @@ mod tests {
     }
     #[tokio::test]
     async fn queue_overflow_invalidates_generation_instead_of_silently_dropping_a_price() {
-        let (endpoints, servers) = local_endpoints(true).await;
+        let (endpoints, servers, _) = local_endpoints(true).await;
         let (feed, rx, _, _) = Feed::new(NetworkConfig::Direct);
         let (tx, mut pending) = mpsc::channel(4);
         feed.desired.send_modify(|d| {

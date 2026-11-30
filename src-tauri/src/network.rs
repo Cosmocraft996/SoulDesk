@@ -17,6 +17,37 @@ pub enum NetworkConfig {
     Http { host: String, port: u16 },
     Socks5 { host: String, port: u16 },
 }
+
+/// 只提供本机路由恢复的提示，目标服务可用性仍由实际请求确认。
+#[cfg(windows)]
+pub(crate) fn has_default_route() -> Option<bool> {
+    use std::{ptr, slice};
+    use windows_sys::Win32::{
+        NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2},
+        Networking::WinSock::AF_UNSPEC,
+    };
+
+    let mut table = ptr::null_mut();
+    // 系统分配变长路由表，读取后必须用 FreeMibTable 释放。
+    unsafe {
+        if GetIpForwardTable2(AF_UNSPEC, &mut table) != 0 || table.is_null() {
+            return None;
+        }
+        let entries = ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>();
+        let rows = slice::from_raw_parts(entries, (*table).NumEntries as usize);
+        let found = rows.iter().any(|row| {
+            !row.Loopback && row.ValidLifetime != 0 && row.DestinationPrefix.PrefixLength == 0
+        });
+        FreeMibTable(table.cast());
+        Some(found)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn has_default_route() -> Option<bool> {
+    None
+}
+
 impl NetworkConfig {
     pub fn validate(&self) -> AppResult<()> {
         match self {
