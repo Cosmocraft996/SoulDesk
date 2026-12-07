@@ -30,3 +30,70 @@ test('用户文件对话框超过普通10秒仍等待选择，其他请求按时
     for (const [key,value] of Object.entries(originals)) { if (value === undefined) delete globalThis[key]; else globalThis[key] = value; }
   }
 });
+
+test('连续投递失败清除普通和文件请求，迟到响应不会命中失败项', async ({ mock }) => {
+  const originals = Object.fromEntries(['window', 'parent', 'location'].map(key => [key, globalThis[key]]));
+  const timers = new Set();
+  const failed = [];
+  const delivered = [];
+  const sendError = new DOMException('无法投递组件请求', 'DataCloneError');
+  const port = {
+    postMessage(message) {
+      if (message.args?.rejectSend) {
+        failed.push(message.id);
+        throw sendError;
+      }
+      delivered.push(message);
+    },
+  };
+  let nextTimer = 0;
+  mock.method(globalThis, 'setTimeout', () => {
+    timers.add(++nextTimer);
+    return nextTimer;
+  });
+  mock.method(globalThis, 'clearTimeout', id => timers.delete(id));
+
+  const origin = 'http://tauri.localhost';
+  let receive;
+  globalThis.location = { search: `?hostOrigin=${encodeURIComponent(origin)}` };
+  globalThis.parent = {
+    postMessage() {
+      receive({
+        source: parent, origin, ports: [port],
+        data: { type: 'souldesk:init', protocol: 1, session: 'session', instanceId: 'instance' },
+      });
+    },
+  };
+  globalThis.window = {
+    parent,
+    addEventListener(_type, callback) { receive = callback; },
+    removeEventListener() {},
+  };
+
+  try {
+    const host = await connectHost();
+    const ongoing = host.request('settings.get');
+    const methods = ['settings.update', 'documents.open', 'documents.save'];
+    await Promise.all(Array.from({ length: 1_000 }, (_, index) =>
+      assert.rejects(host.request(methods[index % methods.length], { rejectSend: true }), error => error === sendError)));
+    assert.equal(timers.size, 1, '只有正常请求保留超时定时器');
+
+    let consumed = 0;
+    for (const id of failed) {
+      port.onmessage({ data: {
+        protocol: 1, session: 'session', id,
+        get result() { consumed++; return null; },
+      } });
+    }
+    assert.equal(consumed, 0, '已失败的请求不得接收迟到响应');
+
+    port.onmessage({ data: { protocol: 1, session: 'session', id: delivered[0].id, result: { saved: true } } });
+    assert.deepEqual(await ongoing, { saved: true });
+    assert.equal(timers.size, 0);
+  } finally {
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+});

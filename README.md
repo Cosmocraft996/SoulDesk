@@ -202,7 +202,7 @@ git diff --check
 
 ```powershell
 pnpm install --frozen-lockfile
-pnpm check          # 组件构建记录、TypeScript 和 Rust 格式检查
+pnpm check          # 版本库文件策略、TypeScript 和 Rust 格式检查
 pnpm build:web      # 已通过；只构建网页资源
 pnpm dev            # 桌面开发，默认项目隔离数据；用托盘管理或 Shift+Space 呼出面板
 pnpm test           # 运行宿主核心及前端检查

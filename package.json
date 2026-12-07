@@ -10,9 +10,9 @@
   "scripts": {
     "dev": "node scripts/desktop.mjs dev",
     "dev:web": "vite --host 127.0.0.1",
-    "check": "tsc --noEmit && node scripts/desktop.mjs fmt -- --check",
+    "check": "node scripts/repository-policy.mjs && tsc --noEmit && node scripts/desktop.mjs fmt -- --check",
     "test": "pnpm test:web && node scripts/desktop.mjs test --locked",
-    "test:web": "node --test src/widget-url.test.ts src/widget-permissions.test.ts src/panel-layout.test.ts scripts/panel-groups-dom.test.mjs scripts/release.test.mjs scripts/verification-contract.test.mjs scripts/capabilities.test.mjs scripts/child-cleanup.test.mjs scripts/shorten-soak.test.mjs scripts/verify-upgrade.test.mjs sdk/host.test.js sdk/runtime.test.js",
+    "test:web": "node --test src/widget-url.test.ts src/widget-permissions.test.ts src/panel-layout.test.ts scripts/panel-groups-dom.test.mjs scripts/release.test.mjs scripts/verification-contract.test.mjs scripts/capabilities.test.mjs scripts/child-cleanup.test.mjs scripts/shorten-soak.test.mjs scripts/verify-upgrade.test.mjs scripts/repository-policy.test.mjs sdk/host.test.js sdk/runtime.test.js",
     "build:web": "tsc --noEmit && vite build",
     "build": "node scripts/desktop.mjs build",
     "example:build": "node scripts/build-example.mjs",
