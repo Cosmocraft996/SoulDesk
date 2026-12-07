@@ -1,20 +1,27 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowRight, Bell, Database, Info, Keyboard, LayoutGrid, Palette, PanelRight,
-  Search, SlidersHorizontal, X, type LucideIcon,
+  Search, SlidersHorizontal, X, Grid2X2, Folder, Layers, Monitor, ListFilter, type LucideIcon,
 } from 'lucide-react';
+import gridCatalog from 'virtual:desktop-grid-settings';
 import logo from '../src-tauri/icons/icon.svg';
 import lightLogo from '../src-tauri/icons/icon-light.svg';
 
 const settings = {
   general: { label: '常规', icon: SlidersHorizontal, description: '管理 SoulDesk 的启动方式和桌面组件的显示状态。' },
   appearance: { label: '外观', icon: Palette, description: '为宿主界面选择主题，调整组件透明区域的衬底。' },
-  desktop: { label: '桌面与侧栏', icon: PanelRight, description: '调整侧栏的展开方式、挂件样式和桌面格子。' },
+  desktop: { label: '桌面与侧栏', icon: PanelRight, description: '调整侧栏的展开方式和桌面挂件。' },
   shortcuts: { label: '快捷键', icon: Keyboard, description: '为侧栏和灵动通知设置全局组合键。' },
   notifications: { label: '通知与声音', icon: Bell, description: '管理通知渠道、灵动通知、行情铃声和历史记录。' },
   widgets: { label: '组件管理', icon: LayoutGrid, description: '管理桌面和侧栏中的组件，安装或导入新组件。' },
   data: { label: '网络与数据', icon: Database, description: '管理公开行情连接，查看运行状态并备份本地数据。' },
   about: { label: '关于与更新', icon: Info, description: '查看版本、更新状态和开源许可。' },
+  'grid-general': { label: '格子管理', icon: Grid2X2, description: '启用桌面格子，管理文件引用、目录映射和单格覆盖。' },
+  'grid-files': { label: '文件与堆栈', icon: Folder, description: '调整文件名、图标、目录打开方式和文件叠放。' },
+  'grid-appearance': { label: '格子外观', icon: Palette, description: '调整格子的材质、文字、背景和标题栏。' },
+  'grid-layout': { label: '胶囊与布局', icon: Monitor, description: '管理胶囊展开、格子组、吸附和显示器。' },
+  'grid-organize': { label: '桌面整理', icon: ListFilter, description: '预览归类和搬移，查看历史和归类规则。' },
+  'grid-extras': { label: '搜索与维护', icon: Layers, description: '设置格子搜索来源，导入或导出格子布局。' },
 } satisfies Record<string, { label: string; icon: LucideIcon; description: string }>;
 type Page = keyof typeof settings;
 const widgetTabs = { instances: '已添加', library: '组件库', gallery: '官方广场' } as const;
@@ -28,8 +35,20 @@ export function settingsTab(value: string | null): SettingsTab {
 }
 const navigation: { label: string; pages: Page[] }[] = [
   { label: '偏好设置', pages: ['general', 'appearance', 'desktop', 'shortcuts', 'notifications'] },
+  { label: '桌面格子', pages: ['grid-general', 'grid-files', 'grid-appearance', 'grid-layout', 'grid-organize', 'grid-extras'] },
   { label: '管理', pages: ['widgets', 'data', 'about'] },
 ];
+export type GridTab = Extract<SettingsTab, `grid-${string}`>;
+export const isGridTab = (tab: SettingsTab): tab is GridTab => tab.startsWith('grid-');
+export const gridPages = {
+  'grid-general': [],
+  'grid-files': ['AppearanceDetail', 'FileDisplaySettings', 'FileStackSettings', 'ManagedStorage'],
+  'grid-appearance': ['Appearance', 'AppearanceMaterialSettings', 'AppearanceDensitySettings', 'AppearanceWindowSettings', 'AppearanceAnimationSettings'],
+  'grid-layout': ['CapsuleMode', 'CapsuleOverridesSettings', 'WidgetGroups', 'Interaction', 'Displays'],
+  'grid-organize': ['DesktopOrganizationSettings'],
+  'grid-extras': ['SearchSettings', 'BackupRestoreSettings', 'General', 'PerformanceSettings', 'FeatureWidgets', 'QuickCaptureSettings',
+    'TodoSettings', 'MusicSettings', 'WeatherSettings', 'GlanceSettings', 'CloudBackupSettings', 'DataHealthSettings', 'CompatibilityDiagnosticsSettings'],
+} satisfies Record<GridTab, string[]>;
 const pageTab = (page: Page): SettingsTab => page === 'widgets' ? 'instances' : page;
 const pageOf = (tab: SettingsTab): Page => isWidgetTab(tab) ? 'widgets' : tab;
 type Destination = { tab: SettingsTab; label: string; id?: string; terms?: string };
@@ -42,7 +61,11 @@ const destinations: Destination[] = [
   { tab: 'appearance', label: '应用主题', id: 'app-theme', terms: '浮格蓝 深色 浅色 墨蓝 松烟 燕麦 雾紫 配色' },
   { tab: 'appearance', label: '宿主衬底', id: 'widget-backdrop', terms: '组件背景' },
   { tab: 'desktop', label: '侧栏偏好', id: 'panel-preferences', terms: '面板 宽度 遮罩 透明度 滑入 滑出 挂件 双击' },
-  { tab: 'desktop', label: '桌面格子', id: 'desktop-grid', terms: '整理 文件 Windows 桌面图标 恢复' },
+  { tab: 'grid-general', label: '桌面格子', id: 'grid-status', terms: '启用 暂停 管理 文件 映射 Windows 桌面图标 恢复' },
+  ...Object.entries(gridPages).flatMap(([tab, pages]) => pages.map(page => ({
+    tab: tab as GridTab, label: gridCatalog.Pages[page].Title, id: `grid-section-${page}`,
+    terms: gridCatalog.Pages[page].Rows.flatMap(row => [row.Title, ...(row.Children ?? []).map(child => child.Title)]).join(' '),
+  }))),
   { tab: 'desktop', label: '找回屏幕外组件', id: 'repair-windows', terms: '显示器 多屏' },
   { tab: 'shortcuts', label: '侧栏快捷键', id: 'panel-shortcuts', terms: 'Shift+Space 面板 键位 冲突' },
   { tab: 'shortcuts', label: '灵动通知快捷键', id: 'notification-shortcuts', terms: 'Alt+H Alt+M 显隐 静音 键位' },
@@ -199,7 +222,7 @@ export function SettingsSwitch({ label, checked, disabled, onChange }: {
 
 export function DesktopSettingsLink({ onClick }: { onClick: () => void }) {
   return <section className="settings-desktop-link">
-    <div><h2>桌面与侧栏</h2><p>管理桌面格子、侧栏和桌面挂件。</p>
+    <div><h2>桌面与侧栏</h2><p>管理侧栏和桌面挂件。</p>
       <button className="primary" type="button" onClick={onClick}>打开设置<ArrowRight aria-hidden /></button>
     </div>
     <div className="settings-desktop-art" aria-hidden="true">

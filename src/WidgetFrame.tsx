@@ -56,8 +56,9 @@ export function WidgetFrame({ instance, probe = false, page, assistantShell = fa
       if (s.verify) resource.searchParams.set('verify', s.verificationMode ?? '1');
       if (s.role) resource.searchParams.set('role', s.role);
       if (page) resource.searchParams.set('page', page);
-      if (s.packageId === 'local.souldesk.market' && s.role === 'details' && page?.startsWith('market-chart:')) {
-        resource.searchParams.set('chartSubscriptionRetry', '1');
+      if (s.packageId === 'local.souldesk.market') {
+        resource.searchParams.set('marketSubscriptionRetry', '1');
+        if (s.role === 'details' && page?.startsWith('market-chart:')) resource.searchParams.set('chartSubscriptionRetry', '1');
       }
       let handshake = 0;
       listener = async e => {

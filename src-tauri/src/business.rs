@@ -29,6 +29,32 @@ pub struct Service {
     pub network_ready: std::sync::atomic::AtomicBool,
 }
 impl Service {
+    fn poll(
+        &self,
+        sessions: &widgets::Sessions,
+        window: &str,
+        token: &str,
+        args: &Value,
+    ) -> AppResult<Value> {
+        // 创建订阅时已校验清单。包升级或实例移除在同一会话锁下撤销令牌。
+        let sessions = sessions.0.lock().map_err(err)?;
+        market_session(&sessions, window, token)?;
+        let id = args["subscriptionId"]
+            .as_str()
+            .ok_or("INVALID_ARGUMENT: 缺少订阅标识")?;
+        let (keys, sequence) = {
+            let mut subs = self.subscriptions.lock().map_err(err)?;
+            let sub = subs
+                .get_mut(id)
+                .filter(|s| s.owner == token)
+                .ok_or("SESSION_EXPIRED: 订阅已失效")?;
+            sub.sequence += 1;
+            (sub.keys.clone(), sub.sequence)
+        };
+        let snapshot = self.snapshot(&keys)?;
+        Ok(json!({"subscriptionId":id,"sequence":sequence,"data":snapshot}))
+    }
+
     pub fn feed_for(&self, market: &str) -> &Arc<market::Feed> {
         if market == "spot" {
             &self.spot
@@ -44,6 +70,35 @@ impl Service {
             feed.reconnect();
         }
     }
+
+    fn instruments(&self, args: &Value) -> AppResult<Value> {
+        let known = args.get("knownVersion");
+        if known.is_some_and(|value| !value.is_null() && !value.is_string()) {
+            return Err("INVALID_ARGUMENT: 行情目录版本无效".into());
+        }
+        let perpetual = self.feed.state.lock().map_err(err)?;
+        let spot = self.spot.state.lock().map_err(err)?;
+        let version =
+            known.map(|_| format!("{}:{}", perpetual.catalog_revision, spot.catalog_revision));
+        if let Some(version) = version.as_ref() {
+            if known.and_then(Value::as_str) == Some(version.as_str()) {
+                return Ok(json!({"version":version}));
+            }
+        }
+        let items: Vec<_> = perpetual
+            .catalog
+            .iter()
+            .chain(&spot.catalog)
+            .cloned()
+            .collect();
+        drop(spot);
+        drop(perpetual);
+        Ok(match version {
+            Some(version) => json!({"version":version,"items":items}),
+            None => json!(items),
+        })
+    }
+
     fn snapshot(&self, keys: &HashSet<MarketKey>) -> AppResult<Value> {
         let mut result = self.feed.snapshot_for(keys)?;
         let spot = self.spot.snapshot_for(keys)?;
@@ -74,9 +129,257 @@ impl Service {
     }
 }
 
+fn market_session<'a>(
+    sessions: &'a HashMap<String, widgets::Session>,
+    window: &str,
+    token: &str,
+) -> AppResult<&'a widgets::Session> {
+    let session = sessions
+        .get(token)
+        .filter(|s| s.window == window)
+        .ok_or("SESSION_EXPIRED: 请重新加载组件")?;
+    if session.preview.is_some() {
+        return Err("CAPABILITY_DENIED: 试加载不启用真实行情及警报".into());
+    }
+    Ok(session)
+}
+
+fn subscribe_quotes(
+    store: &Store,
+    subscriptions: &mut HashMap<String, Subscription>,
+    package: &str,
+    owner: &str,
+    keys: HashSet<MarketKey>,
+) -> AppResult<String> {
+    if package == crate::alert_notice::MARKET_PACKAGE {
+        // 官方行情每个会话只有一组报价观察。确认超时后，同一组键复用原订阅。
+        if let Some((id, _)) = subscriptions
+            .iter()
+            .find(|(_, sub)| sub.owner == owner && sub.keys == keys)
+        {
+            return Ok(id.clone());
+        }
+    }
+    if subscriptions
+        .values()
+        .filter(|sub| sub.owner == owner)
+        .count()
+        >= 4
+    {
+        return Err("LIMIT: 每会话最多4个订阅".into());
+    }
+    ensure_capacity(store, subscriptions, keys.iter().cloned())?;
+    let id = uuid::Uuid::new_v4().to_string();
+    subscriptions.insert(
+        id.clone(),
+        Subscription {
+            owner: owner.into(),
+            keys,
+            sequence: 0,
+        },
+    );
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instruments_returns_a_new_body_only_when_either_market_catalog_changes() {
+        let service = Service {
+            feed: market::Feed::new(NetworkConfig::Direct).0,
+            spot: market::Feed::for_market(NetworkConfig::Direct, "spot").0,
+            charts: Default::default(),
+            subscriptions: Default::default(),
+            network_ready: Default::default(),
+        };
+        let perpetual = market::Contract {
+            symbol: "BTCUSDT".into(),
+            base_asset: "BTC".into(),
+            quote_asset: "USDT".into(),
+            market: "usd_m".into(),
+            contract_type: "PERPETUAL".into(),
+            status: "TRADING".into(),
+            tick_size: "0.1".into(),
+        };
+        let mut spot = market::Contract {
+            market: "spot".into(),
+            contract_type: "SPOT".into(),
+            ..perpetual.clone()
+        };
+        let empty = service.instruments(&json!({"knownVersion":null})).unwrap();
+        assert_eq!(empty["items"], json!([]));
+        service
+            .feed
+            .state
+            .lock()
+            .unwrap()
+            .update_catalog(&[perpetual]);
+        let perpetual_only = service
+            .instruments(&json!({"knownVersion":empty["version"]}))
+            .unwrap();
+        assert_eq!(perpetual_only["items"].as_array().unwrap().len(), 1);
+        service
+            .spot
+            .state
+            .lock()
+            .unwrap()
+            .update_catalog(std::slice::from_ref(&spot));
+        let both = service
+            .instruments(&json!({"knownVersion":perpetual_only["version"]}))
+            .unwrap();
+        assert_eq!(both["items"].as_array().unwrap().len(), 2);
+        assert_eq!(service.instruments(&Value::Null).unwrap(), both["items"]);
+
+        let cached = json!({"knownVersion":both["version"]});
+        service
+            .spot
+            .state
+            .lock()
+            .unwrap()
+            .update_catalog(std::slice::from_ref(&spot));
+        assert_eq!(
+            service.instruments(&cached).unwrap(),
+            json!({"version":both["version"]})
+        );
+        spot.status = "BREAK".into();
+        service.spot.state.lock().unwrap().update_catalog(&[spot]);
+        let changed = service.instruments(&cached).unwrap();
+        assert_ne!(changed["version"], both["version"]);
+        assert_eq!(changed["items"][1]["status"], "BREAK");
+        assert!(service.instruments(&json!({"knownVersion":3})).is_err());
+    }
+
+    #[test]
+    fn market_subscription_retry_reuses_only_the_same_official_session_and_keys() {
+        let store = Store::open(
+            std::env::temp_dir().join(format!("souldesk-market-retry-{}", uuid::Uuid::new_v4())),
+        )
+        .unwrap();
+        let mut subscriptions = HashMap::new();
+        let package = crate::alert_notice::MARKET_PACKAGE;
+        let spot = MarketKey::spot("BTCUSDT");
+        let perpetual = MarketKey::binance("BTCUSDT", PriceKind::Last);
+        let keys = HashSet::from([spot.clone(), perpetual.clone()]);
+        let primary =
+            subscribe_quotes(&store, &mut subscriptions, package, "primary", keys.clone()).unwrap();
+        subscriptions.get_mut(&primary).unwrap().sequence = 3;
+        let retry = subscribe_quotes(
+            &store,
+            &mut subscriptions,
+            package,
+            "primary",
+            HashSet::from([perpetual, spot.clone()]),
+        )
+        .unwrap();
+        assert_eq!(retry, primary);
+        assert_eq!(subscriptions.len(), 1);
+        assert_eq!(subscriptions[&primary].sequence, 3);
+        let other =
+            subscribe_quotes(&store, &mut subscriptions, package, "details", keys.clone()).unwrap();
+        let changed = subscribe_quotes(
+            &store,
+            &mut subscriptions,
+            package,
+            "primary",
+            HashSet::from([spot]),
+        )
+        .unwrap();
+        assert_ne!(other, primary);
+        assert_ne!(changed, primary);
+        let legacy = subscribe_quotes(
+            &store,
+            &mut subscriptions,
+            "local.fixture.market",
+            "legacy",
+            keys.clone(),
+        )
+        .unwrap();
+        assert_ne!(
+            legacy,
+            subscribe_quotes(
+                &store,
+                &mut subscriptions,
+                "local.fixture.market",
+                "legacy",
+                keys
+            )
+            .unwrap()
+        );
+    }
+    #[test]
+    fn market_poll_reuses_owned_subscription_and_rejects_revoked_session() {
+        let store = Store::open(
+            std::env::temp_dir().join(format!("souldesk-market-poll-{}", uuid::Uuid::new_v4())),
+        )
+        .unwrap();
+        let mut manifest: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/surface/manifest.json"))
+                .unwrap();
+        manifest["capabilities"] = json!(["market.read"]);
+        let package = manifest["id"].as_str().unwrap();
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO widget_packages VALUES(?1,?2,'test','test')",
+                params![package, manifest.to_string()],
+            )
+            .unwrap();
+        let instance = widgets::create_instance(&store, package).unwrap();
+        let sessions = widgets::Sessions::default();
+        let active = widgets::open_session(&store, &sessions, "main", &instance).unwrap();
+        let token = active["token"].as_str().unwrap();
+        let service = Service {
+            feed: market::Feed::new(NetworkConfig::Direct).0,
+            spot: market::Feed::for_market(NetworkConfig::Direct, "spot").0,
+            charts: Default::default(),
+            subscriptions: Mutex::new(HashMap::from([
+                (
+                    "owned".into(),
+                    Subscription {
+                        owner: token.into(),
+                        keys: HashSet::from([MarketKey::spot("BTCUSDT")]),
+                        sequence: 0,
+                    },
+                ),
+                (
+                    "other".into(),
+                    Subscription {
+                        owner: "another-session".into(),
+                        keys: HashSet::new(),
+                        sequence: 0,
+                    },
+                ),
+            ])),
+            network_ready: Default::default(),
+        };
+        let owned = json!({"subscriptionId":"owned"});
+        let other = json!({"subscriptionId":"other"});
+        // 持有数据库锁时也能读已有订阅，避免把高频轮询重新耦合到清单查询。
+        let db = store.db.lock().unwrap();
+        assert!(service
+            .poll(&sessions, "another-window", token, &owned)
+            .is_err());
+        assert!(service.poll(&sessions, "main", token, &other).is_err());
+        assert_eq!(
+            service.poll(&sessions, "main", token, &owned).unwrap()["sequence"],
+            1
+        );
+        assert_eq!(
+            service.poll(&sessions, "main", token, &owned).unwrap()["sequence"],
+            2
+        );
+        drop(db);
+        widgets::remove_instance(&store, &sessions, &instance).unwrap();
+        assert!(service
+            .poll(&sessions, "main", token, &owned)
+            .unwrap_err()
+            .starts_with("SESSION_EXPIRED"));
+    }
+
     #[test]
     fn mixed_watchlist_retains_legacy_items_and_same_symbol_market_identity() {
         let store = Store::open(
@@ -288,6 +591,137 @@ mod tests {
             assert_eq!(gaps[0]["toUtcMs"], since + 900);
             assert_eq!(gaps[1]["fromUtcMs"], since + 300);
             assert_eq!(gaps[1]["toUtcMs"], since + 600);
+        }
+    }
+
+    #[tokio::test]
+    async fn market_stale_quotes_replay_only_verified_trades_without_reconnecting() {
+        use crate::alerts::{Condition, Direction, Mode};
+        use crate::market_replay::{history, read_checkpoint, Session};
+        use std::time::Duration;
+
+        for key in [
+            MarketKey::spot("BTCUSDT"),
+            MarketKey::binance("BTCUSDT", PriceKind::Last),
+            MarketKey::binance("BTCUSDT", PriceKind::Mark),
+        ] {
+            let store = Arc::new(
+                Store::open(
+                    std::env::temp_dir()
+                        .join(format!("souldesk-market-stale-{}", uuid::Uuid::new_v4())),
+                )
+                .unwrap(),
+            );
+            alert_store::save_rule(
+                &store,
+                &Rule {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    revision: 1,
+                    name: "过期报价补查".into(),
+                    key: key.clone(),
+                    direction: Direction::Up,
+                    threshold: "100".into(),
+                    mode: Mode::Repeat,
+                    condition: Condition::Cross,
+                    notification_channel: Default::default(),
+                    cooldown_ms: 0,
+                    enabled: true,
+                    notification: true,
+                    sound: false,
+                },
+                None,
+            )
+            .unwrap();
+            let replayable = key.price_kind == PriceKind::Last;
+            let (feed, _, tx, inputs) = market::Feed::for_alerts(
+                NetworkConfig::Direct,
+                if key.market == "spot" {
+                    "spot"
+                } else {
+                    "usd_m"
+                },
+            );
+            let consumer = tokio::spawn(consume_feed(
+                store.clone(),
+                feed.clone(),
+                inputs,
+                Some(Arc::new(Session::begin(&store, true).unwrap())),
+            ));
+            let since = crate::store::now_ms() - 8_000;
+            let touched = since + 100;
+            let resumed = since + 12_000;
+            let fixture = store.root.join("market-runtime");
+            std::fs::create_dir_all(&fixture).unwrap();
+            std::fs::write(
+                fixture.join("recovery-trades.json"),
+                json!([{"a":10,"p":"99","T":since},{"a":11,"p":"101","T":touched}]).to_string(),
+            )
+            .unwrap();
+            market::isolation_quote(&feed, &tx, &key, "99", since, 1, replayable.then_some(10))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while read_checkpoint(&store, &key).unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let (stage, mut staged) = tokio::sync::mpsc::channel(2);
+            market::isolation_quote(
+                &feed,
+                &stage,
+                &key,
+                "101",
+                touched,
+                2,
+                replayable.then_some(11),
+            )
+            .await
+            .unwrap();
+            market::isolation_quote(
+                &feed,
+                &stage,
+                &key,
+                "99",
+                resumed,
+                3,
+                replayable.then_some(12),
+            )
+            .await
+            .unwrap();
+            let expired = staged.recv().await.unwrap();
+            let mut fresh = staged.recv().await.unwrap();
+            assert!(current_quote_context(&feed, &expired).is_none());
+            assert!(current_quote_context(&feed, &fresh).is_some());
+            if key.market == "spot" {
+                // 连接读取器已过滤过期帧，只传递缺口时间。
+                fresh.skipped_stale = Some(touched);
+            } else {
+                // 帧在等待后台消费时变得过期。
+                tx.send(expired).await.unwrap();
+            }
+            tx.send(fresh).await.unwrap();
+            drop(tx);
+            consumer.await.unwrap();
+            assert_eq!(feed.generation.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                read_checkpoint(&store, &key).unwrap().unwrap().time,
+                resumed
+            );
+            let alerts = alert_store::list_events(&store, 0, 10).unwrap();
+            let gaps = history(&store).unwrap();
+            if replayable {
+                assert_eq!(alerts.len(), 1);
+                assert_eq!(alerts[0]["replayed"], true);
+                assert_eq!(alerts[0]["sourceUtcMs"], touched);
+                assert!(gaps.is_empty());
+            } else {
+                assert!(alerts.is_empty());
+                assert_eq!(gaps.len(), 1);
+                assert_eq!(gaps[0]["fromUtcMs"], since);
+                assert_eq!(gaps[0]["toUtcMs"], resumed);
+            }
         }
     }
     #[test]
@@ -820,14 +1254,11 @@ pub async fn gateway(
         }
         return Ok(value);
     }
-    let sessions = core.sessions.0.lock().map_err(err)?;
-    let session = sessions
-        .get(token)
-        .filter(|s| s.window == window)
-        .ok_or("SESSION_EXPIRED: 请重新加载组件")?;
-    if session.preview.is_some() {
-        return Err("CAPABILITY_DENIED: 试加载不启用真实行情及警报".into());
+    if method == "market.poll" {
+        return core.business.poll(&core.sessions, window, token, &args);
     }
+    let sessions = core.sessions.0.lock().map_err(err)?;
+    let session = market_session(&sessions, window, token)?;
     let definition:String=core.store.db.lock().map_err(err)?.query_row("SELECT p.manifest FROM widget_instances i JOIN widget_packages p ON p.id=i.package_id WHERE i.id=?1",[&session.instance],|r|r.get(0)).map_err(err)?;
     let manifest: widgets::Manifest = serde_json::from_str(&definition).map_err(err)?;
     let capability = if method.starts_with("alerts.") {
@@ -880,27 +1311,7 @@ pub async fn gateway(
             Ok(settings)
         }
         "market.catalog" => Ok(json!(core.business.feed.state.lock().map_err(err)?.catalog)),
-        "market.instruments" => {
-            let mut result = core
-                .business
-                .feed
-                .state
-                .lock()
-                .map_err(err)?
-                .catalog
-                .clone();
-            result.extend(
-                core.business
-                    .spot
-                    .state
-                    .lock()
-                    .map_err(err)?
-                    .catalog
-                    .iter()
-                    .cloned(),
-            );
-            Ok(json!(result))
-        }
+        "market.instruments" => core.business.instruments(&args),
         "watchlist.get" => Ok(json!(watchlist(&core.store, &session.instance)?)),
         "watchlist.getItems" => Ok(json!(watch_items(&core.store, &session.instance)?)),
         "watchlist.setItems" => {
@@ -946,31 +1357,13 @@ pub async fn gateway(
                 }
             }
             let mut subs = core.business.subscriptions.lock().map_err(err)?;
-            let keys = keys.into_iter().collect::<HashSet<_>>();
-            // 行情详情只持有一组报价监听。确认消息超时后的重试应得到同一个订阅。
-            if manifest.id == "local.souldesk.market"
-                && window == format!("detail-{}", session.instance)
-            {
-                if let Some((id, _)) = subs
-                    .iter()
-                    .find(|(_, sub)| sub.owner == token && sub.keys == keys)
-                {
-                    return Ok(json!({"subscriptionId":id}));
-                }
-            }
-            if subs.values().filter(|s| s.owner == token).count() >= 4 {
-                return Err("LIMIT: 每会话最多4个订阅".into());
-            }
-            ensure_capacity(&core.store, &subs, keys.iter().cloned())?;
-            let id = uuid::Uuid::new_v4().to_string();
-            subs.insert(
-                id.clone(),
-                Subscription {
-                    owner: token.into(),
-                    keys,
-                    sequence: 0,
-                },
-            );
+            let id = subscribe_quotes(
+                &core.store,
+                &mut subs,
+                &manifest.id,
+                token,
+                keys.into_iter().collect(),
+            )?;
             Ok(json!({"subscriptionId":id}))
         }
         "market.unsubscribe" => {
@@ -983,19 +1376,6 @@ pub async fn gateway(
             }
             subs.remove(id);
             Ok(Value::Null)
-        }
-        "market.poll" => {
-            let id = args["subscriptionId"]
-                .as_str()
-                .ok_or("INVALID_ARGUMENT: 缺少订阅标识")?;
-            let mut subs = core.business.subscriptions.lock().map_err(err)?;
-            let sub = subs
-                .get_mut(id)
-                .filter(|s| s.owner == token)
-                .ok_or("SESSION_EXPIRED: 订阅已失效")?;
-            sub.sequence += 1;
-            let snapshot = core.business.snapshot(&sub.keys)?;
-            Ok(json!({"subscriptionId":id,"sequence":sub.sequence,"data":snapshot}))
         }
         "alerts.list" => Ok(json!(alert_store::list_rules(&core.store)?
             .into_iter()
@@ -1067,15 +1447,19 @@ pub(crate) fn market_log_status(feed: &market::Feed, role: &str) -> AppResult<St
     .map_err(err)
 }
 
-pub fn start_feed(
+pub(crate) fn start_feed(
     app: &AppHandle,
     feed: Arc<market::Feed>,
     rx: tokio::sync::watch::Receiver<market::Desired>,
-    tx: tokio::sync::mpsc::Sender<market::Input>,
-    mut inputs: tokio::sync::mpsc::Receiver<market::Input>,
+    inputs: Option<market::AlertInputs>,
 ) {
+    // 独立展示进程直接更新快照，警报由独立核心判断。同进程模式仍消费有界输入。
+    let tx = inputs.map(|(tx, inputs)| {
+        let store = app.state::<Core>().store.clone();
+        tauri::async_runtime::spawn(consume_feed(store, feed.clone(), inputs, None));
+        tx
+    });
     let market_app = app.clone();
-    let runner = feed.clone();
     tauri::async_runtime::spawn(async move {
         while !market_app
             .state::<Core>()
@@ -1083,23 +1467,13 @@ pub fn start_feed(
             .network_ready
             .load(Ordering::Acquire)
         {
-            if runner.cancel.is_cancelled() {
+            if feed.cancel.is_cancelled() {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         let store = market_app.state::<Core>().store.clone();
-        market::run_shared(runner, rx, tx, Some(store)).await;
-    });
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let core = handle.state::<Core>();
-        if core.market_role.is_desktop() {
-            // 展示连接按视图订阅，规则由独立核心专属判断。
-            while inputs.recv().await.is_some() {}
-        } else {
-            consume_feed(core.store.clone(), feed, inputs, None).await;
-        }
+        market::run_shared(feed, rx, tx, Some(store)).await;
     });
 }
 
@@ -1109,6 +1483,8 @@ pub(crate) async fn consume_feed(
     mut inputs: tokio::sync::mpsc::Receiver<market::Input>,
     recovery: Option<Arc<crate::market_replay::Session>>,
 ) {
+    use crate::market_replay::Discontinuity;
+
     struct LiveCheckpoint {
         saved_at: std::time::Instant,
         generation: u64,
@@ -1117,6 +1493,7 @@ pub(crate) async fn consume_feed(
     let mut engine = alert_store::Engine::default();
     let mut maintenance = std::time::Instant::now();
     let mut checkpoints = HashMap::<MarketKey, LiveCheckpoint>::new();
+    let mut stale_since = HashMap::<MarketKey, u64>::new();
     let report = |error: &str| {
         if let Err(log_error) = store.log("error", error) {
             eprintln!("行情后台：{error}（保存日志失败：{log_error}）");
@@ -1129,7 +1506,15 @@ pub(crate) async fn consume_feed(
         if input.observation.generation != feed.generation.load(Ordering::SeqCst) {
             continue;
         }
+        let key = &input.observation.key;
+        let rejected_at = input.observation.source_utc_ms;
+        if let Some(since) = input.skipped_stale {
+            remember_stale(&mut stale_since, key, since);
+        }
         let Some(context) = current_quote_context(&feed, &input) else {
+            if recovery.is_some() {
+                remember_stale(&mut stale_since, key, rejected_at);
+            }
             continue;
         };
         input.context = context;
@@ -1140,18 +1525,31 @@ pub(crate) async fn consume_feed(
             if recovery.is_some() {
                 if let Ok(keys) = rule_keys(&store) {
                     checkpoints.retain(|key, _| keys.contains(key));
+                    stale_since.retain(|key, _| keys.contains(key));
                 }
             }
             maintenance = std::time::Instant::now();
         }
-        let key = &input.observation.key;
         let last = checkpoints.get(key);
         let reconnect = last.filter(|last| last.generation != input.observation.generation);
-        input.observation.recovered |= reconnect.is_some();
-        let save_checkpoint =
-            reconnect.is_some() || last.is_none_or(|last| last.saved_at.elapsed().as_secs() >= 1);
+        let skipped = stale_since.get(key).copied();
+        input.observation.recovered |= reconnect.is_some() || skipped.is_some();
+        let save_checkpoint = reconnect.is_some()
+            || skipped.is_some()
+            || last.is_none_or(|last| last.saved_at.elapsed().as_secs() >= 1);
         let mut progress = if let Some(recovery) = &recovery {
             let network = feed.desired.borrow().network.clone();
+            let discontinuity = reconnect
+                .filter(|prior| !prior.data.rules.is_empty())
+                .map(|prior| Discontinuity::Reconnected(&prior.data))
+                .or_else(|| {
+                    skipped.map(|since| Discontinuity::Stale {
+                        since,
+                        baseline: last
+                            .filter(|prior| !prior.data.rules.is_empty())
+                            .map(|prior| &prior.data),
+                    })
+                });
             match recovery
                 .prepare(
                     &store,
@@ -1159,9 +1557,7 @@ pub(crate) async fn consume_feed(
                     last.is_none(),
                     save_checkpoint,
                     &network,
-                    reconnect
-                        .filter(|prior| !prior.data.rules.is_empty())
-                        .map(|prior| &prior.data),
+                    discontinuity,
                 )
                 .await
             {
@@ -1183,10 +1579,14 @@ pub(crate) async fn consume_feed(
             continue;
         }
         let Some(context) = current_quote_context(&feed, &input) else {
+            if recovery.is_some() {
+                remember_stale(&mut stale_since, key, rejected_at);
+            }
             continue;
         };
         match engine.process_live(&store, &input.observation, context, progress.as_mut()) {
             Ok(events) => {
+                stale_since.remove(key);
                 if let Some(progress) = progress {
                     let saved_at = last
                         .filter(|_| !save_checkpoint)
@@ -1222,6 +1622,14 @@ pub(crate) async fn consume_feed(
                 feed.generation.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+}
+
+fn remember_stale(stale_since: &mut HashMap<MarketKey, u64>, key: &MarketKey, time: u64) {
+    if let Some(since) = stale_since.get_mut(key) {
+        *since = (*since).min(time);
+    } else {
+        stale_since.insert(key.clone(), time);
     }
 }
 

@@ -376,7 +376,7 @@ async fn run_core(store: Arc<Store>, check: bool) -> AppResult<()> {
     let mut fixture = None;
     let mut recovery_fixture_sent = false;
     for name in ["usd_m", "spot"] {
-        let (feed, desired, tx, input) = market::Feed::for_market(NetworkConfig::Direct, name);
+        let (feed, desired, tx, input) = market::Feed::for_alerts(NetworkConfig::Direct, name);
         tokio::spawn(business::consume_feed(
             store.clone(),
             feed.clone(),
@@ -483,7 +483,7 @@ async fn run_core(store: Arc<Store>, check: bool) -> AppResult<()> {
                         tokio::spawn(market::run_shared(
                             feed.clone(),
                             desired,
-                            tx,
+                            Some(tx),
                             Some(store.clone()),
                         ));
                     }

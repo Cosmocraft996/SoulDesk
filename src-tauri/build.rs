@@ -35,6 +35,7 @@ fn main() {
             "job_widget_request",
             "job_surface_failed",
             "window_action",
+            "desktop_grid_settings",
             "set_shortcut",
             "set_autostart",
             "schedule_test",

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { ArrowUpRight, DatabaseBackup, Eye, EyeOff, Grid2X2, LayoutGrid, Moon, PanelRight, Plus, Power, Scan, Layers } from 'lucide-react';
+import { DatabaseBackup, Eye, EyeOff, LayoutGrid, Moon, PanelRight, Plus, Power, Scan, Layers } from 'lucide-react';
 import appPackage from '../package.json' with { type: 'json' };
 import lucideLicense from '../docs/licenses/lucide-0.563.0.txt?raw';
 import { invoke } from './host';
@@ -18,7 +18,8 @@ import { PanelGroups, MovePanelGroupDialog, ungrouped, type PanelGroupsState, ty
 import { WidgetSurface, type SurfaceAction } from './WidgetSurface';
 import { Icon } from './Icon';
 import { UpdateSettings, type UpdateState } from './UpdateSettings';
-import { DesktopSettingsLink, SettingsGroup, SettingsLayout, SettingsRow, SettingsSwitch, settingsTab, type SettingsTab } from './SettingsLayout';
+import { DesktopSettingsLink, isGridTab, SettingsGroup, SettingsLayout, SettingsRow, SettingsSwitch, settingsTab, type SettingsTab } from './SettingsLayout';
+import { DesktopGridSettings } from './DesktopGridSettings';
 import type { PanelLayout } from './panel-layout';
 
 interface Package { id: string; name: string; version: string; digest?: string; capabilities?: string[]; defaultSize: { width: number; height: number }; minSize: { width: number; height: number } }
@@ -377,7 +378,8 @@ export function App() {
         {data?.hiddenAll && (tab === 'gallery' || tab === 'library' || tab === 'instances') &&
           <div className="notice">所有组件当前隐藏。请先恢复显示，再添加或显示单个组件。<button disabled={busy} onClick={() => void run(() => action('restore-all'))}>恢复组件显示</button></div>}
       </>}>
-      {tab === 'gallery' ? <OfficialGallery packages={data?.packages ?? []}
+      {isGridTab(tab) ? <DesktopGridSettings tab={tab} onComponents={() => navigate('library')} />
+      : tab === 'gallery' ? <OfficialGallery packages={data?.packages ?? []}
         instances={data?.instances ?? []} unavailable={busy || !data} canAdd={!data?.hiddenAll}
         onAdd={packageId => void run(() => invoke('create_instance', { packageId }), '已添加到侧边面板')}
         onUninstall={unregister} onManage={managePackageInstances} onRefresh={refresh} />
@@ -512,11 +514,7 @@ export function App() {
         <p>未锁定时，移出侧栏或失焦 3 秒后收起，点击外部立即收起。锁定时，点击外部会置底，点击挂件切换置顶和置底。</p>
         {panelControls}
       </section>
-      <SettingsGroup title="桌面与格子">
-        <SettingsRow id="desktop-grid" icon={Grid2X2} title="桌面格子" description="在桌面上分组文件和快捷方式，保留原路径。">
-          <button disabled={busy || !data} onClick={() => void run(() => action('desktop-grid'))}>打开格子管理<ArrowUpRight aria-hidden /></button>
-          <button disabled={busy || !data} onClick={() => void run(() => action('desktop-grid-restore'))}>恢复 Windows 桌面图标</button>
-        </SettingsRow>
+      <SettingsGroup title="桌面组件">
         <SettingsRow id="repair-windows" icon={Scan} title="找回屏幕外组件" description="将屏幕外的组件移回可操作的位置。">
           <button disabled={busy || !data} onClick={() => void run(() => action('repair'), '已校正可达位置')}>找回组件</button>
         </SettingsRow>

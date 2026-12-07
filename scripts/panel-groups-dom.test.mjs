@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import ts from 'typescript';
+import { readGridSettingsCatalog } from './desktop-grid-catalog.ts';
 
 const dom = new JSDOM('<div id="root"></div>', { url: 'http://fixture.local/?panel=1' });
 for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'HTMLDialogElement', 'HTMLInputElement', 'Element', 'Node', 'Event', 'MouseEvent', 'location']) {
@@ -48,6 +49,7 @@ function moduleUrl(name) {
     const url = specifier.endsWith('?raw') ? dataUrl('export default ' + JSON.stringify(readFileSync(new URL(`../src/${specifier.slice(0, -4)}`, import.meta.url), 'utf8')))
       : specifier.endsWith('.svg') ? moduleUrl(specifier)
       : specifier.startsWith('./') ? moduleUrl(specifier.slice(2))
+      : specifier === 'virtual:desktop-grid-settings' ? dataUrl('export default ' + JSON.stringify(readGridSettingsCatalog()))
       : specifier === '@tauri-apps/api/core' ? dataUrl('export const isTauri=()=>true;')
       : specifier === '@tauri-apps/api/event' ? dataUrl(`
         export const listen=async(name,callback,{target}={})=>{
@@ -119,6 +121,17 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
     async invoke(command, args) {
       f.calls.push([command, args]);
       if (command === 'snapshot') return { ...structuredClone(state), panelScroll: positions.get(state.panelGroups?.active ?? null) };
+      if (command === 'desktop_grid_settings') {
+        const grid = f.grid ??= {
+          Active: false, CanEnable: true, Status: 'Windows 桌面图标正在显示', Isolated: false,
+          Preferences: {}, Displays: [], Boxes: [], DefaultCollapseMode: 'Smart',
+          PreferenceRows: [{ Row: 'Settings.ShowFileExtensions.Title', Key: 'ShowFileExtensions', Kind: 'toggle' }],
+        };
+        const { Action, Key, Value } = args.request;
+        if (Action === 'enabled') grid.Active = Value === 'true';
+        if (Action === 'setting') grid.Preferences[Key] = Value;
+        return structuredClone(grid);
+      }
       if (command === 'notification_settings') {
         const { type, percent, days } = args.command;
         if (['history', 'history-retention', 'clear-history'].includes(type)) {
@@ -188,6 +201,31 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
   return f;
 }
 test.after(() => dom.window.close());
+
+test('桌面格子使用独立设置分类，暂停时可保存并从同一入口操作', async () => {
+  const f = await fixture({ query: '?tab=grid-general' });
+  try {
+    const menu = [...document.querySelectorAll('.settings-nav-group')].find(group => group.firstElementChild.textContent === '桌面格子');
+    assert.equal(menu.querySelectorAll('button').length, 6);
+    assert.ok(document.querySelector('#grid-status'));
+    await click(textButton(document, '启用格子'));
+    assert.ok(textButton(document, '暂停格子'));
+    await click(textButton(document, '暂停格子'));
+    await click(textButton(menu, '文件与堆栈'));
+    const extensions = button('显示文件后缀名');
+    assert.equal(extensions.checked, false);
+    await click(extensions);
+    assert.equal(f.grid.Preferences.ShowFileExtensions, 'true');
+    assert.equal(button('显示文件后缀名').checked, true);
+    await click(textButton(menu, '桌面整理'));
+    await click(textButton(document, '预览搬移'));
+    assert.deepEqual(f.calls.find(([command, args]) => command === 'desktop_grid_settings' && args.request.Key === 'preview-move'),
+      ['desktop_grid_settings', { request: { Action: 'command', Key: 'preview-move' } }]);
+    await click(textButton(document, '桌面与侧栏'));
+    assert.equal(document.querySelector('#grid-status'), null);
+    assert.equal(textButton(document, '恢复 Windows 桌面图标'), undefined);
+  } finally { await f.close(); }
+});
 
 test('独立详情只响应投递给本实例窗口的切页事件', async () => {
   for (const [current, other] of [['a', 'b'], ['b', 'a']]) {
@@ -727,7 +765,7 @@ test('设置入口、搜索和宿主通知跳转打开对应分类', async () =>
   });
   try {
     assert.equal(title(), '常规');
-    assert.equal(document.querySelectorAll('[aria-label="设置分类"] button').length, 8);
+    assert.equal(document.querySelectorAll('[aria-label="设置分类"] button').length, 14);
     assert.equal(document.querySelector('[aria-label="组件管理分类"]'), null);
     await click(textButton(document, '组件管理'));
     assert.equal(title(), '组件管理');

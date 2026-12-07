@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-grid-settings"
+description = "Enables the desktop_grid_settings command without any pre-configured scope."
+commands.allow = ["desktop_grid_settings"]
+
+[[permission]]
+identifier = "deny-desktop-grid-settings"
+description = "Denies the desktop_grid_settings command without any pre-configured scope."
+commands.deny = ["desktop_grid_settings"]

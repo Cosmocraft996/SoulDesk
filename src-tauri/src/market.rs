@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const STREAM_LIMIT: usize = 900;
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(600);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Contract {
     pub symbol: String,
@@ -97,7 +97,7 @@ fn parse_market_catalog(text: &str, market: &str) -> AppResult<Vec<Contract>> {
     Ok(result)
 }
 
-pub enum Parsed {
+pub enum Parsed<P = String> {
     Session {
         event: String,
         value: Value,
@@ -108,7 +108,7 @@ pub enum Parsed {
     },
     Price {
         key: MarketKey,
-        price: String,
+        price: P,
         time: u64,
         trade_id: Option<u64>,
     },
@@ -122,23 +122,54 @@ pub fn parse_frame(
     catalog: &[Contract],
     desired: &HashSet<MarketKey>,
 ) -> AppResult<Option<Parsed>> {
-    parse_market_frame(text, catalog, desired, "usd_m")
+    let value = serde_json::from_str(text).map_err(err)?;
+    parse_frame_with(
+        &value,
+        desired,
+        "usd_m",
+        |symbol| catalog.iter().find(|contract| contract.symbol == symbol),
+        |raw, _| raw.to_owned(),
+    )
 }
 
+fn find_sorted_contract<'a>(catalog: &'a [Contract], symbol: &str) -> Option<&'a Contract> {
+    catalog
+        .binary_search_by(|contract| contract.symbol.as_str().cmp(symbol))
+        .ok()
+        .map(|index| &catalog[index])
+}
+
+type LivePrice = (String, alerts::Price);
+
 fn parse_market_frame(
-    text: &str,
+    value: &Value,
     catalog: &[Contract],
     desired: &HashSet<MarketKey>,
     market: &str,
-) -> AppResult<Option<Parsed>> {
-    let value: Value = serde_json::from_str(text).map_err(err)?;
+) -> AppResult<Option<Parsed<LivePrice>>> {
+    parse_frame_with(
+        value,
+        desired,
+        market,
+        |symbol| find_sorted_contract(catalog, symbol),
+        |raw, amount| (raw.to_owned(), amount),
+    )
+}
+
+fn parse_frame_with<'a, P>(
+    value: &Value,
+    desired: &HashSet<MarketKey>,
+    market: &str,
+    find_contract: impl FnOnce(&str) -> Option<&'a Contract>,
+    map_price: impl FnOnce(&str, alerts::Price) -> P,
+) -> AppResult<Option<Parsed<P>>> {
     if value.get("id").is_some() {
         if value.get("code").is_some() {
             return Err("SUBSCRIBE_FAILED: 交易所拒绝订阅".into());
         }
         return Ok(None);
     }
-    let data = value.get("data").unwrap_or(&value);
+    let data = value.get("data").unwrap_or(value);
     let stream_name = value["stream"].as_str();
     let event = data["e"].as_str();
     let known_session = matches!(
@@ -191,7 +222,7 @@ fn parse_market_frame(
                 .into(),
         }));
     }
-    let Some(contract) = catalog.iter().find(|c| c.symbol == symbol) else {
+    let Some(contract) = find_contract(symbol) else {
         return Err("UNKNOWN_CONTRACT: 报价不在当前目录".into());
     };
     if contract.status != "TRADING" {
@@ -235,10 +266,10 @@ fn parse_market_frame(
         return Ok(None);
     }
     let price = data["p"].as_str().ok_or("INVALID_PRICE: 缺少价格")?;
-    alerts::parse_price(price)?;
+    let amount = alerts::parse_price(price)?;
     Ok(Some(Parsed::Price {
         key,
-        price: price.into(),
+        price: map_price(price, amount),
         time: if kind == PriceKind::Last {
             data["T"]
                 .as_u64()
@@ -271,6 +302,29 @@ pub struct Quote {
     #[serde(skip)]
     received: u64,
 }
+
+type IndexedQuotes = HashMap<MarketKey, (u64, Quote)>;
+
+fn ordered_quotes<'a>(
+    quotes: &'a IndexedQuotes,
+    keys: Option<&HashSet<MarketKey>>,
+) -> Vec<&'a Quote> {
+    let mut entries: Vec<_> = match keys {
+        Some(keys) => keys.iter().filter_map(|key| quotes.get(key)).collect(),
+        None => quotes.values().collect(),
+    };
+    // 保持快照中最近写入的报价排在后面。
+    entries.sort_unstable_by_key(|(sequence, _)| *sequence);
+    entries.into_iter().map(|(_, quote)| quote).collect()
+}
+
+fn serialize_quotes<S>(quotes: &IndexedQuotes, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    ordered_quotes(quotes, None).serialize(serializer)
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -278,7 +332,10 @@ pub struct Snapshot {
     pub catalog: Vec<Contract>,
     #[serde(skip)]
     catalog_sample: Option<CatalogSample>,
-    pub quotes: Vec<Quote>,
+    #[serde(skip)]
+    pub(crate) catalog_revision: u64,
+    #[serde(serialize_with = "serialize_quotes")]
+    quotes: IndexedQuotes,
     pub tickers: HashMap<String, Value>,
     pub status: String,
     pub error: Option<String>,
@@ -303,6 +360,28 @@ struct CatalogSample {
 }
 
 impl Snapshot {
+    fn record_quote(&mut self, quote: Quote, source_now: u64) {
+        self.received += 1;
+        self.source_now = Some(source_now);
+        if let Some(entry) = self.quotes.get_mut(&quote.key) {
+            *entry = (self.received, quote);
+        } else {
+            self.quotes
+                .insert(quote.key.clone(), (self.received, quote));
+        }
+    }
+
+    fn retain_quotes(&mut self, keys: &HashSet<MarketKey>) {
+        self.quotes.retain(|key, _| keys.contains(key));
+    }
+
+    pub(crate) fn update_catalog(&mut self, catalog: &[Contract]) {
+        if self.catalog != catalog {
+            self.catalog = catalog.to_vec();
+            self.catalog_revision += 1;
+        }
+    }
+
     fn reusable_catalog(&self, config: &Desired, now: Instant) -> Option<Vec<Contract>> {
         let sample = self.catalog_sample.as_ref()?;
         (sample.network == config.network
@@ -314,7 +393,8 @@ impl Snapshot {
 
 pub struct Feed {
     pub market: &'static str,
-    queue: tokio::sync::mpsc::WeakSender<Input>,
+    alerts_only: bool,
+    queue: Option<mpsc::WeakSender<Input>>,
     pub processing: Mutex<()>,
     pub desired: watch::Sender<Desired>,
     pub state: Arc<Mutex<Snapshot>>,
@@ -328,7 +408,9 @@ pub struct Input {
     pub observation: Observation,
     pub context: Context,
     pub trade_id: Option<u64>,
+    pub skipped_stale: Option<u64>,
 }
+pub(crate) type AlertInputs = (mpsc::Sender<Input>, mpsc::Receiver<Input>);
 
 // 仅由带独立目录标记的验收进程调用，经正式解析器和有界警报流提交。
 pub(crate) async fn isolation_fixture(
@@ -389,16 +471,17 @@ pub(crate) async fn isolation_quote(
     }
     let Some(Parsed::Price {
         key,
-        price,
+        price: (price, _),
         time,
         trade_id,
-    }) = parse_market_frame(&frame.to_string(), &catalog, &keys, feed.market)?
+    }) = parse_market_frame(&frame, &catalog, &keys, feed.market)?
     else {
         return Err("正式行情解析器没有接收测试报价".into());
     };
     let received_mono_ms = feed.origin.elapsed().as_millis() as u64;
     tx.send(Input {
         trade_id,
+        skipped_stale: None,
         observation: Observation {
             key,
             price,
@@ -442,16 +525,56 @@ impl Feed {
         mpsc::Sender<Input>,
         mpsc::Receiver<Input>,
     ) {
+        Self::for_role(network, market, false)
+    }
+    pub(crate) fn for_alerts(
+        network: NetworkConfig,
+        market: &'static str,
+    ) -> (
+        Arc<Self>,
+        watch::Receiver<Desired>,
+        mpsc::Sender<Input>,
+        mpsc::Receiver<Input>,
+    ) {
+        Self::for_role(network, market, true)
+    }
+    pub(crate) fn for_display(
+        network: NetworkConfig,
+        market: &'static str,
+    ) -> (Arc<Self>, watch::Receiver<Desired>) {
+        Self::open(network, market, false, None)
+    }
+    fn for_role(
+        network: NetworkConfig,
+        market: &'static str,
+        alerts_only: bool,
+    ) -> (
+        Arc<Self>,
+        watch::Receiver<Desired>,
+        mpsc::Sender<Input>,
+        mpsc::Receiver<Input>,
+    ) {
+        let (tx, inputs) = mpsc::channel(2048);
+        let (feed, rx) = Self::open(network, market, alerts_only, Some(tx.downgrade()));
+        (feed, rx, tx, inputs)
+    }
+
+    fn open(
+        network: NetworkConfig,
+        market: &'static str,
+        alerts_only: bool,
+        queue: Option<mpsc::WeakSender<Input>>,
+    ) -> (Arc<Self>, watch::Receiver<Desired>) {
         let (desired, rx) = watch::channel(Desired {
             network,
             keys: HashSet::new(),
             reconnect: 0,
         });
-        let (tx, inputs) = mpsc::channel(2048);
         (
             Arc::new(Self {
                 market,
-                queue: tx.downgrade(),
+                alerts_only,
+                queue,
                 processing: Mutex::new(()),
                 desired,
                 state: Default::default(),
@@ -462,8 +585,6 @@ impl Feed {
                 candles: Default::default(),
             }),
             rx,
-            tx,
-            inputs,
         )
     }
     pub fn snapshot(&self) -> AppResult<Value> {
@@ -482,11 +603,7 @@ impl Feed {
     }
     fn snapshot_inner(&self, keys: Option<&HashSet<MarketKey>>) -> AppResult<Value> {
         let state = self.state.lock().map_err(err)?;
-        let quotes = state
-            .quotes
-            .iter()
-            .filter(|q| keys.is_none_or(|keys| keys.contains(&q.key)))
-            .collect::<Vec<_>>();
+        let quotes = ordered_quotes(&state.quotes, keys);
         let mut v = if let Some(keys) = keys {
             let tickers = state
                 .tickers
@@ -522,7 +639,8 @@ impl Feed {
         v["sourceNow"] = json!(source_now);
         v["queueDepth"] = json!(self
             .queue
-            .upgrade()
+            .as_ref()
+            .and_then(mpsc::WeakSender::upgrade)
             .map(|s| s.max_capacity() - s.capacity())
             .unwrap_or(0));
         Ok(v)
@@ -534,8 +652,8 @@ impl Feed {
             return Ok(0);
         }
         Ok(s.quotes
-            .iter()
-            .filter(|q| {
+            .values()
+            .filter(|(_, q)| {
                 q.key.price_kind == PriceKind::Mark
                     && q.generation == s.generation
                     && mono.saturating_sub(q.received) <= 10000
@@ -577,7 +695,7 @@ impl Feed {
     }
 
     fn connection_streams(&self, keys: &HashSet<MarketKey>) -> AppResult<BTreeSet<String>> {
-        let mut set = streams(keys);
+        let mut set = streams_for(keys, !self.alerts_only);
         if self.market == "spot" {
             set.remove("!contractInfo");
             set.remove("tradingSession");
@@ -591,6 +709,10 @@ impl Feed {
     }
 }
 pub fn streams(keys: &HashSet<MarketKey>) -> BTreeSet<String> {
+    streams_for(keys, true)
+}
+
+fn streams_for(keys: &HashSet<MarketKey>, display_tickers: bool) -> BTreeSet<String> {
     let mut result = BTreeSet::new();
     for k in keys {
         result.insert(format!(
@@ -602,7 +724,9 @@ pub fn streams(keys: &HashSet<MarketKey>) -> BTreeSet<String> {
                 "markPrice@1s"
             }
         ));
-        result.insert(format!("{}@ticker", k.symbol.to_lowercase()));
+        if display_tickers {
+            result.insert(format!("{}@ticker", k.symbol.to_lowercase()));
+        }
     }
     if !keys.is_empty() {
         result.insert("!contractInfo".into());
@@ -656,23 +780,33 @@ impl RetryBackoff {
     }
 }
 
-fn log_route_recovery(store: Option<&crate::store::Store>, market: &str) {
+fn log_market_phase(
+    store: Option<&crate::store::Store>,
+    feed: &Feed,
+    event: &str,
+    mut fields: Value,
+) {
     if let Some(store) = store {
-        let _ = store.log(
-            "market",
-            &json!({"market":market,"event":"route-restored"}).to_string(),
-        );
+        fields["market"] = json!(feed.market);
+        fields["consumer"] = json!(if feed.alerts_only {
+            "alerts"
+        } else {
+            "display"
+        });
+        fields["event"] = json!(event);
+        fields["generation"] = json!(feed.generation.load(Ordering::SeqCst));
+        let _ = store.log("market", &fields.to_string());
     }
 }
 
 pub async fn run(feed: Arc<Feed>, desired: watch::Receiver<Desired>, tx: mpsc::Sender<Input>) {
-    run_shared(feed, desired, tx, None).await;
+    run_shared(feed, desired, Some(tx), None).await;
 }
 
 pub(crate) async fn run_shared(
     feed: Arc<Feed>,
     desired: watch::Receiver<Desired>,
-    tx: mpsc::Sender<Input>,
+    tx: Option<mpsc::Sender<Input>>,
     store: Option<Arc<crate::store::Store>>,
 ) {
     let endpoints = if feed.market == "spot" {
@@ -689,7 +823,7 @@ pub(crate) async fn run_shared(
 async fn run_endpoints(
     feed: Arc<Feed>,
     mut desired: watch::Receiver<Desired>,
-    tx: mpsc::Sender<Input>,
+    tx: Option<mpsc::Sender<Input>>,
     endpoints: Endpoints,
     store: Option<Arc<crate::store::Store>>,
 ) {
@@ -702,7 +836,7 @@ async fn run_endpoints(
         let result = tokio::select! {
             biased;
             _=feed.cancel.cancelled()=>Err("CANCELLED".into()),
-            result=connection(&feed, &mut desired, &config, &tx, &endpoints, store.as_deref(), &mut retry)=>result,
+            result=connection(&feed, &mut desired, &config, tx.as_ref(), &endpoints, store.as_deref(), &mut retry)=>result,
         };
         feed.invalidate();
         if feed.cancel.is_cancelled() {
@@ -716,15 +850,29 @@ async fn run_endpoints(
             Err(e) => feed.status("reconnecting", Some(e)),
         }
         let delay = retry.next_delay();
-        tokio::select! {
+        let waiting = Instant::now();
+        log_market_phase(
+            store.as_deref(),
+            &feed,
+            "retry-wait-start",
+            json!({"plannedMs":delay.as_millis()}),
+        );
+        let wake = tokio::select! {
             biased;
             _=feed.cancel.cancelled()=>break,
-            _=desired.changed()=>{retry = RetryBackoff::default();},
+            _=desired.changed()=>{retry = RetryBackoff::default(); "subscription-changed"},
             _=retry.wait_for_route_recovery(network::has_default_route), if cfg!(windows)=>{
-                log_route_recovery(store.as_deref(), feed.market);
+                log_market_phase(store.as_deref(), &feed, "route-restored", json!({}));
+                "route-restored"
             },
-            _=tokio::time::sleep(delay)=>{}
-        }
+            _=tokio::time::sleep(delay)=>"timer"
+        };
+        log_market_phase(
+            store.as_deref(),
+            &feed,
+            "retry-wait-end",
+            json!({"waitMs":waiting.elapsed().as_millis(),"wake":wake}),
+        );
     }
     feed.status("stopped", None);
 }
@@ -733,7 +881,7 @@ async fn connection(
     feed: &Feed,
     desired: &mut watch::Receiver<Desired>,
     config: &Desired,
-    tx: &mpsc::Sender<Input>,
+    tx: Option<&mpsc::Sender<Input>>,
     endpoints: &Endpoints,
     store: Option<&crate::store::Store>,
     retry: &mut RetryBackoff,
@@ -741,6 +889,7 @@ async fn connection(
     use crate::market_rest::{self, Budget};
     feed.status("connecting", None);
     let cancel = feed.cancel.child_token();
+    let connecting_at = Instant::now();
     let bootstrap = async {
         let start = Instant::now();
         let budget = Budget::for_market(feed.market);
@@ -774,7 +923,7 @@ async fn connection(
                 .await?;
                 let catalog = parse_market_catalog(&text, feed.market)?;
                 let mut state = feed.state.lock().map_err(err)?;
-                state.catalog.clone_from(&catalog);
+                state.update_catalog(&catalog);
                 state.catalog_sample = Some(CatalogSample {
                     checked_at: Instant::now(),
                     network: config.network.clone(),
@@ -791,23 +940,26 @@ async fn connection(
         _=feed.cancel.cancelled()=>return Err("CANCELLED".into()),
         _=desired.changed()=>return Ok(()),
         _=retry.wait_for_route_recovery(network::has_default_route), if watching_route=>{
-            log_route_recovery(store, feed.market);
+            log_market_phase(store, feed, "route-restored", json!({}));
             return Ok(());
         },
         r=bootstrap=>r?,
     };
     *feed.source_clock.lock().map_err(err)? = Some((source, anchor));
     if config.keys.is_empty() {
-        feed.status("idle", None);
+        {
+            let mut state = feed.state.lock().map_err(err)?;
+            state.quotes.clear();
+            state.status = "idle".into();
+            state.error = None;
+        }
         tokio::select! {_=feed.cancel.cancelled()=>{},_=desired.changed()=>{},_=tokio::time::sleep(Duration::from_secs(600))=>{}}
         return Ok(());
     }
     let supported = |keys: &HashSet<MarketKey>| {
         keys.iter()
             .filter(|k| {
-                catalog
-                    .iter()
-                    .any(|c| c.symbol == k.symbol && c.status == "TRADING")
+                find_sorted_contract(&catalog, &k.symbol).is_some_and(|c| c.status == "TRADING")
             })
             .cloned()
             .collect::<HashSet<_>>()
@@ -823,28 +975,61 @@ async fn connection(
         active.iter().cloned().collect::<Vec<_>>().join("/")
     );
     let url = url::Url::parse(&url).map_err(err)?.to_string();
-    let mut ws = tokio::select! {
+    let handshaking_at = Instant::now();
+    log_market_phase(
+        store,
+        feed,
+        "websocket-handshake-start",
+        json!({"bootstrapMs":connecting_at.elapsed().as_millis()}),
+    );
+    let socket = tokio::select! {
         biased;
         _=desired.changed()=>return Ok(()),
         _=retry.wait_for_route_recovery(network::has_default_route), if watching_route=>{
-            log_route_recovery(store, feed.market);
+            log_market_phase(store, feed, "route-restored", json!({}));
             return Ok(());
         },
-        r=network::connect_ws(&config.network,&url,&cancel)=>r?,
+        r=network::connect_ws(&config.network,&url,&cancel)=>r,
     };
+    let connected_at = Instant::now();
+    let handshake_ms = connected_at.duration_since(handshaking_at).as_millis();
+    if socket.is_err() {
+        log_market_phase(
+            store,
+            feed,
+            "websocket-handshake-failed",
+            json!({"handshakeMs":handshake_ms}),
+        );
+    }
+    let mut ws = socket?;
     let generation = {
         let _guard = feed.processing.lock().map_err(err)?;
         feed.generation.fetch_add(1, Ordering::SeqCst) + 1
     };
     {
         let mut s = feed.state.lock().map_err(err)?;
+        s.retain_quotes(&keys);
         s.generation = generation;
         s.subscriptions = active.len();
         s.status = "connected".into();
         s.error = None;
     }
+    log_market_phase(
+        store,
+        feed,
+        "websocket-connected",
+        json!({"handshakeMs":handshake_ms}),
+    );
     let mut ordinal = 0;
-    let mut last = HashMap::<MarketKey, (u64, String, Option<u64>, u64)>::new();
+    struct LastQuote {
+        time: u64,
+        raw_price: String,
+        amount: alerts::Price,
+        trade_id: Option<u64>,
+        received: u64,
+    }
+    let mut last = HashMap::<MarketKey, LastQuote>::new();
+    let mut skipped_stale = HashMap::<MarketKey, u64>::new();
     let mut last_frame = Instant::now();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
     heartbeat.tick().await;
@@ -855,7 +1040,18 @@ async fn connection(
     loop {
         tokio::select! {biased;
             _=feed.cancel.cancelled()=>return Err("CANCELLED".into()),
-            changed=desired.changed()=>{changed.map_err(err)?;let next=desired.borrow_and_update().clone();if next.network!=config.network||next.reconnect!=config.reconnect||next.keys.is_empty(){return Ok(());}keys=supported(&next.keys);},
+            changed=desired.changed()=>{
+                changed.map_err(err)?;
+                let next=desired.borrow_and_update().clone();
+                if next.network!=config.network||next.reconnect!=config.reconnect{return Ok(());}
+                let next_keys=supported(&next.keys);
+                if keys!=next_keys {
+                    feed.state.lock().map_err(err)?.retain_quotes(&next_keys);
+                    keys=next_keys;
+                    skipped_stale.retain(|key,_|keys.contains(key));
+                }
+                if next.keys.is_empty(){return Ok(());}
+            },
             _=controls.tick()=>{
                 let target=feed.connection_streams(&keys)?;
                 if ack.as_ref().is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(10)){return Err("SUBSCRIBE_TIMEOUT: 订阅确认超时".into());}
@@ -880,26 +1076,43 @@ async fn connection(
                         feed.candles.record(&v, generation, source_now);
                         continue;
                     }
-                    match parse_market_frame(&text,&catalog,&keys,feed.market)? {
+                    match parse_market_frame(&v,&catalog,&keys,feed.market)? {
                         Some(Parsed::Session{event,mut value})=>{value["generation"]=json!(generation);feed.state.lock().map_err(err)?.sessions.insert(event,value);},
                         Some(Parsed::ContractUpdate{symbol,status})=>{
-                            if catalog.iter().find(|c|c.symbol==symbol).is_none_or(|c|c.status!=status) {
+                            if find_sorted_contract(&catalog,&symbol).is_none_or(|c|c.status!=status) {
                                 feed.state.lock().map_err(err)?.catalog_sample = None;
                                 return Ok(());
                             }
                         },
-                        Some(Parsed::Ticker{symbol,value})=>{feed.state.lock().map_err(err)?.tickers.insert(symbol,value);},
-                        Some(Parsed::Price{key,price,time,trade_id})=>{
-                            if time>source_now.saturating_add(5000)||source_now.saturating_sub(time)>10000 {continue;}
-                            if last.get(&key).is_some_and(|(t,p,id,_)|time<*t||(time==*t&&price==*p&&trade_id.is_none())||trade_id.zip(*id).is_some_and(|(a,b)|a<=b)){continue;}
-                            let recovered=last.get(&key).is_none_or(|(_,_,_,at)|mono.saturating_sub(*at)>10_000);
-                            let direction=last.get(&key).filter(|_|!recovered).map(|(_,previous,_,_)| alerts::parse_price(&price).unwrap().cmp(&alerts::parse_price(previous).unwrap()) as i8);
-                            last.insert(key.clone(),(time,price.clone(),trade_id,mono));ordinal+=1;
-                            let input=Input{trade_id,observation:Observation{key:key.clone(),price:price.clone(),source_utc_ms:time,received_mono_ms:mono,generation,ordinal,recovered,valid:true},context:Context{clock:Clock{utc_ms:now_ms(),mono_ms:mono},generation,source_now_utc_ms:source_now}};
-                            if tx.try_send(input).is_err(){feed.state.lock().map_err(err)?.queue_overflows+=1;return Err("QUEUE_OVERFLOW: 警报输入队列已满，停止该代次并恢复".into());}
-                            if ordinal==1 {*retry=RetryBackoff::default();}
-                            let mut s=feed.state.lock().map_err(err)?;s.received+=1;s.source_now=Some(source_now);s.quotes.retain(|q|q.key!=key&&keys.contains(&q.key));s.quotes.push(Quote{key,price,source_utc_ms:time,generation,quality:"fresh".into(),direction,received:mono});
-                        },None=>{}
+                        Some(Parsed::Ticker{symbol,value}) if !feed.alerts_only=>{feed.state.lock().map_err(err)?.tickers.insert(symbol,value);},
+                        Some(Parsed::Price{key,price:(price,amount),time,trade_id})=>{
+                            let previous=last.get(&key);
+                            if previous.is_some_and(|p|time<p.time||(time==p.time&&price==p.raw_price&&trade_id.is_none())||trade_id.zip(p.trade_id).is_some_and(|(a,b)|a<=b)){continue;}
+                            if time>source_now.saturating_add(5000) {continue;}
+                            if source_now.saturating_sub(time)>10000 {
+                                if feed.alerts_only {
+                                    let pending=skipped_stale.entry(key).or_insert(time);
+                                    *pending=(*pending).min(time);
+                                }
+                                continue;
+                            }
+                            let recent=previous.filter(|p|mono.saturating_sub(p.received)<=10_000);
+                            let recovered=recent.is_none();
+                            let direction=recent.map(|p|amount.cmp(&p.amount) as i8);
+                            last.insert(key.clone(),LastQuote{time,raw_price:price.clone(),amount,trade_id,received:mono});ordinal+=1;
+                            if let Some(tx)=tx {
+                                let input=Input{trade_id,skipped_stale:skipped_stale.remove(&key),observation:Observation{key:key.clone(),price:price.clone(),source_utc_ms:time,received_mono_ms:mono,generation,ordinal,recovered,valid:true},context:Context{clock:Clock{utc_ms:now_ms(),mono_ms:mono},generation,source_now_utc_ms:source_now}};
+                                if tx.try_send(input).is_err(){feed.state.lock().map_err(err)?.queue_overflows+=1;return Err("QUEUE_OVERFLOW: 警报输入队列已满，停止该代次并恢复".into());}
+                            }
+                            if ordinal==1 {
+                                *retry=RetryBackoff::default();
+                                log_market_phase(store, feed, "first-usable-quote", json!({"firstQuoteMs":connected_at.elapsed().as_millis()}));
+                            }
+                            feed.state.lock().map_err(err)?.record_quote(
+                                Quote{key,price,source_utc_ms:time,generation,quality:"fresh".into(),direction,received:mono},
+                                source_now,
+                            );
+                        },Some(Parsed::Ticker{..})|None=>{}
                     }
                 },_=>{}
             }}
@@ -958,15 +1171,15 @@ mod tests {
         let desired = HashSet::from([key.clone()]);
         let frame = json!({"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1100,"T":1090,"s":"BTCUSDT","a":7,"p":"20.1"}});
         assert!(
-            matches!(parse_market_frame(&frame.to_string(),&catalog,&desired,"spot").unwrap(),Some(Parsed::Price {key:observed,time:1090,trade_id:Some(7),..}) if observed==key)
+            matches!(parse_market_frame(&frame,&catalog,&desired,"spot").unwrap(),Some(Parsed::Price {key:observed,time:1090,trade_id:Some(7),..}) if observed==key)
         );
         assert!(parse_frame(&frame.to_string(), &catalog, &desired).is_err());
         let mut wrong = frame.clone();
         wrong["data"]["st"] = json!(1);
-        assert!(parse_market_frame(&wrong.to_string(), &catalog, &desired, "spot").is_err());
+        assert!(parse_market_frame(&wrong, &catalog, &desired, "spot").is_err());
         let mut wrong = frame;
         wrong["stream"] = json!("ethusdt@aggTrade");
-        assert!(parse_market_frame(&wrong.to_string(), &catalog, &desired, "spot").is_err());
+        assert!(parse_market_frame(&wrong, &catalog, &desired, "spot").is_err());
     }
     #[tokio::test]
     async fn queue_depth_tracks_enqueued_and_consumed_observations_without_keeping_sender_alive() {
@@ -983,6 +1196,7 @@ mod tests {
         };
         tx.try_send(Input {
             trade_id: None,
+            skipped_stale: None,
             observation: quote,
             context: Context {
                 clock: Clock {
@@ -1039,8 +1253,29 @@ mod tests {
         assert_eq!(feed.connection_streams(&keys).unwrap(), quotes);
     }
 
+    #[test]
+    fn alert_connections_omit_only_the_display_tickers() {
+        for market in ["spot", "usd_m"] {
+            let keys = if market == "spot" {
+                HashSet::from([MarketKey::spot("BTCUSDT")])
+            } else {
+                HashSet::from([
+                    MarketKey::binance("BTCUSDT", PriceKind::Last),
+                    MarketKey::binance("BTCUSDT", PriceKind::Mark),
+                ])
+            };
+            let (display, _, _, _) = Feed::for_market(NetworkConfig::Direct, market);
+            let (alerts, _, _, _) = Feed::for_alerts(NetworkConfig::Direct, market);
+            let mut expected = display.connection_streams(&keys).unwrap();
+            assert!(expected.remove("btcusdt@ticker"));
+            assert_eq!(alerts.connection_streams(&keys).unwrap(), expected);
+            assert!(expected.contains("btcusdt@aggTrade"));
+        }
+    }
+
     async fn local_endpoints(
         burst: bool,
+        stale_prefix: bool,
     ) -> (Endpoints, Vec<tokio::task::JoinHandle<()>>, Arc<AtomicU64>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1075,6 +1310,16 @@ mod tests {
                 tokio::spawn(async move {
                     let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                     let base = now_ms();
+                    if stale_prefix {
+                        let old = json!({"e":"markPriceUpdate","s":"BTCUSDT","p":"125","E":base-15_000,"st":1});
+                        if ws
+                            .send(Message::Text(old.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     for index in 0..if burst { 12 } else { 2 } {
                         if !burst && index == 1 {
                             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1133,8 +1378,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn alert_reader_marks_filtered_frames_and_logs_connection_phases() {
+        let (endpoints, servers, _) = local_endpoints(false, true).await;
+        let store = Arc::new(
+            crate::store::Store::open(
+                std::env::temp_dir()
+                    .join(format!("souldesk-market-phases-{}", uuid::Uuid::new_v4())),
+            )
+            .unwrap(),
+        );
+        let (feed, desired, tx, mut inputs) = Feed::for_alerts(NetworkConfig::Direct, "usd_m");
+        feed.desired.send_modify(|d| {
+            d.keys
+                .insert(MarketKey::binance("UNKNOWNUSDT", PriceKind::Mark));
+        });
+        let runner = tokio::spawn(run_endpoints(
+            feed.clone(),
+            desired,
+            Some(tx),
+            endpoints,
+            Some(store.clone()),
+        ));
+        let path = store.root.join("logs/current.jsonl");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(&path).is_ok_and(|log| log.contains("retry-wait-start"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        feed.desired.send_modify(|d| {
+            d.keys = HashSet::from([MarketKey::binance("BTCUSDT", PriceKind::Mark)]);
+        });
+        let input = tokio::time::timeout(Duration::from_secs(5), inputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(input.observation.price, "100");
+        assert_eq!(
+            input.skipped_stale,
+            Some(input.observation.source_utc_ms - 15_000)
+        );
+        feed.cancel.cancel();
+        runner.await.unwrap();
+        for server in servers {
+            server.abort();
+        }
+        let phases: Vec<Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let line: Value = serde_json::from_str(line).unwrap();
+                (line["category"] == "market")
+                    .then(|| serde_json::from_str(line["message"].as_str().unwrap()).unwrap())
+            })
+            .collect();
+        let find = |name| phases.iter().find(|phase| phase["event"] == name).unwrap();
+        assert!(find("retry-wait-start")["plannedMs"].is_number());
+        assert!(find("retry-wait-end")["waitMs"].is_number());
+        assert!(find("websocket-handshake-start")["bootstrapMs"].is_number());
+        assert!(find("websocket-connected")["handshakeMs"].is_number());
+        let first = find("first-usable-quote");
+        assert!(first["firstQuoteMs"].is_number());
+        assert_eq!(first["market"], "usd_m");
+        assert_eq!(first["consumer"], "alerts");
+        assert_eq!(first["generation"], input.observation.generation);
+    }
+
+    #[tokio::test]
     async fn warm_reconnect_uses_fresh_catalog_and_explicit_refresh_fetches_again() {
-        let (endpoints, servers, catalog_requests) = local_endpoints(false).await;
+        let (endpoints, servers, catalog_requests) = local_endpoints(false, false).await;
         let (feed, mut desired, tx, mut input) = Feed::new(NetworkConfig::Direct);
         let mut retry = RetryBackoff::default();
         for (refresh, requests) in [(false, 1), (false, 1), (true, 2)] {
@@ -1148,7 +1462,7 @@ mod tests {
                     &feed,
                     &mut desired,
                     &config,
-                    &tx,
+                    Some(&tx),
                     &endpoints,
                     None,
                     &mut retry
@@ -1184,7 +1498,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_market_data_resets_failures_before_the_next_disconnection() {
-        let (endpoints, servers, _) = local_endpoints(false).await;
+        let (endpoints, servers, _) = local_endpoints(false, false).await;
         let (feed, mut desired, tx, mut input) = Feed::new(NetworkConfig::Direct);
         feed.desired.send_modify(|current| {
             current.keys = HashSet::from([MarketKey::binance("BTCUSDT", PriceKind::Mark)]);
@@ -1199,7 +1513,7 @@ mod tests {
                 &feed,
                 &mut desired,
                 &config,
-                &tx,
+                Some(&tx),
                 &endpoints,
                 None,
                 &mut retry
@@ -1222,7 +1536,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_recovers_each_stream_independently_and_cancels_the_live_reader() {
-        let (endpoints, servers, _) = local_endpoints(false).await;
+        let (endpoints, servers, _) = local_endpoints(false, false).await;
         let (feed, rx, tx, mut input) = Feed::new(NetworkConfig::Direct);
         feed.desired.send_modify(|d| {
             d.keys = HashSet::from([
@@ -1230,7 +1544,7 @@ mod tests {
                 MarketKey::binance("ETHUSDT", PriceKind::Mark),
             ])
         });
-        let run = tokio::spawn(run_endpoints(feed.clone(), rx, tx, endpoints, None));
+        let run = tokio::spawn(run_endpoints(feed.clone(), rx, Some(tx), endpoints, None));
         let first = tokio::time::timeout(Duration::from_secs(3), input.recv())
             .await
             .unwrap()
@@ -1278,14 +1592,64 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn display_feed_updates_snapshots_without_an_alert_queue() {
+        let (endpoints, servers, _) = local_endpoints(true, false).await;
+        let (feed, rx) = Feed::for_display(NetworkConfig::Direct, "usd_m");
+        feed.desired.send_modify(|d| {
+            d.keys
+                .insert(MarketKey::binance("BTCUSDT", PriceKind::Mark));
+        });
+        let run = tokio::spawn(run_endpoints(feed.clone(), rx, None, endpoints, None));
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = feed.snapshot().unwrap();
+                if current["received"] == 12 {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(feed.queue.is_none());
+        assert_eq!(snapshot["generation"], 1);
+        assert_eq!(snapshot["queueDepth"], 0);
+        assert_eq!(snapshot["queueOverflows"], 0);
+        assert_eq!(snapshot["status"], "connected");
+        assert_eq!(snapshot["quotes"][0]["price"], "111");
+        assert_eq!(snapshot["quotes"][0]["quality"], "fresh");
+        assert_eq!(snapshot["quotes"][0]["direction"], 1);
+        feed.desired.send_modify(|desired| desired.keys.clear());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !feed.snapshot().unwrap()["quotes"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("无需等待下一笔成交就应清除已退订报价");
+        feed.cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .unwrap()
+            .unwrap();
+        for task in servers {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn queue_overflow_invalidates_generation_instead_of_silently_dropping_a_price() {
-        let (endpoints, servers, _) = local_endpoints(true).await;
-        let (feed, rx, _, _) = Feed::new(NetworkConfig::Direct);
+        let (endpoints, servers, _) = local_endpoints(true, false).await;
+        let (feed, rx, _, _) = Feed::for_alerts(NetworkConfig::Direct, "usd_m");
         let (tx, mut pending) = mpsc::channel(4);
         feed.desired.send_modify(|d| {
             d.keys = HashSet::from([MarketKey::binance("BTCUSDT", PriceKind::Mark)])
         });
-        let run = tokio::spawn(run_endpoints(feed.clone(), rx, tx, endpoints, None));
+        let run = tokio::spawn(run_endpoints(feed.clone(), rx, Some(tx), endpoints, None));
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if feed.state.lock().unwrap().queue_overflows > 0 {
@@ -1341,15 +1705,18 @@ mod tests {
             let mut s = feed.state.lock().unwrap();
             s.status = "connected".into();
             s.generation = 2;
-            s.quotes.push(Quote {
-                key: MarketKey::binance("BTCUSDT", PriceKind::Last),
-                price: "100".into(),
-                source_utc_ms: 1,
-                generation: 1,
-                quality: "fresh".into(),
-                direction: None,
-                received: 0,
-            });
+            s.record_quote(
+                Quote {
+                    key: MarketKey::binance("BTCUSDT", PriceKind::Last),
+                    price: "100".into(),
+                    source_utc_ms: 1,
+                    generation: 1,
+                    quality: "fresh".into(),
+                    direction: None,
+                    received: 0,
+                },
+                1,
+            );
         }
         assert_eq!(
             feed.snapshot().unwrap()["quotes"][0]["quality"],
@@ -1365,19 +1732,78 @@ mod tests {
             let mut state = feed.state.lock().unwrap();
             state.status = "connected".into();
             state.generation = 1;
-            state.quotes.push(Quote {
-                key: MarketKey::spot("BTCUSDT"),
-                price: "100".into(),
-                source_utc_ms: source_now - 10_001,
-                generation: 1,
-                quality: "fresh".into(),
-                direction: None,
-                received: feed.origin.elapsed().as_millis() as u64,
-            });
+            state.record_quote(
+                Quote {
+                    key: MarketKey::spot("BTCUSDT"),
+                    price: "100".into(),
+                    source_utc_ms: source_now - 10_001,
+                    generation: 1,
+                    quality: "fresh".into(),
+                    direction: None,
+                    received: feed.origin.elapsed().as_millis() as u64,
+                },
+                source_now,
+            );
         }
         let quote = &feed.snapshot().unwrap()["quotes"][0];
         assert_eq!(quote["quality"], "stale");
         assert!(quote["ageMs"].as_u64().unwrap() >= 10_001);
+    }
+
+    #[test]
+    fn indexed_quotes_preserve_array_order_and_full_key_when_filtering_and_removing() {
+        let (feed, _, _, _) = Feed::new(NetworkConfig::Direct);
+        let source_now = 1_700_000_000_000;
+        *feed.source_clock.lock().unwrap() = Some((source_now, Instant::now()));
+        let last = MarketKey::binance("BTCUSDT", PriceKind::Last);
+        let mark = MarketKey::binance("BTCUSDT", PriceKind::Mark);
+        let spot = MarketKey::spot("BTCUSDT");
+        {
+            let mut state = feed.state.lock().unwrap();
+            state.status = "connected".into();
+            state.generation = 1;
+            for (key, price) in [(&last, "100"), (&mark, "99"), (&spot, "98"), (&last, "101")] {
+                state.record_quote(
+                    Quote {
+                        key: key.clone(),
+                        price: price.into(),
+                        source_utc_ms: source_now,
+                        generation: 1,
+                        quality: "fresh".into(),
+                        direction: None,
+                        received: 0,
+                    },
+                    source_now,
+                );
+            }
+        }
+        let all = feed.snapshot().unwrap();
+        assert_eq!(all["received"], 4);
+        let rows = all["quotes"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, (key, price)) in rows
+            .iter()
+            .zip([(&mark, "99"), (&spot, "98"), (&last, "101")])
+        {
+            assert_eq!(row["key"], json!(key));
+            assert_eq!(row["price"], price);
+            assert_eq!(row["quality"], "fresh");
+            assert!(row.get("sequence").is_none());
+        }
+        let keys = HashSet::from([last, spot]);
+        let visible = feed.snapshot_for(&keys).unwrap();
+        assert_eq!(visible["quotes"].as_array().unwrap().len(), 2);
+        assert_eq!(visible["quotes"][0]["price"], "98");
+        assert_eq!(visible["quotes"][1]["price"], "101");
+
+        feed.state
+            .lock()
+            .unwrap()
+            .retain_quotes(&HashSet::from([mark]));
+        let after = feed.snapshot().unwrap();
+        assert_eq!(after["quotes"].as_array().unwrap().len(), 1);
+        assert_eq!(after["quotes"][0]["price"], "99");
+        assert_eq!(after["received"], 4);
     }
     fn catalog() -> Vec<Contract> {
         vec![Contract {
@@ -1423,6 +1849,79 @@ mod tests {
         frame["data"]["st"] = json!(1);
         frame["stream"] = json!("btcusdt@markPrice@1s");
         assert!(parse_frame(&frame.to_string(), &catalog(), &keys).is_err());
+    }
+    #[test]
+    fn decoded_ticker_mark_price_and_subscription_replies_keep_protocol_checks() {
+        let catalog = catalog();
+        let keys = HashSet::from([MarketKey::binance("BTCUSDT", PriceKind::Mark)]);
+        let mut ticker = json!({"stream":"btcusdt@ticker","data":{"e":"24hrTicker","s":"BTCUSDT","c":"20.1","P":"1.25","E":100,"st":1}});
+        assert!(matches!(
+            parse_market_frame(&ticker, &catalog, &keys, "usd_m").unwrap(),
+            Some(Parsed::Ticker { symbol, value }) if symbol == "BTCUSDT" && value["time"] == 100
+        ));
+        ticker["stream"] = json!("ethusdt@ticker");
+        assert!(parse_market_frame(&ticker, &catalog, &keys, "usd_m").is_err());
+
+        let mark = json!({"e":"markPriceUpdate","s":"BTCUSDT","p":"20.2","E":101,"st":1});
+        assert!(matches!(
+            parse_market_frame(&mark, &catalog, &keys, "usd_m").unwrap(),
+            Some(Parsed::Price { key, time: 101, .. }) if key.price_kind == PriceKind::Mark
+        ));
+        assert!(
+            parse_market_frame(&json!({"id":1}), &catalog, &keys, "usd_m")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_market_frame(&json!({"id":1,"code":2}), &catalog, &keys, "usd_m")
+                .is_err_and(|error| error.starts_with("SUBSCRIBE_FAILED"))
+        );
+        assert!(parse_frame("{", &catalog, &keys).is_err());
+    }
+    #[test]
+    fn live_lookup_preserves_exact_prices_and_text_decoder_accepts_unsorted_catalogs() {
+        let mut ordered = catalog();
+        let base = ordered[0].clone();
+        ordered.extend([
+            Contract {
+                symbol: "ETHUSDT".into(),
+                status: "BREAK".into(),
+                ..base.clone()
+            },
+            Contract {
+                symbol: "SOLUSDT".into(),
+                ..base
+            },
+        ]);
+        let keys = HashSet::from([
+            MarketKey::binance("BTCUSDT", PriceKind::Mark),
+            MarketKey::binance("ETHUSDT", PriceKind::Mark),
+        ]);
+        let mut mark = json!({"e":"markPriceUpdate","s":"BTCUSDT","p":"20.0000000000000000001","E":101,"st":1});
+        let Some(Parsed::Price {
+            price: (raw, amount),
+            ..
+        }) = parse_market_frame(&mark, &ordered, &keys, "usd_m").unwrap()
+        else {
+            panic!("应接收目录中的标记价");
+        };
+        assert_eq!(raw, "20.0000000000000000001");
+        assert!(amount > alerts::parse_price("20.0000000000000000000").unwrap());
+
+        let mut unsorted = ordered.clone();
+        unsorted.reverse();
+        assert!(matches!(
+            parse_frame(&mark.to_string(), &unsorted, &keys).unwrap(),
+            Some(Parsed::Price { price, .. }) if price == raw
+        ));
+
+        mark["s"] = json!("ETHUSDT");
+        assert!(parse_market_frame(&mark, &ordered, &keys, "usd_m")
+            .unwrap()
+            .is_none());
+        mark["s"] = json!("XRPUSDT");
+        assert!(parse_market_frame(&mark, &ordered, &keys, "usd_m")
+            .is_err_and(|error| error.starts_with("UNKNOWN_CONTRACT")));
     }
     #[test]
     fn shared_streams_deduplicate_and_unrelated_consumers_keep_their_keys() {

@@ -5,16 +5,24 @@ use crate::{
     network::NetworkConfig,
     store::{err, AppResult},
 };
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{mpsc, Mutex, Semaphore};
+
+const MAX_CANDLE_ROWS: usize = 60_000;
+const LONG_CANDLE_RESERVE: usize = 12_000;
+const CACHE_READ_WAIT: Duration = Duration::from_millis(150);
+const CACHE_WRITE_QUEUE: usize = 16;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -129,7 +137,9 @@ impl History {
         let disk_read = if interest {
             Cached::default()
         } else {
-            self.cached(&store.root, &args, now).await
+            tokio::time::timeout(CACHE_READ_WAIT, self.cached(&store.root, &args, now))
+                .await
+                .unwrap_or_default()
         };
         if args.cached_only
             || (args.end_time.is_some()
@@ -205,12 +215,12 @@ impl History {
                 serde_json::from_slice(&bytes).map_err(err)?,
             )?;
             if !interest {
-                let rows = value["rows"].as_array_mut().unwrap();
-                mark_rest_candles(rows, source_now);
-                if let Some(cutoff) = source_now {
-                    self.save_rest(&store.root, &args, rows, cutoff.saturating_sub(5_000))
-                        .await;
-                }
+                self.remember_rest(
+                    &store.root,
+                    &args,
+                    value["rows"].as_array_mut().unwrap(),
+                    source_now,
+                );
             }
             *entry = Some((Instant::now(), value.clone()));
             Ok(value)
@@ -279,8 +289,57 @@ impl History {
         }).await.unwrap_or_default()
     }
 
+    fn remember_rest(
+        &self,
+        root: &Path,
+        args: &Request,
+        rows: &mut [Value],
+        source_now: Option<u64>,
+    ) {
+        mark_rest_candles(rows, source_now);
+        if let Some(cutoff) = source_now {
+            self.disk.enqueue(CacheWrite::rest(
+                root,
+                args,
+                rows,
+                cutoff.saturating_sub(5_000),
+            ));
+        }
+    }
+
+    #[cfg(test)]
     async fn save_rest(&self, root: &Path, args: &Request, rows: &[Value], source_cutoff: u64) {
-        let series = args.series();
+        assert!(
+            self.disk
+                .write(CacheWrite::rest(root, args, rows, source_cutoff))
+                .await
+        );
+    }
+
+    pub fn live(
+        &self,
+        root: &Path,
+        live: &ChartStreams,
+        owner: &str,
+        request: LiveRequest,
+        generation: u64,
+        connected: bool,
+    ) -> AppResult<Value> {
+        request.validate()?;
+        let _ = live.cache.set((root.to_path_buf(), self.disk.clone()));
+        live.poll(owner, request, generation, connected)
+    }
+}
+
+struct CacheWrite {
+    root: PathBuf,
+    series: String,
+    rows: Vec<Value>,
+    coverage: Option<(u64, u64)>,
+}
+
+impl CacheWrite {
+    fn rest(root: &Path, args: &Request, rows: &[Value], source_cutoff: u64) -> Self {
         let page_full = rows.len() == usize::from(args.limit);
         let earliest = if page_full {
             rows.first().and_then(|row| row["time"].as_u64())
@@ -308,30 +367,14 @@ impl History {
         } else {
             end
         };
-        self.disk
-            .save(
-                root,
-                series,
-                closed,
-                earliest
-                    .filter(|lo| *lo <= confirmed_end)
-                    .map(|lo| (lo, confirmed_end)),
-            )
-            .await;
-    }
-
-    pub fn live(
-        &self,
-        root: &Path,
-        live: &ChartStreams,
-        owner: &str,
-        request: LiveRequest,
-        generation: u64,
-        connected: bool,
-    ) -> AppResult<Value> {
-        request.validate()?;
-        let _ = live.cache.set((root.to_path_buf(), self.disk.clone()));
-        live.poll(owner, request, generation, connected)
+        Self {
+            root: root.to_path_buf(),
+            series: args.series(),
+            rows: closed,
+            coverage: earliest
+                .filter(|lo| *lo <= confirmed_end)
+                .map(|lo| (lo, confirmed_end)),
+        }
     }
 }
 
@@ -367,21 +410,52 @@ fn disk_has_every_candle(rows: &[Value], args: &Request) -> bool {
 
 #[derive(Default)]
 struct Disk {
-    connection: Arc<StdMutex<Option<Connection>>>,
+    connection: Arc<Mutex<Option<Connection>>>,
+    writes: OnceLock<mpsc::Sender<CacheWrite>>,
+    skipped_writes: AtomicUsize,
 }
 
 impl Disk {
-    async fn save(
-        &self,
-        root: &Path,
-        series: String,
-        rows: Vec<Value>,
-        coverage: Option<(u64, u64)>,
-    ) {
-        if rows.is_empty() && coverage.is_none() {
+    fn enqueue(self: &Arc<Self>, job: CacheWrite) {
+        if job.rows.is_empty() && job.coverage.is_none() {
             return;
         }
-        self.task(root, move |db| {
+        let queue = self.writes.get_or_init(|| {
+            let (sender, mut receiver) = mpsc::channel(CACHE_WRITE_QUEUE);
+            let disk = Arc::downgrade(self);
+            tokio::spawn(async move {
+                while let Some(job) = receiver.recv().await {
+                    let Some(disk) = disk.upgrade() else { break };
+                    if !disk.write(job).await {
+                        disk.report_skipped_write();
+                    }
+                }
+            });
+            sender
+        });
+        if queue.try_send(job).is_err() {
+            self.report_skipped_write();
+        }
+    }
+
+    fn report_skipped_write(&self) {
+        let skipped = self
+            .skipped_writes
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if skipped.is_power_of_two() {
+            eprintln!("行情缓存写入暂缓，累计 {skipped} 批，可从行情接口补取");
+        }
+    }
+
+    async fn write(&self, job: CacheWrite) -> bool {
+        let CacheWrite {
+            root,
+            series,
+            rows,
+            coverage,
+        } = job;
+        self.task(&root, move |db| {
             let tx = db.transaction()?;
             for row in rows {
                 tx.execute("INSERT INTO candle_cache(series,time,row) VALUES(?1,?2,?3)
@@ -397,16 +471,9 @@ impl Disk {
                 tx.execute("DELETE FROM candle_coverage WHERE series=?1 AND lo>=?2 AND hi<=?3", params![series,lo,hi])?;
                 tx.execute("INSERT INTO candle_coverage VALUES(?1,?2,?3)", params![series,lo,hi])?;
             }
-            let evicted = tx.execute("DELETE FROM candle_cache WHERE rowid IN (
-                SELECT rowid FROM candle_cache ORDER BY time LIMIT
-                (SELECT max(0,count(*)-60000) FROM candle_cache))", [])?;
-            if evicted > 0 {
-                tx.execute("DELETE FROM candle_coverage WHERE lo < coalesce(
-                    (SELECT min(time) FROM candle_cache WHERE series=candle_coverage.series), ?1)",
-                    [crate::store::now_ms()])?;
-            }
+            trim_candle_cache(&tx)?;
             tx.commit()
-        }).await;
+        }).await.is_some()
     }
 
     async fn task<T: Send + 'static>(
@@ -414,10 +481,10 @@ impl Disk {
         root: &Path,
         task: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Option<T> {
-        let disk = self.connection.clone();
         let path: PathBuf = root.join("market-cache.sqlite");
+        // 先异步等锁，读请求超时前尚未进阻塞线程时可直接取消。
+        let mut guard = self.connection.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
-            let mut guard = disk.lock().ok()?;
             if guard.is_none() {
                 let mut db = Connection::open(path).ok()?;
                 db.execute_batch(
@@ -426,7 +493,9 @@ impl Disk {
                     CREATE TABLE IF NOT EXISTS candle_cache (
                         series TEXT NOT NULL, time INTEGER NOT NULL, row TEXT NOT NULL,
                         PRIMARY KEY(series,time));
-                    CREATE INDEX IF NOT EXISTS candle_cache_age ON candle_cache(time);
+                    DROP INDEX IF EXISTS candle_cache_age;
+                    CREATE INDEX IF NOT EXISTS candle_cache_kind
+                        ON candle_cache((substr(series,-1) IN ('h','d','w')));
                     CREATE TABLE IF NOT EXISTS candle_coverage (
                         series TEXT NOT NULL, lo INTEGER NOT NULL, hi INTEGER NOT NULL,
                         PRIMARY KEY(series,lo));",
@@ -452,6 +521,47 @@ impl Disk {
         .ok()
         .flatten()
     }
+}
+
+fn trim_candle_cache(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let total: usize = tx.query_row("SELECT count(*) FROM candle_cache", [], |row| row.get(0))?;
+    if total <= MAX_CANDLE_ROWS {
+        return Ok(());
+    }
+    let long: usize = tx.query_row(
+        "SELECT count(*) FROM candle_cache WHERE (substr(series,-1) IN ('h','d','w'))=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let short = total - long;
+    // 长周期至少保留自己的份额。任一类有剩余时，把空间让给另一类。
+    let keep_long = long.min(LONG_CANDLE_RESERVE.max(MAX_CANDLE_ROWS.saturating_sub(short)));
+    let mut remove_rows = tx.prepare_cached(
+        "DELETE FROM candle_cache WHERE rowid IN (
+            SELECT rowid FROM candle_cache
+            WHERE (substr(series,-1) IN ('h','d','w'))=?1 ORDER BY rowid LIMIT ?2
+         ) RETURNING series,time",
+    )?;
+    let mut remove_coverage =
+        tx.prepare_cached("DELETE FROM candle_coverage WHERE series=?1 AND lo<=?2 AND hi>=?2")?;
+    for (is_long, count) in [
+        (false, short - (MAX_CANDLE_ROWS - keep_long)),
+        (true, long - keep_long),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        // 按写入顺序淘汰。日期较早但刚下载的数据也可以留在缓存中。
+        let evicted = remove_rows
+            .query_map(params![is_long, count], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (series, time) in evicted {
+            remove_coverage.execute(params![series, time])?;
+        }
+    }
+    Ok(())
 }
 
 fn series_id(key: &MarketKey, interval: &str) -> String {
@@ -648,9 +758,12 @@ impl ChartStreams {
         }
         drop(state);
         if finalize {
-            if let Some((root, disk)) = self.cache.get().cloned() {
-                tokio::spawn(async move {
-                    disk.save(&root, series, vec![row], None).await;
+            if let Some((root, disk)) = self.cache.get() {
+                disk.enqueue(CacheWrite {
+                    root: root.clone(),
+                    series,
+                    rows: vec![row],
+                    coverage: None,
                 });
             }
         }
@@ -874,6 +987,114 @@ mod tests {
         assert!(history.cached(&root, &request, 1500).await.complete);
         request.key = MarketKey::binance("BTCUSDT", PriceKind::Last);
         assert!(history.cached(&root, &request, 1500).await.rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn slow_cache_does_not_delay_rest_response_or_accumulate_unbounded_writes() {
+        let store = crate::store::Store::open(test_dir()).unwrap();
+        let history = History::default();
+        let mut request = request(MarketKey::spot("BTCUSDT"));
+        request.cached_only = true;
+        let mut rows = [json!({"time":300_000, "closeTime":599_999, "close":"100"})];
+        let now = 900_000;
+        let locked = history.disk.connection.clone().lock_owned().await;
+
+        // 在磁盘仍被占用时，REST 响应可以完成解析并交给调用方。
+        history.remember_rest(&store.root, &request, &mut rows, Some(now));
+        assert_eq!(rows[0]["closed"], true);
+        for _ in 0..CACHE_WRITE_QUEUE {
+            history.remember_rest(&store.root, &request, &mut rows, Some(now));
+        }
+        assert_eq!(history.disk.skipped_writes.load(Ordering::Relaxed), 1);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            history.get(
+                request.clone(),
+                &NetworkConfig::Direct,
+                false,
+                &store,
+                Some(now),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["rows"], json!([]));
+        drop(locked);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let cached = history.cached(&store.root, &request, now).await;
+                if let Some(saved) = cached.rows.first() {
+                    assert_eq!(saved, &rows[0]);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_minute_cache_keeps_recently_written_daily_pages_and_revokes_evicted_coverage() {
+        let root = test_dir();
+        let history = History::default();
+        let mut minute = request(MarketKey::spot("BTCUSDT"));
+        minute.interval = "1m".into();
+        let minute_series = minute.series();
+        let start = 1_700_000_040_000_u64;
+        // 较晚写入的早期分钟线仍然保留，覆盖记录不能只看剩余最早时间。
+        history.disk.task(&root, move |db| {
+            db.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                 INSERT INTO candle_cache SELECT ?2,?3+i*60000,json_object('time',?3+i*60000) FROM n",
+                params![MAX_CANDLE_ROWS-1, minute_series, start],
+            )?;
+            db.execute(
+                "INSERT INTO candle_cache VALUES(?1,?2,json_object('time',?2))",
+                params![minute_series, start],
+            )?;
+            db.execute(
+                "INSERT INTO candle_coverage VALUES(?1,?2,?3)",
+                params![minute_series, start, start + MAX_CANDLE_ROWS as u64 * 60_000 - 1],
+            )?;
+            Ok(())
+        }).await.unwrap();
+
+        let day = 86_400_000;
+        let first = day * 19_000;
+        let end = first + day * 500 - 1;
+        let rows: Vec<_> = (0..500)
+            .map(|i| json!({"time":first+i*day,"closeTime":first+(i+1)*day-1}))
+            .collect();
+        let mut daily = request(MarketKey::spot("BTCUSDT"));
+        daily.interval = "1d".into();
+        daily.limit = 500;
+        daily.start_time = Some(first);
+        daily.end_time = Some(end);
+        history.save_rest(&root, &daily, &rows, start).await;
+
+        let cached = history.cached(&root, &daily, start).await;
+        assert_eq!(cached.rows.len(), 500);
+        assert!(cached.complete && disk_has_every_candle(&cached.rows, &daily));
+        minute.start_time = Some(start);
+        minute.end_time = Some(start + 119_999);
+        let evicted = history.cached(&root, &minute, start).await;
+        assert_eq!(evicted.rows[0]["time"], start);
+        assert_eq!(evicted.rows.len(), 1);
+        assert!(!evicted.complete);
+        assert_eq!(
+            history
+                .disk
+                .task(&root, |db| db.query_row(
+                    "SELECT count(*) FROM candle_cache",
+                    [],
+                    |row| row.get::<_, usize>(0)
+                ))
+                .await,
+            Some(MAX_CANDLE_ROWS)
+        );
     }
 
     #[tokio::test]

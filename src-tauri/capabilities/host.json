@@ -17,6 +17,7 @@
     "allow-unregister-package",
     "allow-set-autostart",
     "allow-window-action",
+    "allow-desktop-grid-settings",
     "allow-set-shortcut",
     "allow-schedule-test",
     "allow-notification-settings",

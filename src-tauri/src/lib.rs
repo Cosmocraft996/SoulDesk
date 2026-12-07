@@ -1069,12 +1069,10 @@ async fn window_action(
     if !allowed {
         return Err("CAPABILITY_DENIED: 当前窗口无此展示权限".into());
     }
-    if matches!(action.as_str(), "desktop-grid" | "desktop-grid-restore") {
-        return tauri::async_runtime::spawn_blocking(move || {
-            desktop_grid::launch(&app, action == "desktop-grid-restore")
-        })
-        .await
-        .map_err(|error| error.to_string())?;
+    if action == "desktop-grid-restore" {
+        return tauri::async_runtime::spawn_blocking(move || desktop_grid::restore(&app))
+            .await
+            .map_err(|error| error.to_string())?;
     }
     let scene = windows::panel_scene();
     if action == "outside-panel" && !windows::scene_is_foreground(scene) {
@@ -1094,6 +1092,7 @@ async fn window_action(
             let id = || instance.as_deref().ok_or("缺少实例".to_owned());
             match action.as_str() {
                 "show" => windows::component_library(app),
+                "desktop-grid" => windows::show_settings_tab(app, "grid-general"),
                 "settings" => windows::settings(app),
                 "hide-all" => windows::hide_all(app),
                 "restore-all" => windows::restore(app),
@@ -1629,8 +1628,7 @@ fn tray_panel_should_toggle(event: &TrayIconEvent, skip_release: &AtomicBool) ->
 
 type FeedChannels = (
     tokio::sync::watch::Receiver<market::Desired>,
-    tokio::sync::mpsc::Sender<market::Input>,
-    tokio::sync::mpsc::Receiver<market::Input>,
+    Option<market::AlertInputs>,
 );
 
 fn manage_core(
@@ -1648,8 +1646,17 @@ fn manage_core(
     let initial_error = network.as_ref().err().cloned();
     let network_ready = network.is_ok();
     let network = network.unwrap_or(network::NetworkConfig::Direct);
-    let (feed, market_rx, market_tx, market_inputs) = market::Feed::new(network.clone());
-    let (spot, spot_rx, spot_tx, spot_inputs) = market::Feed::for_market(network, "spot");
+    let open_feed = |network, market| {
+        if market_role.is_desktop() {
+            let (feed, rx) = market::Feed::for_display(network, market);
+            (feed, (rx, None))
+        } else {
+            let (feed, rx, tx, inputs) = market::Feed::for_market(network, market);
+            (feed, (rx, Some((tx, inputs))))
+        }
+    };
+    let (feed, futures_channels) = open_feed(network.clone(), "usd_m");
+    let (spot, spot_channels) = open_feed(network, "spot");
     let hidden = store.preference("hidden_all").as_deref() == Some("true");
     let panel_locked = store.preference("panel_locked").as_deref() == Some("true");
     app.manage(Core {
@@ -1708,10 +1715,7 @@ fn manage_core(
         pomodoro: Default::default(),
         pomodoro_windows: Default::default(),
     });
-    [
-        (market_rx, market_tx, market_inputs),
-        (spot_rx, spot_tx, spot_inputs),
-    ]
+    [futures_channels, spot_channels]
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -1823,11 +1827,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 control.dispatch(app, None);
                 return;
             }
-            if matches!(action.as_str(), "desktop-grid" | "desktop-grid-restore") {
+            if action == "desktop-grid-restore" {
                 let app = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    if let Err(error) = desktop_grid::launch(&app, action == "desktop-grid-restore")
-                    {
+                    if let Err(error) = desktop_grid::restore(&app) {
                         app.state::<Core>().log_error(&error);
                     }
                 });
@@ -1845,6 +1848,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 windows::dispatch(app, move |app| match action.as_str() {
                     "show" => windows::component_library(app),
                     "settings" => windows::settings(app),
+                    "desktop-grid" => windows::show_settings_tab(app, "grid-general"),
                     "hide" => windows::hide_all(app),
                     "restore" => windows::restore(app),
                     "panel" => windows::toggle(app),
@@ -1945,11 +1949,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .is_none_or(|c| c.g2)
     {
         let core = app.state::<Core>();
-        for (feed, (rx, tx, inputs)) in [&core.business.feed, &core.business.spot]
+        for (feed, (rx, inputs)) in [&core.business.feed, &core.business.spot]
             .into_iter()
             .zip(channels)
         {
-            business::start_feed(app.handle(), feed.clone(), rx, tx, inputs);
+            business::start_feed(app.handle(), feed.clone(), rx, inputs);
         }
         business::start(app.handle());
     }
@@ -2084,7 +2088,16 @@ pub fn run() {
             app.state::<Core>()
                 .second_launches
                 .fetch_add(1, Ordering::Relaxed);
-            if args.iter().any(|a| a == "--show") {
+            if let Some(tab) = args.windows(2).find_map(|pair| {
+                (pair[0] == "--desktop-grid-settings"
+                    && matches!(
+                        pair[1].as_str(),
+                        "grid-general" | "grid-files" | "grid-extras"
+                    ))
+                .then(|| pair[1].clone())
+            }) {
+                windows::dispatch(app, move |app| windows::show_settings_tab(app, &tab));
+            } else if args.iter().any(|a| a == "--show") {
                 windows::dispatch(app, |app| windows::show(app, true));
             }
             alert_notice::activate_argument(app, args.into_iter());
@@ -2222,6 +2235,7 @@ pub fn run() {
                 job_widget_request,
                 job_surface_failed,
                 window_action,
+                desktop_grid::desktop_grid_settings,
                 set_shortcut,
                 set_autostart,
                 schedule_test,

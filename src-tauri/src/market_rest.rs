@@ -50,22 +50,30 @@ fn key(route: &str, scope: &str) -> String {
     format!("market.rest.v1/{scope}/{route}")
 }
 
-fn check(store: &Store, route: &str, budget: Budget, now: u64) -> AppResult<()> {
-    let db = store.db.lock().map_err(err)?;
-    let until = [
-        read(&db, &key(route, "ban"))?,
-        read(&db, &key(route, budget.name()))?,
+fn cooldown_until(db: &rusqlite::Connection, route: &str, budget: Budget) -> AppResult<u64> {
+    Ok([
+        read(db, &key(route, "ban"))?,
+        read(db, &key(route, budget.name()))?,
     ]
     .into_iter()
     .flatten()
     .map(|state| state.until)
     .max()
-    .unwrap_or(0);
+    .unwrap_or(0))
+}
+
+fn limited(until: u64, now: u64) -> String {
+    format!(
+        "RATE_LIMITED: 币安行情限流，约 {} 秒后重试",
+        until.saturating_sub(now).div_ceil(1000).max(1)
+    )
+}
+
+fn check(store: &Store, route: &str, budget: Budget, now: u64) -> AppResult<()> {
+    let db = store.db.lock().map_err(err)?;
+    let until = cooldown_until(&db, route, budget)?;
     if until > now {
-        return Err(format!(
-            "RATE_LIMITED: 币安行情限流，约 {} 秒后重试",
-            (until - now).div_ceil(1000)
-        ));
+        return Err(limited(until, now));
     }
     Ok(())
 }
@@ -78,11 +86,11 @@ pub(super) fn observe(
     status: StatusCode,
     headers: &HeaderMap,
     now: u64,
-) -> AppResult<()> {
+) -> AppResult<Option<u64>> {
     let scope = match status.as_u16() {
         418 => "ban",
         429 => budget.name(),
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     let key = key(route, scope);
     let retry_after = headers
@@ -95,7 +103,7 @@ pub(super) fn observe(
                     .map(|at| (at.timestamp() - (now / 1000) as i64).max(0) as u64)
             })
         });
-    let wait = {
+    let until = {
         let mut db = store.db.lock().map_err(err)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -125,16 +133,25 @@ pub(super) fn observe(
             )
             .map_err(err)?;
         }
+        let until = cooldown_until(&tx, route, budget)?;
         tx.commit().map_err(err)?;
-        (state.until - now).div_ceil(1000)
+        until
     };
+    let wait = until.saturating_sub(now).div_ceil(1000);
     let parsed = url::Url::parse(url).ok();
     let path = parsed.as_ref().map_or(url, url::Url::path);
     let _ = store.log(
         "market",
         &format!("{path} HTTP {}, 冷却 {wait} 秒", status.as_u16()),
     );
-    Ok(())
+    Ok(Some(until))
+}
+
+fn rest_result<T>(result: AppResult<T>, observed: AppResult<Option<u64>>) -> AppResult<T> {
+    match observed? {
+        Some(until) => Err(limited(until, now_ms())),
+        None => result,
+    }
 }
 
 pub(crate) async fn get(
@@ -149,14 +166,13 @@ pub(crate) async fn get(
     };
     let route = serde_json::to_string(config).map_err(err)?;
     check(store, &route, budget, now_ms())?;
-    let mut observed = Ok(());
+    let mut observed = Ok(None);
     let result =
         network::http_get_bounded_observed(config, url, max_bytes, &[], |status, headers| {
             observed = observe(store, &route, budget, url, status, headers, now_ms());
         })
         .await;
-    observed?;
-    result
+    rest_result(result, observed)
 }
 
 pub(crate) async fn bootstrap(
@@ -171,13 +187,12 @@ pub(crate) async fn bootstrap(
     };
     let route = serde_json::to_string(config).map_err(err)?;
     check(store, &route, budget, now_ms())?;
-    let mut observed = Ok(());
+    let mut observed = Ok(None);
     let result = network::http_get_observed(config, url, cancel, |status, headers| {
         observed = observe(store, &route, budget, url, status, headers, now_ms());
     })
     .await;
-    observed?;
-    result
+    rest_result(result, observed)
 }
 
 #[cfg(test)]
@@ -203,10 +218,15 @@ mod tests {
         });
         let direct = NetworkConfig::Direct;
         let route = serde_json::to_string(&direct).unwrap();
-        assert!(get(Some(&history), &direct, Budget::Futures, &url, 1024)
+        let first = get(Some(&history), &direct, Budget::Futures, &url, 1024)
             .await
-            .unwrap_err()
-            .contains("429"));
+            .unwrap_err();
+        let seconds = first
+            .strip_prefix("RATE_LIMITED: 币安行情限流，约 ")
+            .and_then(|text| text.strip_suffix(" 秒后重试"))
+            .and_then(|text| text.parse::<u64>().ok())
+            .unwrap();
+        assert!((1..=37).contains(&seconds));
         server.await.unwrap();
         let error = bootstrap(
             Some(&worker),
@@ -222,17 +242,71 @@ mod tests {
         assert!(check(&worker, &route, Budget::OpenInterest, now).is_ok());
         assert!(check(&worker, "other-route", Budget::Futures, now).is_ok());
         assert!(check(&worker, &route, Budget::Futures, now + 37_000).is_ok());
-        observe(
-            &worker,
-            &route,
-            Budget::OpenInterest,
-            "/futures/data/openInterestHist",
-            StatusCode::IM_A_TEAPOT,
-            &HeaderMap::new(),
-            now,
-        )
-        .unwrap();
+        assert_eq!(
+            observe(
+                &worker,
+                &route,
+                Budget::OpenInterest,
+                "/futures/data/openInterestHist",
+                StatusCode::IM_A_TEAPOT,
+                &HeaderMap::new(),
+                now,
+            )
+            .unwrap(),
+            Some(now + 120_000)
+        );
         assert!(check(&history, &route, Budget::Spot, now).is_err());
         assert!(check(&history, &route, Budget::Futures, now + 120_000).is_ok());
+    }
+
+    #[test]
+    fn observed_rate_limit_reports_the_later_route_cooldown() {
+        let root =
+            std::env::temp_dir().join(format!("souldesk-market-limit-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root).unwrap();
+        let route = "test-route";
+        let now = 1_000_000;
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "120".parse().unwrap());
+        assert_eq!(
+            observe(
+                &store,
+                route,
+                Budget::Spot,
+                "/spot",
+                StatusCode::IM_A_TEAPOT,
+                &headers,
+                now
+            )
+            .unwrap(),
+            Some(now + 120_000)
+        );
+        headers.insert("retry-after", "37".parse().unwrap());
+        assert_eq!(
+            observe(
+                &store,
+                route,
+                Budget::Futures,
+                "/futures",
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                now + 500
+            )
+            .unwrap(),
+            Some(now + 120_000)
+        );
+        assert_eq!(
+            observe(
+                &store,
+                route,
+                Budget::Futures,
+                "/futures",
+                StatusCode::BAD_GATEWAY,
+                &headers,
+                now + 500
+            )
+            .unwrap(),
+            None
+        );
     }
 }

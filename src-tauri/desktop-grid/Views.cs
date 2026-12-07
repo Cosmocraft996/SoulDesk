@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace SoulDesk.DesktopGrid
@@ -194,6 +195,14 @@ namespace SoulDesk.DesktopGrid
 
     internal sealed class GridFile : Control
     {
+        // 宿主用此标记区分原地投影图标和普通外部窗口。
+        private const string ProjectedIconProperty = "SoulDesk.DesktopGrid.ProjectedIcon";
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool SetProp(IntPtr window, string name, IntPtr value);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr RemoveProp(IntPtr window, string name);
+
         private readonly GridApplication app;
         private readonly DesktopItem item;
         private readonly bool list, loose;
@@ -250,6 +259,18 @@ namespace SoulDesk.DesktopGrid
                 }
             }
             ContextMenuStrip = menu;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (loose) SetProp(Handle, ProjectedIconProperty, new IntPtr(1));
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            if (loose && IsHandleCreated) RemoveProp(Handle, ProjectedIconProperty);
+            base.OnHandleDestroyed(e);
         }
 
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }

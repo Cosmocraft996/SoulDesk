@@ -22,6 +22,16 @@ namespace SoulDesk.DesktopGrid
             string root = Path.GetFullPath(args[1]);
             bool isolated = args.Contains("--isolated");
             bool preview = args.Contains("--demo");
+            string hostRequests = null;
+            int hostRequestsIndex = Array.IndexOf(args, "--host-requests");
+            if (hostRequestsIndex >= 0)
+            {
+                Guid id;
+                if (args[0] != "--open" || preview || hostRequestsIndex + 1 >= args.Length ||
+                    !Guid.TryParseExact(args[hostRequestsIndex + 1], "N", out id))
+                    return 2;
+                hostRequests = Path.Combine(root, "host-" + id.ToString("N"));
+            }
             string renderer = null;
             int rendererIndex = Array.IndexOf(args, "--renderer-exe");
             if (rendererIndex >= 0)
@@ -64,7 +74,7 @@ namespace SoulDesk.DesktopGrid
                 {
                     if (!Acquire(mutex, 0))
                     {
-                        recovery.Signal("open", "");
+                        if (hostRequests == null) recovery.Signal("open", "");
                         return 0;
                     }
                     try
@@ -88,7 +98,7 @@ namespace SoulDesk.DesktopGrid
                             host = new WindowIdentity { Pid = parent, Started = started,
                                 Session = Process.GetCurrentProcess().SessionId };
                         }
-                        using (var app = new GridApplication(root, isolated, host, preview, renderer))
+                        using (var app = new GridApplication(root, isolated, host, preview, renderer, hostRequests))
                             Application.Run(app);
                     }
                     finally { mutex.ReleaseMutex(); }
@@ -108,7 +118,8 @@ namespace SoulDesk.DesktopGrid
                         catch (IOException) { }
                         catch (InvalidOperationException) { }
                     }
-                    MessageBox.Show(error.Message, "SoulDesk · 桌面格子", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    if (hostRequests == null)
+                        MessageBox.Show(error.Message, "SoulDesk · 桌面格子", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 return 1;
             }
@@ -146,6 +157,7 @@ namespace SoulDesk.DesktopGrid
         private readonly Timer timer;
         private readonly GridManager manager;
         private readonly string rendererExecutable;
+        private readonly GridHostSettings hostSettings;
         private GridRendererSession renderer;
         private readonly List<GridSurface> surfaces = new List<GridSurface>();
         private readonly Dictionary<string, LooseSurface> loose = new Dictionary<string, LooseSurface>();
@@ -167,10 +179,13 @@ namespace SoulDesk.DesktopGrid
         internal bool Active { get { return enabled || desired || reattachOnDetach; } }
         internal bool Hotkey { get; private set; }
         internal bool IsOrganizing { get { return organizing; } }
+        internal bool Hosted { get { return hostSettings != null; } }
+        internal bool CanEnable { get { return !Hosted || Isolated || rendererExecutable != null; } }
         internal GridStore Store { get; private set; }
         internal GridOrganization Organization { get; private set; }
 
-        internal GridApplication(string root, bool isolated, WindowIdentity host, bool preview = false, string rendererExecutable = null)
+        internal GridApplication(string root, bool isolated, WindowIdentity host, bool preview = false,
+            string rendererExecutable = null, string hostRequests = null)
         {
             this.root = root;
             this.host = host;
@@ -183,6 +198,7 @@ namespace SoulDesk.DesktopGrid
             bool firstPreview = preview && !File.Exists(Path.Combine(root, "layout.json"));
             Store = new GridStore(root);
             Organization = new GridOrganization(root);
+            if (hostRequests != null) hostSettings = new GridHostSettings(this, root, hostRequests);
             owner = new GridControlWindow(() => ShowSearch());
             Hotkey = !isolated && Native.RegisterHotKey(owner.Handle, 1, 0x4003, (uint)Keys.F);
             manager = new GridManager(this);
@@ -193,7 +209,7 @@ namespace SoulDesk.DesktopGrid
                 icons = Directory.GetFileSystemEntries(fixtures).Select(DesktopItem.FromPath).ToList();
                 if (firstPreview)
                     SeedPreview(fixtures);
-                enabled = true;
+                enabled = !Hosted;
                 Status = "隔离预览 · 使用测试目录";
                 if (rendererExecutable != null)
                     renderer = new GridRendererSession(root);
@@ -209,7 +225,7 @@ namespace SoulDesk.DesktopGrid
             timer.Start();
             if (File.Exists(Path.Combine(root, "organization-history.json")))
                 RecoverOrganization();
-            if (!preview || Store.State.Boxes.Count == 0)
+            if (!Hosted && (!preview || Store.State.Boxes.Count == 0))
                 ShowManager();
         }
 
@@ -248,6 +264,24 @@ namespace SoulDesk.DesktopGrid
 
         internal bool ShowSettings(string page = null)
         {
+            if (Hosted)
+            {
+                // 使用主宿主的单实例导航，独立验收入口仍能打开原有设置窗口。
+                using (var process = host == null ? null : host.OpenProcess())
+                {
+                    if (process == null) return false;
+                    string tab = page == "FileDisplaySettings" ? "grid-files" :
+                        page == "FeatureWidgets" ? "grid-extras" : "grid-general";
+                    try
+                    {
+                        using (Process.Start(new ProcessStartInfo(process.MainModule.FileName,
+                            "--desktop-grid-settings " + tab) { UseShellExecute = false, CreateNoWindow = true })) { }
+                        return true;
+                    }
+                    catch (System.ComponentModel.Win32Exception error) { Report(error.Message); return false; }
+                    catch (InvalidOperationException error) { Report(error.Message); return false; }
+                }
+            }
             if (rendererExecutable == null)
                 return false;
             try
@@ -273,6 +307,11 @@ namespace SoulDesk.DesktopGrid
 
         internal void Toggle()
         {
+            if (!Active && !CanEnable)
+            {
+                Report("当前安装包缺少桌面格子运行文件。");
+                return;
+            }
             if (Isolated)
             {
                 enabled = !enabled;
@@ -300,10 +339,9 @@ namespace SoulDesk.DesktopGrid
             enabled = false;
             reattachOnDetach = false;
             reconnectUntil = DateTime.MinValue;
+            ReleaseDesktopSurfaces();
             if (lease == null)
             {
-                ClearSurfaces();
-                if (!Isolated) CloseRenderer();
                 preparing = null;
                 shell = null;
                 Status = "Windows 桌面图标正在显示";
@@ -481,6 +519,8 @@ namespace SoulDesk.DesktopGrid
                 recovery.Signal("open", "handled");
                 ShowManager();
             }
+            if (hostSettings != null && !exiting)
+                hostSettings.HandleRequest(manager);
             if (lease != null)
             {
                 if ((desired || reattachOnDetach) && recovery.Signaled("restore", lease.Token))
@@ -491,13 +531,12 @@ namespace SoulDesk.DesktopGrid
                 {
                     bool retry = !enabled && desired && DateTime.UtcNow < reconnectUntil;
                     bool shouldResume = reattachOnDetach || (desired && !sameDesktop) || retry;
+                    ReleaseDesktopSurfaces();
                     if (sameDesktop)
                     {
                         try { Recovery.Restore(lease); }
                         catch (InvalidOperationException) { return; }
                     }
-                    ClearSurfaces();
-                    CloseRenderer();
                     preparing = null;
                     lease = null;
                     guard.Dispose();
@@ -578,7 +617,15 @@ namespace SoulDesk.DesktopGrid
             desired = false;
             reattachOnDetach = true;
             enabled = false;
+            ReleaseDesktopSurfaces();
             recovery.Signal("stop", lease.Token);
+        }
+
+        private void ReleaseDesktopSurfaces()
+        {
+            // 先交还输入命中，再让守护进程显示 Explorer 的原生图标。
+            ClearSurfaces();
+            if (!Isolated) CloseRenderer();
         }
 
         private void SyncFiles()
@@ -794,6 +841,12 @@ namespace SoulDesk.DesktopGrid
         {
             if (!threadExited)
                 manager.BeginInvoke(new Action(() => { if (!threadExited) action(); }));
+        }
+
+        internal void RefreshAfterSettings()
+        {
+            Render();
+            manager.RefreshState();
         }
 
         internal ToolStripMenuItem MenuItem(string title, Action action)

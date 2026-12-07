@@ -551,7 +551,7 @@ pub fn show(app: &AppHandle, focus: bool) -> AppResult<()> {
     }
     Ok(())
 }
-fn show_settings_tab(app: &AppHandle, tab: &str) -> AppResult<()> {
+pub(crate) fn show_settings_tab(app: &AppHandle, tab: &str) -> AppResult<()> {
     if app.get_webview_window("main").is_none() {
         build(app, "main", format!("index.html?tab={tab}"), 1000., 740.)?;
     }

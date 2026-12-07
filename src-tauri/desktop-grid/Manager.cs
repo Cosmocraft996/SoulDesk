@@ -23,7 +23,6 @@ namespace SoulDesk.DesktopGrid
         private readonly ListBox list;
         private readonly ComboBox displayMode;
         private readonly Label empty;
-        private readonly NotifyIcon tray;
         private readonly Action<int> selectPage;
         private Form organizationHistory;
         private bool refreshing;
@@ -148,15 +147,15 @@ namespace SoulDesk.DesktopGrid
             organizeRows.Controls.Add(SettingRow("撤销整理", "恢复上一次可撤销的布局变更。", undo));
             organize.Controls.Add(organizeRows);
 
-            var settings = CreateSettingsPage();
             organizeRows.SizeChanged += (sender, args) =>
             {
                 foreach (Control row in organizeRows.Controls) row.Width = Math.Max(0, organizeRows.ClientSize.Width - 4);
             };
 
-            var pages = new[] { grids, organize, settings };
+            Control[] pages = app.Hosted ? new Control[] { grids, organize } :
+                new Control[] { grids, organize, CreateSettingsPage() };
             var names = new[] { "桌面格子", "桌面整理", "设置" };
-            var tabs = new Button[names.Length];
+            var tabs = new Button[pages.Length];
             selectPage = index =>
             {
                 title.Text = names[index];
@@ -181,36 +180,13 @@ namespace SoulDesk.DesktopGrid
                 nav.Controls.Add(button);
                 content.Controls.Add(pages[i]);
             }
+            if (app.Hosted)
+                nav.Controls.Add(ActionButton("桌面格子设置", () => app.ShowSettings()));
             content.Controls.Add(status);
             content.Controls.Add(header);
             layout.Controls.Add(nav, 0, 0);
             layout.Controls.Add(content, 1, 0);
             Controls.Add(layout);
-            var trayMenu = GridLook.Menu();
-            trayMenu.ShowItemToolTips = true;
-            trayMenu.Items.Add(app.MenuItem("整理桌面…", () => OpenGridAction("organization", null)));
-            trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add(app.MenuItem("新建收纳格子", () => OpenGridAction("new", null)));
-            trayMenu.Items.Add(app.MenuItem("新建文件夹映射", () => OpenGridAction("map", null)));
-            trayMenu.Items.Add(app.MenuItem("添加功能格子", () => OpenGridAction("feature-settings", null)));
-            trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add(app.MenuItem("打开收纳目录", app.OpenOrganizationDirectory));
-            trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add(DisabledTrayItem("有可用更新"));
-            trayMenu.Items.Add(app.MenuItem("设置", () => OpenGridAction("settings", null)));
-            trayMenu.Items.Add(GridLook.Item("管理桌面格子", app.ShowManager));
-            trayMenu.Items.Add(GridLook.Item("全局搜索", app.ShowSearch));
-            trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add(app.MenuItem("退出", () => app.Stop(true)));
-            tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "SoulDesk 桌面格子",
-                ContextMenuStrip = trayMenu, Visible = !app.Isolated };
-            tray.DoubleClick += (sender, args) => app.ShowManager();
-        }
-
-        private static ToolStripMenuItem DisabledTrayItem(string title)
-        {
-            const string notice = "暂未接入 SoulDesk";
-            return new ToolStripMenuItem(title + " · " + notice) { Enabled = false, ToolTipText = notice };
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -218,7 +194,7 @@ namespace SoulDesk.DesktopGrid
             if (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.TaskManagerClosing)
             {
                 e.Cancel = true;
-                if (app.Isolated) BeginInvoke(new Action(() => app.Stop(true)));
+            if (app.Isolated && !app.Hosted) BeginInvoke(new Action(() => app.Stop(true)));
                 else Hide();
             }
             base.OnFormClosing(e);
@@ -250,7 +226,7 @@ namespace SoulDesk.DesktopGrid
             refreshing = false;
             empty.Visible = list.Items.Count == 0;
             UpdateSelection();
-            refreshSettings();
+            if (refreshSettings != null) refreshSettings();
         }
 
         private void UpdateSelection()
@@ -343,7 +319,7 @@ namespace SoulDesk.DesktopGrid
                 if (!app.ShowSettings(page))
                 {
                     app.ShowManager();
-                    selectPage(2);
+                    selectPage(app.Hosted ? 0 : 2);
                 }
                 return;
             }
@@ -354,7 +330,7 @@ namespace SoulDesk.DesktopGrid
             }
             app.ShowManager();
             if (action == "organization") selectPage(1);
-            else if (action == "stack-rules")
+            else if (action == "stack-rules" && !app.Hosted)
             {
                 selectPage(2);
                 selectSettingsSection(2);
@@ -366,10 +342,12 @@ namespace SoulDesk.DesktopGrid
             {
                 case "new": CreateGrid(app, this, false); break;
                 case "map": CreateGrid(app, this, true); break;
-                case "pick": PickSelected(); break;
+                case "pick": if (row != null) PickSelected(); break;
                 case "rules": EditRules(app, this, tabId); break;
                 case "appearance": if (row != null) EditAppearance(app, this, row.Box.Id); break;
                 case "stack-rules": StackRules(); break;
+                case "preview-organize": selectPage(1); Categorize(false); break;
+                case "preview-move": selectPage(1); Categorize(true); break;
             }
         }
 
@@ -745,13 +723,6 @@ namespace SoulDesk.DesktopGrid
             if (disposing && !resourcesDisposed)
             {
                 resourcesDisposed = true;
-                if (tray != null)
-                {
-                    tray.Visible = false;
-                    if (tray.ContextMenuStrip != null)
-                        tray.ContextMenuStrip.Dispose();
-                    tray.Dispose();
-                }
                 Font.Dispose();
             }
             base.Dispose(disposing);

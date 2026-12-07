@@ -273,7 +273,7 @@ namespace SoulDesk.DesktopGrid
             if (!state.Visible || request.Revision != state.Revision)
                 throw new InvalidOperationException("格子已更新，请重新操作。");
             if (state.SettingsOnly)
-                return ApplySettingsRequest(store, request, show);
+                return ApplySettingsRequest(store, request, state.Isolated, state.Displays, show);
             if (request.Action == "activate" || request.Action == "collapse" || request.Action == "detach" ||
                 request.Action == "merge" || request.Action == "reorder" || request.Action == "collapse-mode")
                 return ApplyBox(store, request);
@@ -282,7 +282,7 @@ namespace SoulDesk.DesktopGrid
             if (request.Action == "move-many")
                 return ApplyMoveMany(store, request.Moves, topology, locate);
             if (request.Action == "edit")
-                return ApplySetting(store, request);
+                return ApplySetting(store, request, state.Displays);
             if (request.Action == "show" && show != null)
             {
                 bool known = request.Setting == "manager" || request.Setting == "search" ||
@@ -300,7 +300,8 @@ namespace SoulDesk.DesktopGrid
             return state.Accepted.Length > 0;
         }
 
-        private bool ApplySettingsRequest(GridStore store, GridRenderRequest request, Action<string, string> show)
+        internal static bool ApplySettingsRequest(GridStore store, GridRenderRequest request, bool isolated,
+            GridDisplayInfo[] displays, Action<string, string> show = null)
         {
             if (request.Action == "settings-show" && show != null &&
                 (request.Setting == "manager" || request.Setting == "organization" || request.Setting == "stack-rules" ||
@@ -308,7 +309,7 @@ namespace SoulDesk.DesktopGrid
                  request.Setting == "capsule-overrides-reset" || request.Setting == "display-move-all" ||
                  request.Setting == "background-clear-overrides" ||
                  request.Setting == "backup-export" || request.Setting == "backup-import" ||
-                 request.Setting == "everything-pick" && !state.Isolated))
+                 request.Setting == "everything-pick" && !isolated))
             {
                 show(request.Setting, null);
                 return false;
@@ -323,7 +324,7 @@ namespace SoulDesk.DesktopGrid
                     return;
                 }
                 if (request.Setting == "new-widget-monitor" && (request.Value == null || request.Value == "@primary" ||
-                    request.Value == "@cursor" || state.Displays.Any(display => display.Id == request.Value)))
+                    request.Value == "@cursor" || displays.Any(display => display.Id == request.Value)))
                 {
                     preferences.NewWidgetMonitor = request.Value;
                     return;
@@ -337,7 +338,7 @@ namespace SoulDesk.DesktopGrid
                         case "include-public": preferences.IncludePublic = flag; return;
                         case "coordinated-move": preferences.CoordinatedMove = flag; return;
                         case "search-index":
-                            if (!state.Isolated) { preferences.SearchIndexed = flag; return; }
+                            if (!isolated) { preferences.SearchIndexed = flag; return; }
                             break;
                     }
                 }
@@ -360,7 +361,7 @@ namespace SoulDesk.DesktopGrid
                     preferences.CapsuleSpacing = spacing;
                     return;
                 }
-                if (request.Setting == "everything-clear" && !state.Isolated)
+                if (request.Setting == "everything-clear" && !isolated)
                 {
                     preferences.EverythingCli = null;
                     return;
@@ -394,9 +395,10 @@ namespace SoulDesk.DesktopGrid
                 bounds.X >= -1000000 && bounds.Y >= -1000000 && bounds.X <= 1000000 && bounds.Y <= 1000000;
         }
 
-        private bool ApplySetting(GridStore store, GridRenderRequest request)
+        internal static bool ApplySetting(GridStore store, GridRenderRequest request, GridDisplayInfo[] displays,
+            bool allowHidden = false)
         {
-            var box = store.State.Boxes.SingleOrDefault(item => item.Id == request.Box && !item.Hidden);
+            var box = store.State.Boxes.SingleOrDefault(item => item.Id == request.Box && (allowHidden || !item.Hidden));
             if (box == null || !box.Tabs.Any(tab => tab.Id == request.Tab))
                 throw new InvalidOperationException("格子或标签已不存在。");
             store.Change(next =>
@@ -455,7 +457,7 @@ namespace SoulDesk.DesktopGrid
                         break;
                     case "bind":
                         if (request.Value != null && request.Value != "@primary" &&
-                            !state.Displays.Any(display => display.Id == request.Value))
+                            !displays.Any(display => display.Id == request.Value))
                             throw new InvalidOperationException("指定的显示器已断开。");
                         current.BoundMonitor = request.Value;
                         break;

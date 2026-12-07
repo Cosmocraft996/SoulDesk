@@ -19,9 +19,9 @@ test('G1/G2宿主命令已登记且授予宿主窗口', () => {
     if (command !== 'trial_failed') assert.ok(capabilities[0].permissions.includes(`allow-${command.replaceAll('_', '-')}`));
   }
 });
-test('官方目录与线上安装命令仅授予管理窗口', () => {
+test('官方目录、线上安装与桌面格子设置仅授予管理窗口', () => {
   const build = readFileSync(new URL('build.rs', root), 'utf8');
-  for (const name of ['official_catalog', 'install_official']) {
+  for (const name of ['official_catalog', 'install_official', 'desktop_grid_settings']) {
     assert.ok(build.includes('"' + name + '"'));
     for (const type of ['host', 'panel', 'surface', 'detail', 'trial']) {
       const capability = JSON.parse(readFileSync(new URL('capabilities/' + type + '.json', root), 'utf8'));

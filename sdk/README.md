@@ -124,6 +124,8 @@ API Host仅接受用户专属`*.qweatherapi.com`的HTTPS默认端口，不含路
 
 现货使用 `market:'spot'`，仅支持 `priceKind:'last'`。`market.instruments` 合并两个独立目录并返回 `market`、`symbol`、`baseAsset`、`quoteAsset`、`contractType`、`status` 和 `tickSize`。`watchlist.getItems/setItems` 读写 `{market,symbol,alias?}` 的有序数组，最多20项，兼容旧有纯合约列表。订阅快照新增 `marketStatus` 和以 `market:symbol` 索引的 `marketTickers`，保留旧 `tickers` 的永续索引。新鲜报价的 `direction` 为 `-1/0/1`，首次或恢复后尚无有效前一笔时为 `null`。
 
+`market.instruments({knownVersion:null})` 可读取带版本的目录 `{version,items}`。同一宿主进程内传回该版本，目录未变化时只返回 `{version}`，继续使用已缓存的 `items`。旧宿主和省略 `knownVersion` 的调用沿用数组响应。
+
 `market.candles/openInterest` 接收 `{key,interval,limit,endTime?}`，最多500项，返回 `{key,interval,rows}`。K 线提供开高低收、开收时间、成交量，标记价的成交量为 `null`。未平仓量仅用于 USDT 永续，最短5分钟，按交易所提供的时间点返回 `{time,value}`。历史数据用于展示，警报仍由实时新鲜报价驱动。
 
 `watchlist.setItems` 支持 `{expectedItems,items}`。将打开编辑时读到的有序列表作为 `expectedItems`，宿主在同一事务内检查列表并保存。收到 `WATCHLIST_CONFLICT` 后重新读取，保留编辑输入，请用户确认最新列表后重试。旧数组请求仍兼容。

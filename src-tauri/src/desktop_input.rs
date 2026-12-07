@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, OnceLock,
 };
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use windows::Win32::{
     Foundation::POINT as AccessiblePoint,
@@ -11,7 +12,9 @@ use windows::Win32::{
         Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
         Variant::VARIANT,
     },
-    UI::Accessibility::{AccessibleObjectFromPoint, ROLE_SYSTEM_CLIENT, ROLE_SYSTEM_LIST},
+    UI::Accessibility::{
+        AccessibleObjectFromPoint, ROLE_SYSTEM_CLIENT, ROLE_SYSTEM_LIST, ROLE_SYSTEM_LISTITEM,
+    },
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -68,7 +71,7 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
                         x: e.pt.x,
                         y: e.pt.y,
                         time: e.time,
-                        window: WindowFromPoint(e.pt) as usize,
+                        window: WindowFromPhysicalPoint(e.pt) as usize,
                         scene,
                         unmodified: [VK_CONTROL, VK_MENU, VK_SHIFT]
                             .iter()
@@ -92,28 +95,48 @@ fn process(window: HWND) -> u32 {
     }
     pid
 }
-fn desktop_blank(click: Click) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DesktopHit {
+    Blank,
+    Icon,
+    Other,
+}
+
+fn desktop_hit(click: Click) -> DesktopHit {
     let window = click.window as HWND;
+    let point = POINT {
+        x: click.x,
+        y: click.y,
+    };
     unsafe {
-        if !click.unmodified
-            || IsWindow(window) == 0
-            || process(window) != process(GetShellWindow())
-            || WindowFromPoint(windows_sys::Win32::Foundation::POINT {
-                x: click.x,
-                y: click.y,
-            }) != window
-        {
-            return false;
+        if !click.unmodified || IsWindow(window) == 0 || WindowFromPhysicalPoint(point) != window {
+            return DesktopHit::Other;
         }
         let root = GetAncestor(window, GA_ROOT);
-        if !["Progman", "WorkerW"].contains(&class(root).as_str()) {
-            return false;
+        let shell = process(GetShellWindow());
+        if shell == 0
+            || process(root) != shell
+            || !["Progman", "WorkerW"].contains(&class(root).as_str())
+        {
+            return DesktopHit::Other;
+        }
+        if process(window) != shell {
+            return if GetPropW(
+                window,
+                windows_sys::w!("SoulDesk.DesktopGrid.ProjectedIcon"),
+            )
+            .is_null()
+            {
+                DesktopHit::Other
+            } else {
+                DesktopHit::Icon
+            };
         }
         match class(window).as_str() {
-            "Progman" | "WorkerW" | "SHELLDLL_DefView" => true,
+            "Progman" | "WorkerW" | "SHELLDLL_DefView" => DesktopHit::Blank,
             "SysListView32" => {
                 if class(GetParent(window)) != "SHELLDLL_DefView" {
-                    return false;
+                    return DesktopHit::Other;
                 }
                 let mut accessible = None;
                 let mut child = VARIANT::default();
@@ -122,25 +145,38 @@ fn desktop_blank(click: Click) -> bool {
                     y: click.y,
                 };
                 if AccessibleObjectFromPoint(point, &mut accessible, &mut child).is_err() {
-                    return false;
+                    return DesktopHit::Other;
                 }
                 let Some(accessible) = accessible else {
-                    return false;
+                    return DesktopHit::Other;
                 };
-                let Ok(role) = accessible.get_accRole(&child) else {
-                    return false;
+                let Some(role) = accessible
+                    .get_accRole(&child)
+                    .ok()
+                    .and_then(|role| i32::try_from(&role).ok())
+                else {
+                    return DesktopHit::Other;
                 };
+                if WindowFromPhysicalPoint(POINT {
+                    x: click.x,
+                    y: click.y,
+                }) != window
+                {
+                    return DesktopHit::Other;
+                }
                 // 图标可能是父列表的子编号，也可能有独立对象；按实际角色排除两种情况。
-                i32::try_from(&child).ok() == Some(0)
-                    && WindowFromPoint(windows_sys::Win32::Foundation::POINT {
-                        x: click.x,
-                        y: click.y,
-                    }) == window
-                    && i32::try_from(&role).is_ok_and(|role| {
-                        role == ROLE_SYSTEM_LIST as i32 || role == ROLE_SYSTEM_CLIENT as i32
-                    })
+                let child = i32::try_from(&child).ok();
+                if role == ROLE_SYSTEM_LISTITEM as i32 || child.is_some_and(|id| id > 0) {
+                    DesktopHit::Icon
+                } else if child == Some(0)
+                    && (role == ROLE_SYSTEM_LIST as i32 || role == ROLE_SYSTEM_CLIENT as i32)
+                {
+                    DesktopHit::Blank
+                } else {
+                    DesktopHit::Other
+                }
             }
-            _ => false,
+            _ => DesktopHit::Other,
         }
     }
 }
@@ -211,6 +247,28 @@ fn same_pair(
         && current.1.abs_diff(previous.1) <= (height.max(0) / 2) as u32
 }
 
+fn same_system_pair(first: Click, second: Click) -> bool {
+    first.window == second.window
+        && unsafe {
+            same_pair(
+                (first.x, first.y, first.time),
+                (second.x, second.y, second.time),
+                GetDoubleClickTime(),
+                GetSystemMetrics(SM_CXDOUBLECLK),
+                GetSystemMetrics(SM_CYDOUBLECLK),
+            )
+        }
+}
+
+fn finish_icon_single_click(app: &AppHandle, click: Click) {
+    let result = coordinator::serialized(app, |app| {
+        coordinator::dismiss_from_outside(app, click.scene)
+    });
+    if let Err(error) = result {
+        app.state::<Core>().report(error);
+    }
+}
+
 struct BlankClick {
     click: Click,
     scene_after: u64,
@@ -239,28 +297,52 @@ pub fn start(app: &AppHandle, enabled: bool) -> Result<Listener, String> {
                     .report("桌面双击可访问性初始化失败".into());
             }
             let mut previous: Option<BlankClick> = None;
+            let mut pending_icon: Option<(Click, Instant)> = None;
             while !STOPPED.load(Ordering::Acquire) {
-                let click = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                let poll = Duration::from_millis(200);
+                let wait = pending_icon.map_or(poll, |(_, deadline)| {
+                    poll.min(deadline.saturating_duration_since(Instant::now()))
+                });
+                let click = match rx.recv_timeout(wait) {
                     Ok(click) => click,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if pending_icon.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
+                            if let Some((click, _)) = pending_icon.take() {
+                                finish_icon_single_click(&app, click);
+                            }
+                        }
+                        continue;
+                    }
                     Err(_) => break,
                 };
-                let blank = initialized && ENABLED.load(Ordering::Acquire) && desktop_blank(click);
-                let first = previous.take().filter(|last| {
-                    blank
-                        && last.click.window == click.window
-                        && unsafe {
-                            same_pair(
-                                (last.click.x, last.click.y, last.click.time),
-                                (click.x, click.y, click.time),
-                                GetDoubleClickTime(),
-                                GetSystemMetrics(SM_CXDOUBLECLK),
-                                GetSystemMetrics(SM_CYDOUBLECLK),
-                            )
-                        }
-                });
+                let hit = if initialized {
+                    desktop_hit(click)
+                } else {
+                    DesktopHit::Other
+                };
+                if let Some((first, _)) = pending_icon.take() {
+                    if hit == DesktopHit::Icon && same_system_pair(first, click) {
+                        continue;
+                    }
+                    finish_icon_single_click(&app, first);
+                }
                 let foreground = coordinator::scene_is_foreground(click.scene);
-                if !blank && !(foreground && outside_panel(&app, click)) {
+                let outside = foreground && outside_panel(&app, click);
+                if hit == DesktopHit::Icon && outside {
+                    // 保留单击的外部处理，确认第二击后将双击完整留给图标。
+                    previous = None;
+                    pending_icon = Some((
+                        click,
+                        Instant::now()
+                            + Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() })),
+                    ));
+                    continue;
+                }
+                let blank = hit == DesktopHit::Blank && ENABLED.load(Ordering::Acquire);
+                let first = previous
+                    .take()
+                    .filter(|last| blank && same_system_pair(last.click, click));
+                if !blank && !outside {
                     continue;
                 }
                 let result = coordinator::serialized(&app, |app| {

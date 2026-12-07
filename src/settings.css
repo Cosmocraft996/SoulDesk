@@ -192,6 +192,27 @@
 .settings-item-actions input[type="range"] { width: 116px; accent-color: var(--settings-accent); }
 .settings-item-actions output { min-width: 4ch; color: var(--app-muted); text-align: end; font-variant-numeric: tabular-nums; }
 .settings-item-actions .notification-tone-select { width: min(17rem, 30vw); }
+.desktop-grid-settings .settings-item-actions input[type="number"] {
+  width: 7ch;
+  min-width: 60px;
+  font-variant-numeric: tabular-nums;
+}
+.desktop-grid-settings .grid-title-emoji { width: 7ch; }
+.desktop-grid-settings input[type="text"] { max-width: min(205px, 29vw); }
+.desktop-grid-settings .settings-item-actions select { max-width: min(205px, 29vw); }
+.desktop-grid-settings .settings-item p { overflow-wrap: anywhere; }
+.grid-setting-unavailable { color: var(--app-muted); font-size: 12px; }
+.grid-settings-details { margin-bottom: 8px; }
+.grid-settings-details > summary {
+  padding: 11px 12px;
+  border: 1px solid var(--app-line);
+  border-radius: 8px;
+  color: var(--app-text);
+  background: var(--app-card);
+  cursor: pointer;
+}
+.grid-settings-details > summary span { float: right; color: var(--app-muted); font-size: 12px; }
+.grid-settings-details[open] > .settings-rows { margin-top: 6px; }
 .settings-switch { display: inline-grid; align-items: center; position: relative; }
 .settings-switch input {
   appearance: none;

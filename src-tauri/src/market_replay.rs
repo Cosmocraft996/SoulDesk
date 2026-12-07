@@ -1,4 +1,4 @@
-//! 用原聚合成交序列补查重连或异常重启区间，无法证明连续覆盖时记录缺口。
+//! 用原聚合成交序列补查行情中断区间，无法证明连续覆盖时记录缺口。
 use crate::{
     alerts::{self, MarketKey, Observation, PriceKind},
     market::Input,
@@ -75,12 +75,30 @@ struct FetchWindows {
     restart: Option<FetchWindow>,
     spot: Option<FetchWindow>,
     futures: Option<FetchWindow>,
+    stale_spot: Option<FetchWindow>,
+    stale_futures: Option<FetchWindow>,
 }
 
 struct FetchWindow {
     generation: u64,
+    started: Instant,
     deadline: Instant,
     count: u8,
+}
+
+pub(crate) enum Discontinuity<'a> {
+    Reconnected(&'a Checkpoint),
+    Stale {
+        since: u64,
+        baseline: Option<&'a Checkpoint>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FetchScope {
+    Restart,
+    Reconnect,
+    Stale,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -161,7 +179,7 @@ impl Session {
         first: bool,
         save: bool,
         network: &NetworkConfig,
-        reconnect: Option<&Checkpoint>,
+        discontinuity: Option<Discontinuity<'_>>,
     ) -> AppResult<Progress> {
         let quote = &input.observation;
         let mut progress = Progress {
@@ -175,27 +193,37 @@ impl Session {
             save_checkpoint: first || save,
             coverage: None,
         };
-        let baseline = if let Some(baseline) = reconnect {
-            Some(baseline.clone())
-        } else if first
+        let restarting = first
             && self.eligible.contains(&quote.key)
-            && self.boot.epoch > self.boot.clean_through.saturating_add(1)
-        {
-            read_checkpoint(store, &quote.key)?.filter(|prior| {
-                prior.epoch > self.boot.clean_through && prior.epoch < self.boot.epoch
-            })
-        } else {
-            return Ok(progress);
+            && self.boot.epoch > self.boot.clean_through.saturating_add(1);
+        let (mut baseline, mut scope, stale_since) = match discontinuity {
+            Some(Discontinuity::Reconnected(prior)) => {
+                (Some(prior.clone()), FetchScope::Reconnect, None)
+            }
+            Some(Discontinuity::Stale { since, baseline }) => {
+                (baseline.cloned(), FetchScope::Stale, Some(since))
+            }
+            None if restarting => (None, FetchScope::Restart, None),
+            None => return Ok(progress),
         };
+        if restarting && baseline.is_none() {
+            baseline = read_checkpoint(store, &quote.key)?.filter(|prior| {
+                prior.epoch > self.boot.clean_through && prior.epoch < self.boot.epoch
+            });
+            if baseline.is_some() {
+                scope = FetchScope::Restart;
+            }
+        }
         progress.coverage = Some(match baseline {
             None => Coverage::Gap {
-                from: None,
-                reason: "缺少可验证的重启前行情断点",
+                from: stale_since.map(|since| since.min(quote.source_utc_ms)),
+                reason: if stale_since.is_some() {
+                    "过期报价被跳过，缺少可验证的监测断点"
+                } else {
+                    "缺少可验证的重启前行情断点"
+                },
             },
-            Some(baseline) => match self
-                .trades(store, &baseline, input, network, reconnect.is_some())
-                .await
-            {
+            Some(baseline) => match self.trades(store, &baseline, input, network, scope).await {
                 Ok(trades) => Coverage::Verified { baseline, trades },
                 Err(reason) => Coverage::Gap {
                     from: Some(baseline.time.min(quote.source_utc_ms)),
@@ -212,7 +240,7 @@ impl Session {
         baseline: &Checkpoint,
         input: &Input,
         network_config: &NetworkConfig,
-        reconnected: bool,
+        scope: FetchScope,
     ) -> Result<Vec<Trade>, &'static str> {
         let quote = &input.observation;
         if quote.key.price_kind != PriceKind::Last {
@@ -240,7 +268,7 @@ impl Session {
         let bytes = if let Some(path) = &self.fixture {
             std::fs::read(path).map_err(|_| "隔离验收缺少原行情响应夹具")?
         } else {
-            let deadline = self.fetch_deadline(quote, reconnected)?;
+            let deadline = self.fetch_deadline(quote, scope)?;
             tokio::time::timeout_at(
                 deadline.into(),
                 market_rest::get(
@@ -268,28 +296,32 @@ impl Session {
     fn fetch_deadline(
         &self,
         quote: &Observation,
-        reconnected: bool,
+        scope: FetchScope,
     ) -> Result<Instant, &'static str> {
         let mut budget = self.budget.lock().map_err(|_| "无法安排原行情补查")?;
-        let (window, generation) = if !reconnected {
-            (&mut budget.restart, 0)
-        } else if quote.key.market == "spot" {
-            (&mut budget.spot, quote.generation)
-        } else {
-            (&mut budget.futures, quote.generation)
+        let spot = quote.key.market == "spot";
+        let (window, generation) = match (scope, spot) {
+            (FetchScope::Restart, _) => (&mut budget.restart, 0),
+            (FetchScope::Reconnect, true) => (&mut budget.spot, quote.generation),
+            (FetchScope::Reconnect, false) => (&mut budget.futures, quote.generation),
+            (FetchScope::Stale, true) => (&mut budget.stale_spot, 0),
+            (FetchScope::Stale, false) => (&mut budget.stale_futures, 0),
         };
-        if window
-            .as_ref()
-            .is_none_or(|window| window.generation != generation)
-        {
+        let now = Instant::now();
+        if window.as_ref().is_none_or(|window| {
+            window.generation != generation
+                || (scope == FetchScope::Stale
+                    && now.duration_since(window.started) >= Duration::from_millis(MAX_CATCHUP_MS))
+        }) {
             *window = Some(FetchWindow {
                 generation,
-                deadline: Instant::now() + FETCH_BUDGET,
+                started: now,
+                deadline: now + FETCH_BUDGET,
                 count: 0,
             });
         }
         let window = window.as_mut().unwrap();
-        if window.count >= MAX_FETCHES || Instant::now() >= window.deadline {
+        if window.count >= MAX_FETCHES || now >= window.deadline {
             return Err("本轮原行情补查额度已用完");
         }
         window.count += 1;
