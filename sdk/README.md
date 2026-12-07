@@ -1,8 +1,8 @@
-# SoulDesk 普通组件接口 v1（G2）
+# SoulDesk 组件接口 v1
 
 组件为独立静态 ZIP 包，根目录放 `manifest.json`，资源放 `dist/`。[组件广场](https://github.com/Cosmocraft996/SoulDesk-Widgets) 提供正式组件源和构建入口，`tests/fixtures/` 提供协议验收示例。
 
-已实现 `settings.get`、`settings.update`、`storage.get` 和 `storage.set`，均要求 `storage.instance`。`host.js` 完成来源与父窗口核对、消息通道握手、请求编号和普通请求的10秒超时；原生文件选择由用户完成或取消，不套用此超时。组件不直接调用Tauri。
+已实现 `settings.get`、`settings.update`、`storage.get` 和 `storage.set`，均要求 `storage.instance`。`host.js` 完成来源与父窗口核对、消息通道握手、请求编号和普通请求的10秒超时；原生文件选择由用户完成或取消，不套用此超时。组件不直接调用 Tauri。广场构建器注入 `sdk.lock.json` 固定版本的 `host.js`，宿主仓库的 SDK 变更需在广场更新锁定后才能进入新构建的 ZIP。
 
 ```javascript
 import { connectHost } from './host.js';
@@ -31,7 +31,7 @@ await host.ready();
 
 Windows 默认组件来源为 `http://widget.localhost`；SDK 从宿主提供的入口 URL 取得准确的宿主来源，不向通配符发送有权限消息。实际来源行为需结合安装版验收记录理解。
 
-在项目的 Codex 聊天中选用 [`$souldesk-widget`](../.agents/skills/souldesk-widget/SKILL.md)，描述组件的显示内容、交互和需要保存的数据。例如：
+在项目的 Codex 聊天中选用 [`$souldesk-widget`](https://github.com/Cosmocraft996/Souldesk-Widget-Skill/blob/833ba48e16cff0827fba5315084add386e4198bf/SKILL.md)，描述组件的显示内容、交互和需要保存的数据。通过宿主 Git 子模块使用对应技能版本。
 
 > `$souldesk-widget` 做一个 Prompt 收藏夹。支持新增、编辑、搜索、复制和确认删除，收藏按实例保存在本机。打包成 ZIP 并在隔离实例中导入验证。
 

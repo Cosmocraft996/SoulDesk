@@ -1,5 +1,7 @@
 # WidgetJS 组件移植与验收
 
+本文记录 2026 年 11 月的移植过程。独立包及完整来源已迁入[组件广场](https://github.com/Cosmocraft996/SoulDesk-Widgets)，宿主保留固定能力及运行资源。文中的批次、预置数和 `artifacts/` 文件名对应当时的本机截面。现行构建见[换机与维护指南](22-换机与维护指南.md)。
+
 ## 目标与授权
 
 按用户2026-11-14要求，将组件目录中的全部WidgetJS组件移植为SoulDesk标准包，并加入预置库。允许扩展组件规范和宿主能力；与现有逻辑冲突且需要取舍的组件留到末尾统一确认。未授权提交、推送、安装正常用户版或发布。
@@ -944,7 +946,7 @@ Book按实例/展示UUID、包摘要、会话和当前源拒绝迟到动作；�
 
 最终Release程序`artifacts/widgetjs-pomodoro-73c83c85/souldesk.exe`为73,916,928字节，SHA-256为`73c83c85c9238acc994f81c1a7aa516cb800911ead81adecb2f8383dab38761b`；1951项源码/固定资源/构建声明在构建前后不变，生成dist/target及文档不计入该列表。通知图标随固定程序单独复制；新库`artifacts/desktop-integration-widgetjs-pomodoro-manual-73c83c85`创建时只有隔离标识，代理未启动程序。旧AI直聘b4468dee、助手d16a0822及其库均保留。
 
-当时的隔离入口先核验程序散列、已有进程及隔离标识，再使用正式widgetjs-manual路由；[6步清单](../artifacts/widgetjs-pomodoro-window-manual-checklist.md)覆盖默认关闭、启用、贴边拖动、隐藏计时、切源和停用退出，完成提醒可留后台另验。汇总为artifacts/widgetjs-pomodoro-window-checks-final-20261117.json，程序记录widgetjs-pomodoro-window-program.json，日志和逐包/构建输入比较均有索引。未安装正常版、未提交/推送/发布；目录仍54项实现待验/7项本地部分，原云同步单列未完成，全目标保持active。
+当时的隔离入口先核验程序散列、已有进程及隔离标识，再使用正式widgetjs-manual路由；6步清单（历史文件 `artifacts/widgetjs-pomodoro-window-manual-checklist.md`）覆盖默认关闭、启用、贴边拖动、隐藏计时、切源和停用退出，完成提醒可留后台另验。汇总为artifacts/widgetjs-pomodoro-window-checks-final-20261117.json，程序记录widgetjs-pomodoro-window-program.json，日志和逐包/构建输入比较均有索引。未安装正常版、未提交/推送/发布；目录仍54项实现待验/7项本地部分，原云同步单列未完成，全目标保持active。
 
 
 ## 2026-11-17 已批准本地范围复核与普通组件升级
@@ -976,7 +978,7 @@ Book按实例/展示UUID、包摘要、会话和当前源拒绝迟到动作；�
 
 ## 2026-11-17 番茄钟五项手动验收反馈
 
-用户针对固定番茄隔离版73c83c85反馈“五项均正常”，对应原提问的启用、贴边拖动、隐藏后计时、切源、停用退出。将这五项记为该构建人工验收通过，完整程序散列仍为`73c83c85c9238acc994f81c1a7aa516cb800911ead81adecb2f8383dab38761b`；反馈记录为[widgetjs-pomodoro-window-manual-feedback-20261117.json](../artifacts/widgetjs-pomodoro-window-manual-feedback-20261117.json)。本轮只同步目录、README及技术记录，没有修改业务代码、启动程序或重新构建，自动检查数不增加。
+用户针对固定番茄隔离版73c83c85反馈“五项均正常”，对应原提问的启用、贴边拖动、隐藏后计时、切源、停用退出。将这五项记为该构建人工验收通过，完整程序散列仍为`73c83c85c9238acc994f81c1a7aa516cb800911ead81adecb2f8383dab38761b`；反馈记录为widgetjs-pomodoro-window-manual-feedback-20261117.json（历史文件 `artifacts/widgetjs-pomodoro-window-manual-feedback-20261117.json`）。本轮只同步目录、README及技术记录，没有修改业务代码、启动程序或重新构建，自动检查数不增加。
 
 此反馈不外推到多显示器/不同缩放、提示音及通知、完整周期转换、所有焦点及异常恢复、新统一版3cd4f3de实际运行或正常安装升级；这些项目继续待验。原云同步仍未实现。番茄目录增加五项人工通过的构建和范围，顶层仍保留“本地实现待验”，全目录54/7计数不变，不据此将番茄全部场景或61项整体标完成。
 
@@ -988,7 +990,7 @@ Book按实例/展示UUID、包摘要、会话和当前源拒绝迟到动作；�
 
 18项标准包检查通过。原工作区检查通过后，两次直接构建分别检测到其他任务在改宿主、面板及集成文件，因此不把这两次结果作为固定源码交付证据。改用项目内独立源码快照，并复用现有锁定依赖与构建缓存，没有安装依赖或覆盖其他任务文件。快照纳入项目Cargo配置，共1952项输入；6项预置检查（含64项导入/资源/移除再添加和上述9款升级）、16项共享检查、主前端类型/生产构建及Release均通过。输入前后保持，61份ZIP/821文件与快照资源逐字节一致，程序内64份清单原文与版本核对通过；未重复全量核心或全前端检查。
 
-固定补丁程序`artifacts/widgetjs-upgrade-0c50ca26/souldesk.exe`为73,913,344字节，SHA-256为`0c50ca26f61cb7b968e926a670086a6be1f75ec44ad8d611769e7decbe80bb58`。随附通知图标；新库`artifacts/desktop-integration-widgetjs-upgrade-manual-0c50ca26`创建时只有隔离标识，代理未启动。使用当时的隔离入口，先检查已有进程、程序散列与隔离标识；原统一入口正由面板任务维护，本批不改其指向，旧3cd4f3de固定程序散列已核对保持。9份包也能在现有兼容主程序中单独导入升级，操作及非空资料保持清单见[补丁升级清单](../artifacts/widgetjs-version-correction-manual-checklist.md)。
+固定补丁程序`artifacts/widgetjs-upgrade-0c50ca26/souldesk.exe`为73,913,344字节，SHA-256为`0c50ca26f61cb7b968e926a670086a6be1f75ec44ad8d611769e7decbe80bb58`。随附通知图标；新库`artifacts/desktop-integration-widgetjs-upgrade-manual-0c50ca26`创建时只有隔离标识，代理未启动。使用当时的隔离入口，先检查已有进程、程序散列与隔离标识；原统一入口正由面板任务维护，本批不改其指向，旧3cd4f3de固定程序散列已核对保持。9份包也能在现有兼容主程序中单独导入升级，操作及非空资料保持清单见补丁升级清单（历史文件 `artifacts/widgetjs-version-correction-manual-checklist.md`）。
 
 汇总`artifacts/widgetjs-version-correction-checks-20261117.json`、程序记录`widgetjs-version-correction-program-20261117.json`索引快照、日志、历史差异、9款变化及61包矩阵。一次只读散列检查断言失败后Node未退出，按精确脚本、父子PID及无下级进程核对，仅回收本轮检查Node90024，工具会话已退出；没有结束SoulDesk或构建进程。目录仍54项实现待验/7项本地实现待验；新程序实际运行、真实导入升级、自有服务/模型和正常安装升级待验，原云能力仍未接入。未安装、提交、推送或发布，全目标保持未完成。
 
