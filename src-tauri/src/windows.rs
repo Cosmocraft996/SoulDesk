@@ -422,8 +422,10 @@ pub fn save_all_geometry(app: &AppHandle) -> AppResult<()> {
 
 pub(crate) fn quit(app: &AppHandle) -> AppResult<()> {
     crate::component_lifecycle::before_exit(app);
-    save_all_geometry(app)?;
     let core = app.state::<Core>();
+    if let Err(error) = save_all_geometry(app) {
+        core.report(format!("退出时保存窗口布局失败：{error}"));
+    }
     if core.market_role.is_desktop() {
         crate::market_runtime::stop(&core.store)?;
     }

@@ -25,7 +25,12 @@ if (['dev', 'runtime'].includes(action) && !args.some(arg => arg.startsWith('--d
     const marker = join(root, 'isolated-test-data.marker');
     if (!existsSync(root)) { mkdirSync(root, { recursive: true }); writeFileSync(marker, 'SoulDesk isolated development data', { flag: 'wx' }); }
     if (!existsSync(marker)) throw new Error('开发目录缺少隔离标识，未打开正常用户库');
-    if (action === 'dev') args.push('--');
+    if (action === 'dev') {
+      // Tauri 将第二个分隔符之后的参数传给应用。
+      const separator = args.indexOf('--');
+      if (separator === -1) args.push('--', '--');
+      else if (!args.includes('--', separator + 1)) args.push('--');
+    }
     args.push('--desktop-sandbox', root);
   }
 }
