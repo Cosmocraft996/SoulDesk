@@ -256,6 +256,11 @@ pub(crate) fn build(
             builder = builder.always_on_top(true);
         }
         if notice {
+            // 让 WebView2 直接合成透明区域，避免窗口的重定向位图露出矩形底色。
+            #[cfg(windows)]
+            {
+                builder = builder.no_redirection_bitmap(true);
+            }
             builder = builder
                 .always_on_top(true)
                 .focusable(false)
@@ -1025,8 +1030,7 @@ fn island_reconcile(
         };
         wait_ready_while(app, &label, &target.owner, Duration::ZERO, active)?;
         let mut snapshot = service.notice_snapshot(&target)?;
-        let show_window = snapshot["hidden"] != true;
-        let click_through = snapshot["opacity"] == 0;
+        let show_window = snapshot["hidden"] != true && snapshot["opacity"] != 0;
         snapshot["marketAudioMuted"] = serde_json::json!(
             core.integration.as_ref().is_some_and(|c| c.market_check())
                 || crate::market_runtime::is_check(app)
@@ -1036,7 +1040,6 @@ fn island_reconcile(
         wait_ready_while(app, &label, &target.event, Duration::ZERO, active)?;
         let (x, y, width, height) = saved_island_geometry(app, target.height)?;
         service.show_target(app, &target, &label, || {
-            w.set_ignore_cursor_events(click_through).map_err(err)?;
             if w.outer_position().map_err(err)? != tauri::PhysicalPosition::new(x, y)
                 || w.outer_size().map_err(err)? != tauri::PhysicalSize::new(width, height)
             {

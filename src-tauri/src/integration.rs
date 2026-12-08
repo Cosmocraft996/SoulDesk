@@ -3444,7 +3444,6 @@ async fn verify_market_alerts(
         3,
     )
     .await?;
-    let clear = settings(SettingsCommand::Opacity { percent: 0 }).await?;
     let quiet = settings(SettingsCommand::Volume { percent: 0 }).await?;
     settings(SettingsCommand::Volume { percent: 35 }).await?;
     settings(SettingsCommand::Toggle {
@@ -3452,12 +3451,15 @@ async fn verify_market_alerts(
     })
     .await?;
     until(|| view.is_visible().map_err(err), 3).await?;
+    let clear = settings(SettingsCommand::Opacity { percent: 0 }).await?;
+    until(|| view.is_visible().map(|visible| !visible).map_err(err), 3).await?;
     let active = core
         .reminders
         .target(Surface::Notice)
         .ok_or("完全透明时丢失了通知")?;
     let zero_opacity = core.reminders.notice_snapshot(&active)?;
     settings(SettingsCommand::Opacity { percent: 65 }).await?;
+    until(|| view.is_visible().map_err(err), 3).await?;
     let restored = settings(SettingsCommand::Get).await?;
     let unmuted = settings(SettingsCommand::Toggle {
         control: IslandControl::Mute,
@@ -3475,7 +3477,7 @@ async fn verify_market_alerts(
             && zero_opacity["audibleMarket"] == island.id
             && unmuted["opacity"] == 65
             && unmuted["volume"] == 35,
-        json!({"sameWindow":view.label(),"opacity":65,"volume":35}),
+        json!({"sameWindow":view.label(),"zeroOpacityNativeVisible":false,"opacity":65,"volume":35}),
     )?;
     island_surface(
         app.clone(),
