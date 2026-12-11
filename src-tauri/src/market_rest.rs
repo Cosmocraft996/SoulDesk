@@ -1,12 +1,17 @@
 //! 同一数据目录的展示进程与警报后台共享币安公开接口的退避。
 use crate::{
-    network::{self, NetworkConfig},
+    network::{self, NetworkConfig, ResponseError as RequestError},
     reminder_store,
     store::{err, now_ms, AppResult, Store},
 };
-use reqwest::{header::HeaderMap, StatusCode};
+use reqwest::{header::HeaderMap, Client, Response, StatusCode};
 use rusqlite::{params, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::{
+    io::Read,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy)]
@@ -147,11 +152,87 @@ pub(super) fn observe(
     Ok(Some(until))
 }
 
-fn rest_result<T>(result: AppResult<T>, observed: AppResult<Option<u64>>) -> AppResult<T> {
-    match observed? {
-        Some(until) => Err(limited(until, now_ms())),
-        None => result,
+fn public_client(config: &NetworkConfig) -> AppResult<Client> {
+    // 每个进程只保留当前代理配置的池，长时间空闲的套接字由客户端释放。
+    static CURRENT: Mutex<Option<(NetworkConfig, Client)>> = Mutex::new(None);
+    let mut current = CURRENT.lock().map_err(err)?;
+    if let Some((_, client)) = current.as_ref().filter(|(route, _)| route == config) {
+        return Ok(client.clone());
     }
+    config.validate()?;
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(2);
+    if let Some(proxy) = config.proxy_url() {
+        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(err)?);
+    }
+    let client = builder.build().map_err(err)?;
+    *current = Some((config.clone(), client.clone()));
+    Ok(client)
+}
+
+async fn fetch(
+    store: Option<&Store>,
+    config: &NetworkConfig,
+    budget: Budget,
+    url: &str,
+    timeout: Duration,
+    gzip: bool,
+) -> Result<Response, RequestError> {
+    let route = store
+        .map(|_| serde_json::to_string(config).map_err(err))
+        .transpose()?;
+    let scope = store.zip(route.as_deref());
+    if let Some((store, route)) = scope {
+        check(store, route, budget, now_ms())?;
+    }
+    let mut request = public_client(config)?.get(url).timeout(timeout);
+    if gzip {
+        request = request.header(reqwest::header::ACCEPT_ENCODING, "gzip");
+    }
+    let response = request.send().await.map_err(RequestError::Transport)?;
+    if let Some((store, route)) = scope {
+        if let Some(until) = observe(
+            store,
+            route,
+            budget,
+            url,
+            response.status(),
+            response.headers(),
+            now_ms(),
+        )? {
+            return Err(limited(until, now_ms()).into());
+        }
+    }
+    Ok(response)
+}
+
+pub(crate) type ClockSample = (u64, Instant);
+
+pub(crate) async fn exchange_clock(
+    store: Option<&Store>,
+    config: &NetworkConfig,
+    budget: Budget,
+    url: &str,
+    timeout: Duration,
+) -> Result<ClockSample, RequestError> {
+    let started = Instant::now();
+    let response = fetch(store, config, budget, url, timeout, false).await?;
+    let data = network::read_bounded_response(response, 1024).await?;
+    let server: serde_json::Value = serde_json::from_slice(&data).map_err(err)?;
+    let anchor = Instant::now();
+    let elapsed = anchor.duration_since(started);
+    if elapsed > Duration::from_secs(5) {
+        return Err("CLOCK_UNCERTAIN: 时间请求往返超过5秒".to_owned().into());
+    }
+    let source = server["serverTime"]
+        .as_u64()
+        .filter(|time| *time > 0)
+        .and_then(|time| time.checked_add(elapsed.as_millis() as u64 / 2))
+        .ok_or_else(|| "PROTOCOL_CHANGED: 无有效服务器时间".to_owned())?;
+    Ok((source, anchor))
 }
 
 pub(crate) async fn get(
@@ -160,19 +241,39 @@ pub(crate) async fn get(
     budget: Budget,
     url: &str,
     max_bytes: usize,
-) -> AppResult<Vec<u8>> {
-    let Some(store) = store else {
-        return network::http_get_bounded(config, url, max_bytes).await;
-    };
-    let route = serde_json::to_string(config).map_err(err)?;
-    check(store, &route, budget, now_ms())?;
-    let mut observed = Ok(None);
-    let result =
-        network::http_get_bounded_observed(config, url, max_bytes, &[], |status, headers| {
-            observed = observe(store, &route, budget, url, status, headers, now_ms());
-        })
-        .await;
-    rest_result(result, observed)
+) -> Result<Vec<u8>, RequestError> {
+    let response = fetch(store, config, budget, url, Duration::from_secs(8), false).await?;
+    network::read_bounded_response(response, max_bytes).await
+}
+
+pub(crate) fn rate_limited(error: &RequestError) -> bool {
+    matches!(error, RequestError::Rejected(detail) if detail.starts_with("RATE_LIMITED:"))
+}
+
+const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_COMPRESSED_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct CatalogPayload {
+    pub(crate) wire: Vec<u8>,
+    pub(crate) gzip: bool,
+}
+
+impl CatalogPayload {
+    pub(crate) fn decode(self) -> AppResult<Vec<u8>> {
+        if !self.gzip {
+            return Ok(self.wire);
+        }
+        let mut decoded = Vec::new();
+        flate2::read::MultiGzDecoder::new(self.wire.as_slice())
+            .take((MAX_CATALOG_BYTES + 1) as u64)
+            .read_to_end(&mut decoded)
+            .map_err(err)?;
+        if decoded.len() > MAX_CATALOG_BYTES {
+            return Err("LIMIT: 解压后的交易目录过大".into());
+        }
+        Ok(decoded)
+    }
 }
 
 pub(crate) async fn bootstrap(
@@ -181,24 +282,51 @@ pub(crate) async fn bootstrap(
     budget: Budget,
     url: &str,
     cancel: &CancellationToken,
-) -> AppResult<String> {
-    let Some(store) = store else {
-        return network::http_get(config, url, cancel).await;
+) -> AppResult<CatalogPayload> {
+    let request = async {
+        let response = fetch(store, config, budget, url, Duration::from_secs(15), true).await?;
+        let gzip = match response.headers().get(reqwest::header::CONTENT_ENCODING) {
+            None => false,
+            Some(encoding) if encoding.as_bytes().eq_ignore_ascii_case(b"identity") => false,
+            Some(encoding) if encoding.as_bytes().eq_ignore_ascii_case(b"gzip") => true,
+            Some(_) => return Err("PROTOCOL_CHANGED: 交易目录压缩格式无效".into()),
+        };
+        let max_bytes = if gzip {
+            MAX_COMPRESSED_CATALOG_BYTES
+        } else {
+            MAX_CATALOG_BYTES
+        };
+        let wire = network::read_bounded_response(response, max_bytes).await?;
+        Ok(CatalogPayload { wire, gzip })
     };
-    let route = serde_json::to_string(config).map_err(err)?;
-    check(store, &route, budget, now_ms())?;
-    let mut observed = Ok(None);
-    let result = network::http_get_observed(config, url, cancel, |status, headers| {
-        observed = observe(store, &route, budget, url, status, headers, now_ms());
-    })
-    .await;
-    rest_result(result, observed)
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("CANCELLED".into()),
+        result = request => result,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn catalog_decodes_compressed_or_plain_data_and_caps_gzip_expansion() {
+        let text = br#"{"symbols":[]}"#;
+        let decode = |wire, gzip| CatalogPayload { wire, gzip }.decode();
+        let compress = |text: &[u8]| {
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(text).unwrap();
+            gzip.finish().unwrap()
+        };
+        assert_eq!(decode(text.to_vec(), false).unwrap(), text);
+        assert_eq!(decode(compress(text), true).unwrap(), text);
+        assert!(decode(b"broken gzip".to_vec(), true).is_err());
+        let oversized = compress(&vec![0; MAX_CATALOG_BYTES + 1]);
+        assert!(decode(oversized, true).unwrap_err().starts_with("LIMIT:"));
+    }
 
     #[tokio::test]
     async fn rate_limit_seen_by_history_also_blocks_worker_requests() {
@@ -221,6 +349,8 @@ mod tests {
         let first = get(Some(&history), &direct, Budget::Futures, &url, 1024)
             .await
             .unwrap_err();
+        assert!(rate_limited(&first));
+        let first = String::from(first);
         let seconds = first
             .strip_prefix("RATE_LIMITED: 币安行情限流，约 ")
             .and_then(|text| text.strip_suffix(" 秒后重试"))
@@ -238,6 +368,17 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.starts_with("RATE_LIMITED"));
+        let probe = exchange_clock(
+            Some(&worker),
+            &direct,
+            Budget::Futures,
+            &url.replace("klines", "time"),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(!probe.transport_failed());
+        assert!(String::from(probe).starts_with("RATE_LIMITED:"));
         let now = now_ms();
         assert!(check(&worker, &route, Budget::OpenInterest, now).is_ok());
         assert!(check(&worker, "other-route", Budget::Futures, now).is_ok());

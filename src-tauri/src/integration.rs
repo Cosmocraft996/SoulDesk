@@ -13,6 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
+mod market_view;
+pub(crate) use market_view::{
+    observe as observe_market_view, observe_native_chart_click, observe_native_chart_target,
+    observe_native_market_frame, observe_panel_open,
+};
 #[derive(Clone)]
 pub struct Config {
     pub root: PathBuf,
@@ -20,6 +25,175 @@ pub struct Config {
     pub mode: String,
 }
 impl Config {
+    pub(crate) fn panel_reuse(&self) -> Option<bool> {
+        if !self.market_check() {
+            return None;
+        }
+        std::env::args().find_map(|arg| match arg.as_str() {
+            "--market-panel-residency=retain"
+            | "--market-panel-residency=native-retain"
+            | "--market-panel-residency=native-low" => Some(true),
+            "--market-panel-residency=destroy" | "--market-panel-residency=native" => Some(false),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn market_native_frame(&self) -> bool {
+        self.market_check()
+            && std::env::args().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--market-panel-residency=native"
+                        | "--market-panel-residency=native-retain"
+                        | "--market-panel-residency=native-low"
+                )
+            })
+    }
+
+    pub(crate) fn market_panel_low_memory(&self) -> bool {
+        self.market_check()
+            && std::env::args().any(|arg| arg == "--market-panel-residency=native-low")
+    }
+
+    pub(crate) fn market_native_poll_first_quote(&self) -> bool {
+        self.market_native_frame()
+            && std::env::args().any(|arg| arg == "--market-native-poll-first-quote")
+    }
+
+    pub(crate) fn market_panel_legacy_slide(&self) -> bool {
+        self.market_native_frame()
+            && std::env::args().any(|arg| arg == "--market-panel-legacy-slide")
+    }
+
+    pub(crate) fn market_panel_force_slide_clip(&self) -> bool {
+        self.market_native_frame()
+            && std::env::args().any(|arg| arg == "--market-panel-force-slide-clip")
+    }
+
+    pub(crate) fn market_panel_slide_geometry_baseline(&self) -> bool {
+        self.market_native_frame()
+            && std::env::args().any(|arg| arg == "--market-panel-slide-geometry-baseline")
+    }
+
+    pub(crate) fn market_panel_shared_browser(&self) -> bool {
+        self.market_native_frame()
+            && std::env::args().any(|arg| arg == "--market-panel-shared-browser")
+    }
+
+    pub(crate) fn market_native_entry(&self) -> bool {
+        self.market_native_frame() && std::env::args().any(|arg| arg == "--market-native-entry")
+    }
+
+    pub(crate) fn market_desktop_restore_compare(&self) -> Option<bool> {
+        if !self.market_native_entry() {
+            return None;
+        }
+        std::env::args().find_map(|arg| match arg.as_str() {
+            "--market-desktop-restore=batch" => Some(true),
+            "--market-desktop-restore=serial" => Some(false),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn market_hidden_panel_compare(&self) -> Option<bool> {
+        if !self.market_native_entry() {
+            return None;
+        }
+        std::env::args().find_map(|arg| match arg.as_str() {
+            "--market-hidden-panel=early" => Some(true),
+            "--market-hidden-panel=after" => Some(false),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn market_startup_catalog(&self) -> Option<bool> {
+        if !self.market_native_entry() {
+            return None;
+        }
+        std::env::args().find_map(|arg| match arg.as_str() {
+            "--market-startup-catalog=use" => Some(true),
+            "--market-startup-catalog=ignore" => Some(false),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn market_rest_cache_sweep(&self) -> Option<bool> {
+        if !self.market_native_entry() {
+            return None;
+        }
+        std::env::args().find_map(|arg| match arg.as_str() {
+            "--market-rest-cache=sweep" => Some(true),
+            "--market-rest-cache=retain" => Some(false),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn market_settings_browser(&self) -> Option<bool> {
+        if !self.market_native_entry() {
+            return None;
+        }
+        std::env::args().find_map(|arg| match arg.as_str() {
+            "--market-settings-browser=shared" => Some(true),
+            "--market-settings-browser=separate" => Some(false),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn market_recovery_proxy(&self) -> Option<u16> {
+        self.market_native_entry()
+            .then(|| {
+                std::env::args().find_map(|arg| {
+                    arg.strip_prefix("--market-recovery-proxy=")?
+                        .parse::<u16>()
+                        .ok()
+                })
+            })
+            .flatten()
+            .filter(|port| *port != 0)
+    }
+
+    pub(crate) fn isolated_market_display_profile(&self) -> bool {
+        self.market_recovery_proxy().is_some()
+            && std::env::args().any(|arg| arg == "--market-isolated-display-profile")
+    }
+
+    pub(crate) fn separate_market_panel_browser(&self) -> bool {
+        self.market_recovery_proxy().is_some()
+            && std::env::args().any(|arg| arg == "--market-separate-panel-browser")
+    }
+
+    pub(crate) fn market_full_view_rows(&self) -> bool {
+        self.market_recovery_proxy().is_some()
+            && std::env::args().any(|arg| arg == "--market-full-view-rows")
+    }
+
+    pub(crate) fn market_poll_quotes(&self) -> bool {
+        self.market_recovery_proxy().is_some()
+            && std::env::args().any(|arg| arg == "--market-poll-quotes")
+    }
+
+    pub(crate) fn market_serial_handshake(&self) -> bool {
+        (self.market_recovery_proxy().is_some() || self.market_view_fixture().is_some())
+            && std::env::args().any(|arg| arg == "--market-serial-handshake")
+    }
+
+    pub(crate) fn market_stream_only_recovery(&self) -> bool {
+        std::env::args().any(|arg| arg == "--market-stream-only-recovery")
+    }
+
+    pub(crate) fn market_view_fixture(&self) -> Option<u16> {
+        self.market_check()
+            .then(|| {
+                std::env::args().find_map(|arg| {
+                    arg.strip_prefix("--market-view-fixture=")?
+                        .parse::<u16>()
+                        .ok()
+                })
+            })
+            .flatten()
+            .filter(|port| *port > 0)
+    }
+
     pub fn market_check(&self) -> bool {
         self.mode == "widgetjs"
             && std::env::args().any(|arg| arg == "--widgetjs-check-package=market")
@@ -246,6 +420,9 @@ pub fn prepare(c: &Config) -> AppResult<()> {
         )
         .map_err(err)?;
         std::fs::write(c.root.join("seed.json"), b"{}").map_err(err)?;
+        if c.market_view_fixture().is_some() || c.panel_reuse().is_some() {
+            market_view::prepare(c)?;
+        }
         return Ok(());
     }
     if c.mode == "panel" {
@@ -1035,6 +1212,8 @@ async fn execute_panel(
             host.invoke('business_settings', {action:'get'}, {headers}),
           ]).then(([read, missingToken, managementOnly]) => {
             window.__panelPermissionProbe = read.status === 'fulfilled' && read.value.panelOpen === true
+              && !('diagnostics' in read.value) && !('events' in read.value)
+              && read.value.instances.every(instance => instance.location === 'panel' && !('settings' in instance))
               && missingToken.status === 'rejected' && String(missingToken.reason).includes('CAPABILITY_DENIED')
               && managementOnly.status === 'rejected' && /not allowed|denied/i.test(String(managementOnly.reason));
           });
@@ -1690,6 +1869,15 @@ async fn execute_widgetjs(app: &AppHandle, c: &Config, report: &mut Value) -> Ap
         return execute_widgetjs_previews(app, c, report).await;
     }
     if c.market_check() {
+        if let Some(port) = c.market_recovery_proxy() {
+            return market_view::execute_real_recovery(app, c, report, port).await;
+        }
+        if c.market_view_fixture().is_some() {
+            return market_view::execute(app, c, report).await;
+        }
+        if c.panel_reuse().is_some() {
+            return market_view::execute_live_residency(app, c, report).await;
+        }
         return execute_market_panel(app, c, report).await;
     }
     let core = app.state::<Core>();

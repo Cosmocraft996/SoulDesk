@@ -14,6 +14,7 @@ use std::{
   path::PathBuf,
   rc::Rc,
   sync::{LazyLock, mpsc},
+  time::Instant,
 };
 
 use dpi::{PhysicalPosition, PhysicalSize};
@@ -46,6 +47,17 @@ const PARENT_DESTROY_MESSAGE: u32 = WM_USER + 0x65;
 const MAIN_THREAD_DISPATCHER_SUBCLASS_ID: u32 = WM_USER + 0x66;
 static EXEC_MSG_ID: LazyLock<u32> =
   LazyLock::new(|| unsafe { RegisterWindowMessageA(s!("Wry::ExecMsg")) });
+
+#[derive(Default)]
+struct WebviewSetupTimes {
+  handlers_ms: u128,
+  settings_ms: u128,
+  events_ms: u128,
+  protocols_ms: u128,
+  ipc_wait_ms: u128,
+  scripts_ms: u128,
+  scripts: usize,
+}
 
 impl From<webview2_com::Error> for Error {
   fn from(err: webview2_com::Error) -> Self {
@@ -137,11 +149,25 @@ impl InnerWebView {
       attributes.background_color
     };
 
+    let probe_scope = if id == "panel" {
+      Some("panel")
+    } else if id.starts_with("detail-") {
+      Some("detail")
+    } else {
+      None
+    };
+    let probe_scope = probe_scope.filter(|_| {
+      std::env::var("SOULDESK_INTEGRATION_PANEL_WEBVIEW_PROBE").as_deref() == Ok("timings")
+        && std::env::args().any(|arg| arg == "--desktop-integration-widgetjs")
+    });
+    let environment_start = Instant::now();
     let env = if let Some(env) = &pl_attrs.environment {
       env.clone()
     } else {
       Self::create_environment(&attributes, pl_attrs.clone())?
     };
+    let environment_ms = environment_start.elapsed().as_millis();
+    let controller_start = Instant::now();
     let controller = Self::create_controller(
       hwnd,
       &env,
@@ -149,6 +175,9 @@ impl InnerWebView {
       background_color,
       pl_attrs.profile_name.as_deref(),
     )?;
+    let controller_ms = controller_start.elapsed().as_millis();
+    let init_start = Instant::now();
+    let mut setup_times = probe_scope.map(|_| WebviewSetupTimes::default());
     let webview = Self::init_webview(
       parent,
       hwnd,
@@ -158,7 +187,21 @@ impl InnerWebView {
       &controller,
       pl_attrs,
       is_child,
+      setup_times.as_mut(),
     )?;
+    if let (Some(scope), Some(times)) = (probe_scope, setup_times) {
+      eprintln!(
+        "souldesk-{scope}-webview {{\"environmentMs\":{environment_ms},\"controllerMs\":{controller_ms},\"initMs\":{},\"handlersMs\":{},\"settingsMs\":{},\"eventsMs\":{},\"protocolsMs\":{},\"ipcWaitMs\":{},\"scriptsMs\":{},\"scripts\":{}}}",
+        init_start.elapsed().as_millis(),
+        times.handlers_ms,
+        times.settings_ms,
+        times.events_ms,
+        times.protocols_ms,
+        times.ipc_wait_ms,
+        times.scripts_ms,
+        times.scripts
+      );
+    }
 
     let drag_drop_controller = drop_handler.map(|handler| {
       // Disable file drops, so our handler can capture it
@@ -429,7 +472,9 @@ impl InnerWebView {
 
           env10.CreateCoreWebView2ControllerWithOptions(hwnd, &controller_opts, &handler)?;
         }
-        _ => env.CreateCoreWebView2Controller(hwnd, &handler)?,
+        // 指定隔离配置时，旧运行时不能降级为同目录下的默认配置。
+        Err(error) if profile_name.is_some() => return Err(error.into()),
+        Err(_) => env.CreateCoreWebView2Controller(hwnd, &handler)?,
       }
     }
 
@@ -447,7 +492,9 @@ impl InnerWebView {
     controller: &ICoreWebView2Controller,
     pl_attrs: super::PlatformSpecificWebViewAttributes,
     is_child: bool,
+    mut setup_times: Option<&mut WebviewSetupTimes>,
   ) -> Result<ICoreWebView2> {
+    let handlers_start = Instant::now();
     let webview = unsafe { controller.CoreWebView2()? };
 
     // Theme
@@ -483,11 +530,13 @@ impl InnerWebView {
 
     // Webview Settings
     unsafe { Self::set_webview_settings(&webview, &attributes, &pl_attrs)? };
+    let setting_ready = Instant::now();
 
     // Webview handlers
     unsafe { Self::attach_handlers(hwnd, &webview, &mut attributes, &mut token, env)? };
 
     // Tauri 将宿主指定的窗口标签传为 WebView ID。仅侧边面板并行等待消息桥脚本注册。
+    let events_ready = Instant::now();
     let defer_ipc_bootstrap_wait = attributes.id == Some("panel");
     let pending_ipc_bootstrap = if let Some(ipc_handler) = attributes.ipc_handler.take() {
       unsafe {
@@ -496,6 +545,7 @@ impl InnerWebView {
     } else {
       None
     };
+    let after_ipc_registration = Instant::now();
 
     // Custom protocols handler
     let http_or_https = if pl_attrs.use_https { "https" } else { "http" };
@@ -517,15 +567,33 @@ impl InnerWebView {
         )?
       };
     }
+    let protocols_ready = Instant::now();
 
     // 保证消息桥先于后续脚本和首次导航完成注册，失败时终止建窗。
     if let Some(pending) = pending_ipc_bootstrap {
       webview2_com::wait_with_pump(pending)??;
     }
+    if let Some(times) = setup_times.as_deref_mut() {
+      let ready = Instant::now();
+      times.handlers_ms = ready.duration_since(handlers_start).as_millis();
+      times.settings_ms = setting_ready.duration_since(handlers_start).as_millis();
+      times.events_ms = events_ready.duration_since(setting_ready).as_millis();
+      times.protocols_ms = protocols_ready
+        .duration_since(after_ipc_registration)
+        .as_millis();
+      times.ipc_wait_ms = (after_ipc_registration.duration_since(events_ready)
+        + ready.duration_since(protocols_ready))
+      .as_millis();
+      times.scripts = attributes.initialization_scripts.len();
+    }
 
     // Initialize main and subframe scripts
+    let scripts_start = Instant::now();
     for init_script in attributes.initialization_scripts {
       Self::add_script_to_execute_on_document_created(&webview, init_script.script)?;
+    }
+    if let Some(times) = setup_times {
+      times.scripts_ms = scripts_start.elapsed().as_millis();
     }
 
     // Enable clipboard

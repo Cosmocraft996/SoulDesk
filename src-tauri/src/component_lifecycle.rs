@@ -12,6 +12,12 @@ pub(crate) fn close_session(core: &Core, window: &str, token: &str) -> AppResult
             .service
             .session_closed(window, token)?;
         sessions.remove(token);
+        core.business.charts.view_waits.cancel(token, None)?;
+        core.business
+            .subscriptions
+            .lock()
+            .map_err(err)?
+            .retain(|_, sub| sub.owner != token);
         core.ai.cancel_session(&core.store, token)?;
         core.coin_live
             .release_owners(&std::collections::HashSet::from([token.to_owned()]))?;

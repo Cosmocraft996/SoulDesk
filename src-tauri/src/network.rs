@@ -79,15 +79,6 @@ pub async fn http_get(
     url: &str,
     cancel: &CancellationToken,
 ) -> AppResult<String> {
-    http_get_observed(config, url, cancel, |_, _| {}).await
-}
-
-pub(crate) async fn http_get_observed(
-    config: &NetworkConfig,
-    url: &str,
-    cancel: &CancellationToken,
-    observe: impl FnOnce(reqwest::StatusCode, &reqwest::header::HeaderMap),
-) -> AppResult<String> {
     config.validate()?;
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -100,7 +91,6 @@ pub(crate) async fn http_get_observed(
         _=cancel.cancelled()=>Err("CANCELLED".into()),
         result=async {
             let response = client.get(url).send().await.map_err(err)?;
-            observe(response.status(), response.headers());
             response.error_for_status().map_err(err)?.text().await.map_err(err)
         }=>result
     }
@@ -122,16 +112,6 @@ pub async fn http_get_bounded_headers(
     max_bytes: usize,
     headers: &[(&str, &str)],
 ) -> AppResult<Vec<u8>> {
-    http_get_bounded_observed(config, url, max_bytes, headers, |_, _| {}).await
-}
-
-pub(crate) async fn http_get_bounded_observed(
-    config: &NetworkConfig,
-    url: &str,
-    max_bytes: usize,
-    headers: &[(&str, &str)],
-    observe: impl FnOnce(reqwest::StatusCode, &reqwest::header::HeaderMap),
-) -> AppResult<Vec<u8>> {
     config.validate()?;
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -144,24 +124,56 @@ pub(crate) async fn http_get_bounded_observed(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let mut response = request.send().await.map_err(err)?;
-    observe(response.status(), response.headers());
+    read_bounded_response(request.send().await.map_err(err)?, max_bytes)
+        .await
+        .map_err(Into::into)
+}
+
+#[derive(Debug)]
+pub(crate) enum ResponseError {
+    Transport(reqwest::Error),
+    Rejected(String),
+}
+
+impl From<String> for ResponseError {
+    fn from(detail: String) -> Self {
+        Self::Rejected(detail)
+    }
+}
+
+impl From<ResponseError> for String {
+    fn from(error: ResponseError) -> Self {
+        match error {
+            ResponseError::Transport(error) => error.to_string(),
+            ResponseError::Rejected(detail) => detail,
+        }
+    }
+}
+
+impl ResponseError {
+    pub(crate) fn transport_failed(&self) -> bool {
+        matches!(self, Self::Transport(error)
+            if error.is_connect() || error.is_timeout() || error.is_request() || error.is_body())
+    }
+}
+
+pub(crate) async fn read_bounded_response(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ResponseError> {
     if !response.status().is_success() {
-        return Err(format!(
-            "DATA_UNAVAILABLE: 内容源HTTP {}",
-            response.status()
-        ));
+        return Err(format!("DATA_UNAVAILABLE: 内容源HTTP {}", response.status()).into());
     }
     if response
         .content_length()
         .is_some_and(|n| n > max_bytes as u64)
     {
-        return Err("LIMIT: 内容源响应过大".into());
+        return Err("LIMIT: 内容源响应过大".to_owned().into());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(err)? {
+    while let Some(chunk) = response.chunk().await.map_err(ResponseError::Transport)? {
         if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
-            return Err("LIMIT: 内容源响应过大".into());
+            return Err("LIMIT: 内容源响应过大".to_owned().into());
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -223,17 +235,66 @@ pub async fn connect_ws(
     url: &str,
     cancel: &CancellationToken,
 ) -> AppResult<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    connect_ws_outcome(config, url, cancel)
+        .await
+        .map_err(Into::into)
+}
+
+pub(crate) struct WsConnectError {
+    detail: String,
+    pub(crate) early_close: bool,
+}
+
+impl From<String> for WsConnectError {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            early_close: false,
+        }
+    }
+}
+
+impl From<WsConnectError> for String {
+    fn from(error: WsConnectError) -> Self {
+        error.detail
+    }
+}
+
+fn ws_upgrade_error(error: tokio_tungstenite::tungstenite::Error) -> WsConnectError {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::{error::ProtocolError, Error};
+    let early_close = match &error {
+        Error::Io(error) => matches!(
+            error.kind(),
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+        ),
+        Error::Protocol(ProtocolError::HandshakeIncomplete) => true,
+        _ => false,
+    };
+    WsConnectError {
+        detail: error.to_string(),
+        early_close,
+    }
+}
+
+pub(crate) async fn connect_ws_outcome(
+    config: &NetworkConfig,
+    url: &str,
+    cancel: &CancellationToken,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, WsConnectError> {
     config.validate()?;
     let parsed = Url::parse(url).map_err(err)?;
     if !["ws", "wss"].contains(&parsed.scheme()) {
-        return Err("不支持的 WS 协议".into());
+        return Err("不支持的 WS 协议".to_owned().into());
     }
-    let host = parsed.host_str().ok_or("WS 缺少主机")?;
-    let port = parsed.port_or_known_default().ok_or("WS 缺少端口")?;
-    tokio::select! { biased; _=cancel.cancelled()=>Err("CANCELLED".into()), result=tokio::time::timeout(Duration::from_secs(15),async {
+    let host = parsed.host_str().ok_or_else(|| "WS 缺少主机".to_owned())?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "WS 缺少端口".to_owned())?;
+    tokio::select! { biased; _=cancel.cancelled()=>Err("CANCELLED".to_owned().into()), result=tokio::time::timeout(Duration::from_secs(15),async {
         let stream=tcp(config,host,port).await?;
         let limits=tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(512*1024)).max_frame_size(Some(512*1024));
-        let (ws,_)=tokio_tungstenite::client_async_tls_with_config(url,stream,Some(limits),None).await.map_err(err)?;
+        let (ws,_)=tokio_tungstenite::client_async_tls_with_config(url,stream,Some(limits),None).await.map_err(ws_upgrade_error)?;
         Ok(ws)
     })=>result.map_err(err)? }
 }
@@ -320,6 +381,15 @@ pub fn system_proxy() -> AppResult<NetworkConfig> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_transport_closure_is_classified_as_an_early_websocket_close() {
+        use tokio_tungstenite::tungstenite::{http::Response, Error};
+        let eof = Error::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        assert!(super::ws_upgrade_error(eof).early_close);
+        let rate_limited = Response::builder().status(429).body(None).unwrap();
+        assert!(!super::ws_upgrade_error(Error::Http(Box::new(rate_limited))).early_close);
+    }
+
     use super::*;
     use futures_util::SinkExt;
     use tokio::net::TcpListener;

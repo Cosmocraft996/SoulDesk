@@ -282,7 +282,7 @@ impl Session {
             .await
             .map_err(|_| "原行情补查超时")?
             .map_err(|error| {
-                if error.starts_with("RATE_LIMITED") {
+                if market_rest::rate_limited(&error) {
                     "原行情接口处于限流冷却"
                 } else {
                     "本次原行情补查不可用"

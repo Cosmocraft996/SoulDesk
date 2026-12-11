@@ -26,6 +26,7 @@ mod component_lifecycle;
 mod component_registry;
 mod content;
 mod content_cache;
+mod desktop_edge;
 pub mod desktop_geometry;
 mod desktop_grid;
 #[cfg(windows)]
@@ -52,6 +53,7 @@ mod keyboard_host;
 mod labor;
 mod launcher;
 pub mod market;
+mod market_frame;
 mod market_history;
 mod market_replay;
 mod market_rest;
@@ -237,12 +239,40 @@ async fn snapshot(
     window: tauri::WebviewWindow,
     core: State<'_, Core>,
 ) -> AppResult<Value> {
-    let mut value = core.store.snapshot()?;
+    let label = window.label();
+    let panel = label == "panel";
+    if let Some(instance) = label.strip_prefix("detail-") {
+        let value = core.store.detail_snapshot(instance)?;
+        if core
+            .integration
+            .as_ref()
+            .is_some_and(integration::Config::market_native_frame)
+        {
+            integration::observe_market_view(label, "host.detailSnapshot", &value);
+        }
+        return Ok(value);
+    }
+    let displayed = label.strip_prefix("float-");
+    let mut value = if panel || displayed.is_some() {
+        core.store.presentation_snapshot(displayed)?
+    } else {
+        core.store.snapshot()?
+    };
+    value["appTheme"] = json!(AppTheme::stored(&core.store).id());
+    value["widgetBackdrop"] =
+        json!(core.store.preference("widget_backdrop").as_deref() == Some("true"));
+    if displayed.is_some() {
+        return Ok(value);
+    }
+    let panel_open = windows::open_panel_window(&app).is_some();
     {
         let visibility = core.visibility.lock().map_err(err)?;
         value["hiddenAll"] = json!(visibility.hidden);
         value["panelLocked"] = json!(visibility.panel_locked);
-        if window.label() == "panel" {
+        value["panelOpen"] = json!(panel_open);
+        value["panelLowered"] =
+            json!(panel_open && !windows::scene_is_foreground(windows::panel_scene()));
+        if panel {
             let group = value["panelGroups"]["active"].as_str().map(str::to_owned);
             value["panelScroll"] = json!(visibility
                 .panel_scroll
@@ -250,22 +280,21 @@ async fn snapshot(
                 .copied()
                 .unwrap_or_default());
             value["panelTarget"] = json!(visibility.panel_target);
+            value["panelCycle"] = json!(visibility.panel_cycle);
         }
     }
-    value["panelOpen"] = json!(app.get_webview_window("panel").is_some());
-    value["panelLowered"] =
-        json!(value["panelOpen"] == true && !windows::scene_is_foreground(windows::panel_scene()));
+    let preferences = windows::read_panel_settings(&app)?;
+    value["panelGeometry"] = windows::panel_metrics(&app, &preferences)?;
+    value["panel"] = serde_json::to_value(preferences).map_err(err)?;
+    if panel {
+        return Ok(value);
+    }
     value["panelShortcutEnabled"] = json!(panel_shortcut_enabled(&core.store));
     if panel_shortcut_available(&core) {
         value["panelShortcutRegistered"] =
             json!(core.panel_shortcut_registered.load(Ordering::Relaxed));
     }
-    value["panel"] = windows::panel_preferences(&app)?;
-    value["panelGeometry"] = windows::panel_metrics(&app)?;
     value["panelLayouts"] = core.store.panel_layouts()?;
-    value["widgetBackdrop"] =
-        json!(core.store.preference("widget_backdrop").as_deref() == Some("true"));
-    value["appTheme"] = json!(AppTheme::stored(&core.store).id());
     value["updates"] = updates::snapshot(&app)?;
     value["autostart"] = json!(
         if core.integration.is_none() && core.verification.is_none() {
@@ -637,6 +666,15 @@ fn open_session(
     instance: String,
     expected_digest: Option<String>,
 ) -> AppResult<Value> {
+    let panel_cycle = if window.label() == "panel" {
+        let state = core.visibility.lock().map_err(err)?;
+        if state.panel_parked {
+            return Err("SESSION_EXPIRED: 面板已收起".into());
+        }
+        Some(state.panel_cycle)
+    } else {
+        None
+    };
     if let Some(value) = packages::session(&core, window.label(), &instance)? {
         return Ok(value);
     }
@@ -670,6 +708,18 @@ fn open_session(
         &instance,
         expected_digest.as_deref(),
     )?;
+    if let Some(cycle) = panel_cycle {
+        let expired = {
+            let state = core.visibility.lock().map_err(err)?;
+            state.panel_parked || state.panel_cycle != cycle
+        };
+        if expired {
+            if let Some(token) = value["token"].as_str() {
+                component_lifecycle::close_session(&core, window.label(), token)?;
+            }
+            return Err("SESSION_EXPIRED: 面板已切换展示代次".into());
+        }
+    }
     if pomodoro_window::role(window.label(), &instance) {
         let token = value["token"]
             .as_str()
@@ -685,6 +735,12 @@ fn open_session(
         }
     }
     value["verify"] = json!(core.verification.is_some());
+    if value["packageId"] == alert_notice::MARKET_PACKAGE {
+        value["quotePush"] = json!(!core
+            .integration
+            .as_ref()
+            .is_some_and(integration::Config::market_poll_quotes));
+    }
     if core
         .integration
         .as_ref()
@@ -718,6 +774,14 @@ fn open_session(
         }) {
             value["verificationMode"] = json!("widgetjs-photo");
         }
+    }
+    if value["packageId"] == alert_notice::MARKET_PACKAGE
+        && core
+            .integration
+            .as_ref()
+            .is_some_and(|c| c.market_view_fixture().is_some() || c.panel_reuse().is_some())
+    {
+        integration::observe_market_view(window.label(), "host.sessionOpened", &Value::Null);
     }
     Ok(value)
 }
@@ -921,7 +985,15 @@ async fn widget_request(
         return launcher::gateway(&app, window.label(), &token, &method, args).await;
     }
     if owner == Gateway::Market {
-        return business::gateway(&app, window.label(), &token, &method, args).await;
+        let value = business::gateway(&app, window.label(), &token, &method, args).await?;
+        if core
+            .integration
+            .as_ref()
+            .is_some_and(|c| c.market_view_fixture().is_some() || c.panel_reuse().is_some())
+        {
+            integration::observe_market_view(window.label(), &method, &value);
+        }
+        return Ok(value);
     }
     let reload_instance = if matches!(method.as_str(), "library.bind" | "library.create") {
         core.sessions
@@ -1014,6 +1086,16 @@ async fn business_settings(
             Ok(Value::Null)
         }
         "backup" => Ok(json!(core.store.backup()?)),
+        "cache-usage" | "checkpoint-cache" => {
+            let candles = core
+                .business
+                .charts
+                .cache_usage(&core.store.root, action == "checkpoint-cache")
+                .await?;
+            Ok(
+                json!({"candles":candles,"browserBytes":windows::market_browser_usage(&core.store.root).await}),
+            )
+        }
         _ => Err("INVALID_ARGUMENT: 未知网络操作".into()),
     }
 }
@@ -1738,9 +1820,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let split_market = verification.is_none()
-        && integration
-            .as_ref()
-            .is_none_or(|config| matches!(config.mode.as_str(), "manual" | "market-isolation"));
+        && integration.as_ref().is_none_or(|config| {
+            matches!(config.mode.as_str(), "manual" | "market-isolation")
+                || config.market_startup_catalog().is_some()
+        });
     let store = Store::open_desktop(root, split_market)?;
     reminder_store::migrate_notification_channel(&store)?;
     let shortcut = panel_shortcut(&store);
@@ -1949,13 +2032,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .is_none_or(|c| c.g2)
     {
         let core = app.state::<Core>();
+        let mut warm_watchlist = business::WarmWatchlist::default();
+        if let Err(error) = business::prepare_market_start(&core, &mut warm_watchlist) {
+            core.report(error);
+        }
         for (feed, (rx, inputs)) in [&core.business.feed, &core.business.spot]
             .into_iter()
             .zip(channels)
         {
             business::start_feed(app.handle(), feed.clone(), rx, inputs);
         }
-        business::start(app.handle());
+        business::start(app.handle(), warm_watchlist);
     }
     Ok(())
 }
@@ -2160,40 +2247,55 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .register_uri_scheme_protocol("widget", |ctx, request| {
-            let result = widgets::resource(
-                &ctx.app_handle().state::<Core>().store,
-                request.uri().path(),
-            );
-            let (status, data, mime) = match result {
-                Ok((b, m)) => (200, b, m),
-                Err(_) => (
-                    404,
-                    b"component resource unavailable".to_vec(),
-                    "text/plain".into(),
-                ),
-            };
-            let core = ctx.app_handle().state::<Core>();
-            if core.verification.is_some() {
-                if let Ok(mut reports) = core.resource_reports.lock() {
-                    if reports.len() < 64 {
-                        reports.push(
-                            json!({"uri":request.uri().to_string(),"status":status,"mime":mime}),
-                        );
+        .register_asynchronous_uri_scheme_protocol("widget", |ctx, request, responder| {
+            // 限制并发读取及在途响应，窗口关闭或消息繁忙时也不积压资源正文。
+            static READ_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let app = ctx.app_handle().clone();
+            let core = app.state::<Core>();
+            let store = core.store.clone();
+            let trace = core
+                .verification
+                .is_some()
+                .then(|| (app.clone(), request.uri().to_string()));
+            let path = request.uri().path().to_owned();
+            tauri::async_runtime::spawn(async move {
+                let permit = READ_SLOTS.acquire().await.expect("组件资源额度应始终有效");
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    widgets::resource_with_policy(&store, &path)
+                })
+                .await;
+                let (status, data, mime, policy) = match result {
+                    Ok(Ok((bytes, mime, policy))) => (200, bytes, mime, policy),
+                    _ => (
+                        404,
+                        b"component resource unavailable".to_vec(),
+                        "text/plain".into(),
+                        widgets::COMPONENT_CSP.into(),
+                    ),
+                };
+                let response = tauri::http::Response::builder()
+                    .status(status)
+                    .header("Content-Type", mime.as_str())
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header("Content-Security-Policy", policy)
+                    .header("Cache-Control", "no-store")
+                    .body(data)
+                    .unwrap();
+                // 用应用事件循环交付，组件窗口销毁时仍可释放等待中的资源响应。
+                let _ = app.run_on_main_thread(move || {
+                    let _permit = permit;
+                    if let Some((app, uri)) = trace {
+                        let core = app.state::<Core>();
+                        let reports = core.resource_reports.lock();
+                        if let Ok(mut reports) = reports {
+                            if reports.len() < 64 {
+                                reports.push(json!({"uri":uri,"status":status,"mime":mime}));
+                            }
+                        }
                     }
-                }
-            }
-            tauri::http::Response::builder()
-                .status(status)
-                .header("Content-Type", mime)
-                .header("X-Content-Type-Options", "nosniff")
-                .header(
-                    "Content-Security-Policy",
-                    widgets::resource_csp(&core.store, request.uri().path()),
-                )
-                .header("Cache-Control", "no-store")
-                .body(data)
-                .unwrap()
+                    responder.respond(response);
+                });
+            });
         })
         .invoke_handler(|invoke| {
             let allowed = invoke

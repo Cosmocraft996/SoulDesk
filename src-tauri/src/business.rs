@@ -7,28 +7,144 @@ use crate::{
     store::{err, AppResult, Store},
     widgets, Core,
 };
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{atomic::Ordering, Arc, Mutex},
+    time::{Duration, Instant},
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
+use tokio_util::sync::CancellationToken;
+
+type QuoteDelivery = (Instant, [market::ViewMark; 2]);
+const QUOTE_DELIVERY_INTERVAL: Duration = Duration::from_millis(250);
+const QUOTE_DELIVERY_HEARTBEAT: Duration = Duration::from_secs(5);
 
 pub struct Subscription {
     pub owner: String,
-    pub keys: HashSet<MarketKey>,
+    pub keys: Arc<HashSet<MarketKey>>,
     pub sequence: u64,
+    delivery: Arc<tokio::sync::Mutex<Option<QuoteDelivery>>>,
+    cancelled: CancellationToken,
+}
+
+impl Subscription {
+    fn new(owner: &str, keys: HashSet<MarketKey>) -> Self {
+        Self {
+            owner: owner.into(),
+            keys: Arc::new(keys),
+            sequence: 0,
+            delivery: Default::default(),
+            cancelled: CancellationToken::new(),
+        }
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.cancelled.cancel();
+    }
 }
 pub struct Service {
     pub feed: Arc<market::Feed>,
     pub spot: Arc<market::Feed>,
-    pub charts: crate::market_history::History,
+    pub charts: Arc<crate::market_history::History>,
     pub subscriptions: Mutex<HashMap<String, Subscription>>,
     pub network_ready: std::sync::atomic::AtomicBool,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstrumentSearch {
+    query: String,
+    market: Option<String>,
+    #[serde(default)]
+    exclude: Vec<MarketKey>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandleWaitRequest {
+    id: u64,
+    views: Vec<crate::market_history::ViewRequest>,
+}
+
+fn validate_instrument_keys(keys: &[MarketKey]) -> AppResult<()> {
+    if keys.len() > 20 {
+        return Err("LIMIT: 最多指定 20 个交易对".into());
+    }
+    keys.iter().try_for_each(MarketKey::validate)
+}
+
 impl Service {
+    async fn next_quote_snapshot(
+        &self,
+        sessions: &widgets::Sessions,
+        window: &str,
+        token: &str,
+        args: &Value,
+    ) -> AppResult<Value> {
+        let id = args["subscriptionId"]
+            .as_str()
+            .ok_or("INVALID_ARGUMENT: 缺少订阅标识")?;
+        let (keys, delivery, cancelled) = {
+            let sessions = sessions.0.lock().map_err(err)?;
+            market_session(&sessions, window, token)?;
+            let subscriptions = self.subscriptions.lock().map_err(err)?;
+            let sub = subscriptions
+                .get(id)
+                .filter(|sub| sub.owner == token)
+                .ok_or("SESSION_EXPIRED: 订阅已失效")?;
+            (
+                sub.keys.clone(),
+                sub.delivery.clone(),
+                sub.cancelled.clone(),
+            )
+        };
+        let mut last = delivery
+            .try_lock_owned()
+            .map_err(|_| "BUSY: 已有等待中的报价请求")?;
+        let mut futures = self.feed.view_updates.subscribe();
+        let mut spot = self.spot.view_updates.subscribe();
+        let mut earliest = last
+            .as_ref()
+            .map_or_else(Instant::now, |(sent, _)| *sent + QUOTE_DELIVERY_INTERVAL);
+        let deadline = last
+            .as_ref()
+            .map_or_else(Instant::now, |(sent, _)| *sent + QUOTE_DELIVERY_HEARTBEAT);
+        loop {
+            tokio::select! { biased;
+                _ = cancelled.cancelled() => return Err("SESSION_EXPIRED: 订阅已失效".into()),
+                _ = tokio::time::sleep_until(earliest.into()) => {},
+            }
+            let now = Instant::now();
+            let (futures_mark, futures_expiry) = self.feed.view_mark(&keys)?;
+            let (spot_mark, spot_expiry) = self.spot.view_mark(&keys)?;
+            let marks = [futures_mark, spot_mark];
+            if now >= deadline
+                || last
+                    .as_ref()
+                    .is_none_or(|(_, marks_before)| *marks_before != marks)
+            {
+                let response = self.poll(sessions, window, token, args)?;
+                *last = Some((now, marks));
+                return Ok(response);
+            }
+            // 只排队一个最新状态，连续行情合并在同一轮内。
+            earliest = now + QUOTE_DELIVERY_INTERVAL;
+            let next = deadline.min(now + futures_expiry.min(spot_expiry));
+            tokio::select! { biased;
+                _ = cancelled.cancelled() => return Err("SESSION_EXPIRED: 订阅已失效".into()),
+                _ = tokio::time::sleep_until(next.into()) => {},
+                _ = futures.changed() => {},
+                _ = spot.changed() => {},
+            }
+        }
+    }
+
     fn poll(
         &self,
         sessions: &widgets::Sessions,
@@ -65,6 +181,23 @@ impl Service {
     fn feeds(&self) -> [&Arc<market::Feed>; 2] {
         [&self.feed, &self.spot]
     }
+    fn set_market_keys(&self, keys: &HashSet<MarketKey>) {
+        for feed in self.feeds() {
+            feed.desired.send_if_modified(|desired| {
+                let next = keys.iter().filter(|key| key.market == feed.market);
+                if next.clone().count() == desired.keys.len()
+                    && desired
+                        .keys
+                        .iter()
+                        .all(|key| key.market == feed.market && keys.contains(key))
+                {
+                    return false;
+                }
+                desired.keys = next.cloned().collect();
+                true
+            });
+        }
+    }
     pub fn reconnect(&self) {
         for feed in self.feeds() {
             feed.reconnect();
@@ -76,6 +209,29 @@ impl Service {
         if known.is_some_and(|value| !value.is_null() && !value.is_string()) {
             return Err("INVALID_ARGUMENT: 行情目录版本无效".into());
         }
+        let keys: Option<Vec<MarketKey>> = args
+            .get("keys")
+            .map(|keys| serde_json::from_value(keys.clone()).map_err(err))
+            .transpose()?;
+        if let Some(keys) = &keys {
+            validate_instrument_keys(keys)?;
+        }
+        for feed in self.feeds() {
+            if keys
+                .as_ref()
+                .is_none_or(|keys| keys.iter().any(|key| key.market == feed.market))
+            {
+                feed.request_catalog();
+            }
+        }
+        self.instrument_directory(known, keys.as_deref())
+    }
+
+    fn instrument_directory(
+        &self,
+        known: Option<&Value>,
+        keys: Option<&[MarketKey]>,
+    ) -> AppResult<Value> {
         let perpetual = self.feed.state.lock().map_err(err)?;
         let spot = self.spot.state.lock().map_err(err)?;
         let version =
@@ -85,18 +241,95 @@ impl Service {
                 return Ok(json!({"version":version}));
             }
         }
-        let items: Vec<_> = perpetual
-            .catalog
-            .iter()
-            .chain(&spot.catalog)
-            .cloned()
-            .collect();
+        let perpetual_catalog = perpetual.catalog.clone();
+        let spot_catalog = spot.catalog.clone();
         drop(spot);
         drop(perpetual);
+        let items: Vec<_> = if let Some(keys) = keys {
+            keys.iter()
+                .filter_map(|key| {
+                    let catalog = if key.market == "spot" {
+                        &spot_catalog
+                    } else {
+                        &perpetual_catalog
+                    };
+                    market::find_sorted_contract(catalog, &key.symbol)
+                })
+                .collect()
+        } else {
+            perpetual_catalog
+                .iter()
+                .chain(spot_catalog.iter())
+                .collect()
+        };
         Ok(match version {
             Some(version) => json!({"version":version,"items":items}),
             None => json!(items),
         })
+    }
+
+    fn search_instruments(&self, args: Value) -> AppResult<Value> {
+        const LIMIT: usize = 100;
+        let search: InstrumentSearch = serde_json::from_value(args).map_err(err)?;
+        validate_instrument_keys(&search.exclude)?;
+        if search.query.len() > 120
+            || search.query.chars().count() > 40
+            || search
+                .market
+                .as_deref()
+                .is_some_and(|market| !matches!(market, "spot" | "usd_m"))
+        {
+            return Err("INVALID_ARGUMENT: 交易对搜索条件无效".into());
+        }
+        let query = search.query.trim().replace('/', "").to_uppercase();
+        let excluded = search
+            .exclude
+            .iter()
+            .map(|key| (key.market.as_str(), key.symbol.as_str()))
+            .collect::<HashSet<_>>();
+        let uses = |market: &str| {
+            search
+                .market
+                .as_deref()
+                .is_none_or(|choice| choice == market)
+        };
+        for feed in self.feeds().into_iter().filter(|feed| uses(feed.market)) {
+            feed.request_catalog();
+        }
+        let perpetual = self.feed.state.lock().map_err(err)?;
+        let spot = self.spot.state.lock().map_err(err)?;
+        let ready = (!uses("usd_m") || !perpetual.catalog.is_empty())
+            && (!uses("spot") || !spot.catalog.is_empty());
+        let perpetual_catalog = perpetual.catalog.clone();
+        let spot_catalog = spot.catalog.clone();
+        drop(spot);
+        drop(perpetual);
+        let mut items: Vec<_> = perpetual_catalog
+            .iter()
+            .chain(spot_catalog.iter())
+            .filter(|entry| {
+                entry.status == "TRADING"
+                    && uses(&entry.market)
+                    && !excluded.contains(&(entry.market.as_str(), entry.symbol.as_str()))
+                    && (entry.symbol.contains(&query) || entry.base_asset.contains(&query))
+            })
+            .collect();
+        fn rank<'a>(entry: &'a market::Contract, query: &str) -> (bool, bool, &'a str, bool) {
+            (
+                entry.symbol != query,
+                entry.quote_asset != "USDT",
+                &entry.symbol,
+                entry.market != "usd_m",
+            )
+        }
+        let compare =
+            |a: &&market::Contract, b: &&market::Contract| rank(a, &query).cmp(&rank(b, &query));
+        if items.len() > LIMIT {
+            items.select_nth_unstable_by(LIMIT, compare);
+            items.truncate(LIMIT);
+        }
+        items.sort_unstable_by(compare);
+        Ok(json!({"ready":ready,"items":items}))
     }
 
     fn snapshot(&self, keys: &HashSet<MarketKey>) -> AppResult<Value> {
@@ -155,7 +388,7 @@ fn subscribe_quotes(
         // 官方行情每个会话只有一组报价观察。确认超时后，同一组键复用原订阅。
         if let Some((id, _)) = subscriptions
             .iter()
-            .find(|(_, sub)| sub.owner == owner && sub.keys == keys)
+            .find(|(_, sub)| sub.owner == owner && *sub.keys == keys)
         {
             return Ok(id.clone());
         }
@@ -170,20 +403,170 @@ fn subscribe_quotes(
     }
     ensure_capacity(store, subscriptions, keys.iter().cloned())?;
     let id = uuid::Uuid::new_v4().to_string();
-    subscriptions.insert(
-        id.clone(),
-        Subscription {
-            owner: owner.into(),
-            keys,
-            sequence: 0,
-        },
-    );
+    subscriptions.insert(id.clone(), Subscription::new(owner, keys));
     Ok(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_watchlist_only_reloads_for_committed_relevant_changes() {
+        let store = Store::open(
+            std::env::temp_dir().join(format!("souldesk-warm-watchlist-{}", uuid::Uuid::new_v4())),
+        )
+        .unwrap();
+        let writer = Store::open_market_worker(store.root.clone(), "warm-watchlist-test").unwrap();
+        let mut warm = WarmWatchlist::default();
+        let read = |warm: &WarmWatchlist| warm.read_changes(&store.db.lock().unwrap()).unwrap();
+        warm = read(&warm).unwrap();
+        assert!(warm.requests.is_empty());
+        assert!(warm.quotes.is_empty());
+
+        {
+            let db = writer.db.lock().unwrap();
+            db.execute_batch(
+                r#"INSERT INTO widget_packages VALUES('local.souldesk.market','{}','market','market');
+                 INSERT INTO widget_instances(id,package_id,settings)
+                   VALUES('market','local.souldesk.market','{}');
+                 INSERT INTO app_settings VALUES('panel_layout:market','{}');
+                 UPDATE widget_instances SET storage='{"chartPeriod":"4h"}',width=300
+                   WHERE id='market';"#,
+            )
+            .unwrap();
+        }
+        assert!(read(&warm).is_none());
+
+        {
+            let db = writer.db.lock().unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            tx.execute("INSERT INTO watchlist VALUES('market','BTCUSDT',0)", [])
+                .unwrap();
+            assert!(read(&warm).is_none());
+            tx.commit().unwrap();
+        }
+        warm = read(&warm).unwrap();
+        let periods = |requests: &[crate::market_history::ViewRequest]| -> Vec<String> {
+            requests
+                .iter()
+                .map(|request| request.interval.clone())
+                .collect()
+        };
+        assert_eq!(periods(&warm.requests), ["5m"]);
+        let btc = HashSet::from([
+            MarketKey::binance("BTCUSDT", PriceKind::Last),
+            MarketKey::binance("BTCUSDT", PriceKind::Mark),
+        ]);
+        assert_eq!(warm.quotes, btc);
+        let select_runs = || {
+            store
+                .db
+                .lock()
+                .unwrap()
+                .prepare_cached(WATCHLIST_KEYS_SQL)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::Run)
+        };
+        let before = select_runs();
+        for _ in 0..60 {
+            assert!(read(&warm).is_none());
+        }
+        assert_eq!(select_runs(), before);
+        for _ in 0..60 {
+            watchlist_keys(&store).unwrap();
+        }
+        assert_eq!(select_runs(), before + 60);
+
+        {
+            let db = writer.db.lock().unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            tx.execute("DELETE FROM watchlist", []).unwrap();
+            tx.rollback().unwrap();
+            db.execute(
+                "UPDATE widget_instances SET settings='{}' WHERE id='market'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(read(&warm).is_none());
+
+        writer
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE widget_instances SET settings=?1 WHERE id='market'",
+                [r#"{"rangeHours":24}"#],
+            )
+            .unwrap();
+        warm = read(&warm).unwrap();
+        assert_eq!(periods(&warm.requests), ["30m"]);
+
+        writer
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE widget_instances SET visible=0 WHERE id='market'",
+                [],
+            )
+            .unwrap();
+        warm = read(&warm).unwrap();
+        assert!(warm.requests.is_empty());
+        assert_eq!(warm.quotes, btc);
+
+        crate::store::save_panel_groups(
+            &writer.db.lock().unwrap(),
+            &crate::panel::Groups::default(),
+        )
+        .unwrap();
+        warm = read(&warm).unwrap();
+        assert!(warm.requests.is_empty());
+        assert_eq!(warm.quotes, btc);
+
+        writer
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE widget_instances SET visible=1,location='panel' WHERE id='market'",
+                [],
+            )
+            .unwrap();
+        warm = read(&warm).unwrap();
+        assert_eq!(periods(&warm.requests), ["30m"]);
+
+        writer
+            .db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM widget_instances WHERE id='market'", [])
+            .unwrap();
+        let removed = read(&warm).unwrap();
+        assert!(removed.requests.is_empty());
+        assert!(removed.quotes.is_empty());
+    }
+
+    #[test]
+    fn detail_prefetch_uses_the_chart_period_and_visible_window() {
+        let key = MarketKey::binance("BTCUSDT", PriceKind::Last);
+        let request = |settings, storage| detail_history_request(key.clone(), &settings, &storage);
+        let default = request(json!({}), json!({"chartPeriod":"unknown"}));
+        assert_eq!((default.interval.as_str(), default.limit), ("1h", 99));
+        let custom = request(
+            json!({"maPeriods":"5、 60，100"}),
+            json!({"chartPeriod":"4h","chartIndicatorTemplate":"ema-three-channels"}),
+        );
+        assert_eq!((custom.interval.as_str(), custom.limit), ("4h", 163));
+        let invalid = request(json!({"maPeriods":"100,100"}), json!({"chartPeriod":"15m"}));
+        assert_eq!((invalid.interval.as_str(), invalid.limit), ("15m", 99));
+        let template = request(
+            json!({"maPeriods":"5,10,30"}),
+            json!({"chartPeriod":"1d","chartIndicatorTemplate":"ema-three-channels"}),
+        );
+        assert_eq!((template.interval.as_str(), template.limit), ("1d", 499));
+    }
 
     #[test]
     fn instruments_returns_a_new_body_only_when_either_market_catalog_changes() {
@@ -215,7 +598,7 @@ mod tests {
             .state
             .lock()
             .unwrap()
-            .update_catalog(&[perpetual]);
+            .update_catalog(vec![perpetual]);
         let perpetual_only = service
             .instruments(&json!({"knownVersion":empty["version"]}))
             .unwrap();
@@ -225,7 +608,7 @@ mod tests {
             .state
             .lock()
             .unwrap()
-            .update_catalog(std::slice::from_ref(&spot));
+            .update_catalog(vec![spot.clone()]);
         let both = service
             .instruments(&json!({"knownVersion":perpetual_only["version"]}))
             .unwrap();
@@ -238,13 +621,18 @@ mod tests {
             .state
             .lock()
             .unwrap()
-            .update_catalog(std::slice::from_ref(&spot));
+            .update_catalog(vec![spot.clone()]);
         assert_eq!(
             service.instruments(&cached).unwrap(),
             json!({"version":both["version"]})
         );
         spot.status = "BREAK".into();
-        service.spot.state.lock().unwrap().update_catalog(&[spot]);
+        service
+            .spot
+            .state
+            .lock()
+            .unwrap()
+            .update_catalog(vec![spot]);
         let changed = service.instruments(&cached).unwrap();
         assert_ne!(changed["version"], both["version"]);
         assert_eq!(changed["items"][1]["status"], "BREAK");
@@ -308,8 +696,8 @@ mod tests {
             .unwrap()
         );
     }
-    #[test]
-    fn market_poll_reuses_owned_subscription_and_rejects_revoked_session() {
+    #[tokio::test]
+    async fn quote_delivery_waits_for_changes_and_rejects_revoked_sessions() {
         let store = Store::open(
             std::env::temp_dir().join(format!("souldesk-market-poll-{}", uuid::Uuid::new_v4())),
         )
@@ -339,19 +727,11 @@ mod tests {
             subscriptions: Mutex::new(HashMap::from([
                 (
                     "owned".into(),
-                    Subscription {
-                        owner: token.into(),
-                        keys: HashSet::from([MarketKey::spot("BTCUSDT")]),
-                        sequence: 0,
-                    },
+                    Subscription::new(token, HashSet::from([MarketKey::spot("BTCUSDT")])),
                 ),
                 (
                     "other".into(),
-                    Subscription {
-                        owner: "another-session".into(),
-                        keys: HashSet::new(),
-                        sequence: 0,
-                    },
+                    Subscription::new("another-session", HashSet::new()),
                 ),
             ])),
             network_ready: Default::default(),
@@ -373,6 +753,49 @@ mod tests {
             2
         );
         drop(db);
+        assert_eq!(
+            service
+                .next_quote_snapshot(&sessions, "main", token, &owned)
+                .await
+                .unwrap()["sequence"],
+            3
+        );
+        let waiting = service.next_quote_snapshot(&sessions, "main", token, &owned);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert!(service
+            .next_quote_snapshot(&sessions, "main", token, &owned)
+            .await
+            .unwrap_err()
+            .starts_with("BUSY"));
+        service.spot.reconnect();
+        let response = tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["sequence"], 4);
+        assert_eq!(
+            response["data"]["marketStatus"]["spot"]["status"],
+            "reconnecting"
+        );
+
+        let waiting = service.next_quote_snapshot(&sessions, "main", token, &owned);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), &mut waiting)
+                .await
+                .is_err()
+        );
+        service.subscriptions.lock().unwrap().remove("owned");
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .starts_with("SESSION_EXPIRED"));
         widgets::remove_instance(&store, &sessions, &instance).unwrap();
         assert!(service
             .poll(&sessions, "main", token, &owned)
@@ -743,8 +1166,7 @@ mod tests {
             .state
             .lock()
             .unwrap()
-            .catalog
-            .push(market::Contract {
+            .update_catalog(vec![market::Contract {
                 symbol: "BTCUSDT".into(),
                 base_asset: "BTC".into(),
                 quote_asset: "USDT".into(),
@@ -752,7 +1174,7 @@ mod tests {
                 contract_type: "SPOT".into(),
                 status: "TRADING".into(),
                 tick_size: "0.01".into(),
-            });
+            }]);
         let key = MarketKey::spot("BTCUSDT");
         for i in 0..205 {
             let rule = Rule {
@@ -1131,18 +1553,370 @@ pub fn persistent_keys(store: &Store) -> AppResult<HashSet<MarketKey>> {
 }
 
 fn watchlist_keys(store: &Store) -> AppResult<HashSet<MarketKey>> {
+    let db = store.db.lock().map_err(err)?;
+    watchlist_keys_in(&db)
+}
+
+const WATCHLIST_KEYS_SQL: &str = "SELECT DISTINCT symbol FROM watchlist";
+
+fn watchlist_keys_in(db: &Connection) -> AppResult<HashSet<MarketKey>> {
     let mut keys = HashSet::new();
-    {
-        let db = store.db.lock().map_err(err)?;
-        let mut q = db
-            .prepare("SELECT DISTINCT symbol FROM watchlist")
-            .map_err(err)?;
-        for row in q.query_map([], |r| r.get::<_, String>(0)).map_err(err)? {
-            let item = WatchItem::decode(row.map_err(err)?)?;
-            keys.extend(item.keys());
-        }
+    let mut q = db.prepare_cached(WATCHLIST_KEYS_SQL).map_err(err)?;
+    for row in q.query_map([], |r| r.get::<_, String>(0)).map_err(err)? {
+        let item = WatchItem::decode(row.map_err(err)?)?;
+        keys.extend(item.keys());
     }
     Ok(keys)
+}
+
+fn watch_trend(settings: &Value, key: MarketKey) -> crate::market_history::ViewRequest {
+    let hours = match settings["rangeHours"].as_u64() {
+        Some(value @ (1 | 4 | 6 | 8 | 12 | 24 | 72 | 168)) => value,
+        _ => 4,
+    };
+    let (interval, minutes) = match hours {
+        1 => ("1m", 1),
+        4 | 6 | 8 => ("5m", 5),
+        12 => ("15m", 15),
+        24 => ("30m", 30),
+        72 => ("1h", 60),
+        _ => ("4h", 240),
+    };
+    crate::market_history::ViewRequest {
+        key,
+        interval: interval.into(),
+        limit: ((hours * 60).div_ceil(minutes) + 2) as u16,
+        known_revision: None,
+        tail_updates: false,
+    }
+}
+
+fn detail_history_request(
+    key: MarketKey,
+    settings: &Value,
+    storage: &Value,
+) -> crate::market_history::ViewRequest {
+    let period = match storage["chartPeriod"].as_str() {
+        Some(value @ ("1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1d")) => value,
+        _ => "1h",
+    };
+    // 对齐详情页的初始视口和均线预留，避免网页接管时再次请求同一批 K 线。
+    let limit = if period == "1d" && storage["chartIndicatorTemplate"] == "ema-three-channels" {
+        499
+    } else {
+        let longest = || {
+            let value = settings["maPeriods"].as_str()?.trim();
+            let separators = [',', '，', '、'];
+            if value.starts_with(separators) || value.ends_with(separators) {
+                return None;
+            }
+            let mut seen = HashSet::new();
+            for part in value
+                .split(|c: char| c.is_whitespace() || separators.contains(&c))
+                .filter(|part| !part.is_empty())
+            {
+                let number = part.parse::<u16>().ok()?;
+                if !part.bytes().all(|b| b.is_ascii_digit())
+                    || !(1..=200).contains(&number)
+                    || !seen.insert(number)
+                    || seen.len() > 6
+                {
+                    return None;
+                }
+            }
+            seen.into_iter().max()
+        };
+        99.max(64 + longest().unwrap_or(30).max(20) - 1)
+    };
+    crate::market_history::ViewRequest {
+        key,
+        interval: period.into(),
+        limit,
+        known_revision: None,
+        tail_updates: false,
+    }
+}
+
+fn detail_preferences(store: &Store, instance: &str) -> AppResult<(Value, Value, String)> {
+    let (settings, storage, version): (String, String, String) = store
+        .db
+        .lock()
+        .map_err(err)?
+        .query_row(
+            "SELECT i.settings,i.storage,json_extract(p.manifest,'$.version')
+             FROM widget_instances i JOIN widget_packages p ON p.id=i.package_id
+             WHERE i.id=?1 AND p.id=?2",
+            params![instance, crate::alert_notice::MARKET_PACKAGE],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(err)?;
+    Ok((
+        serde_json::from_str(&settings).map_err(err)?,
+        serde_json::from_str(&storage).map_err(err)?,
+        version,
+    ))
+}
+
+pub(crate) fn prepare_market_detail(
+    app: &AppHandle,
+    id: &str,
+    key: MarketKey,
+    allow_preview: bool,
+) -> Option<crate::market_history::ViewRequest> {
+    let core = app.state::<Core>();
+    if core.market_role.is_notifier() {
+        return None;
+    }
+    let (settings, storage, version) = detail_preferences(&core.store, id).ok()?;
+    let request = detail_history_request(key, &settings, &storage);
+    // 0.3.38 的详情画布报告实际绘制，允许宿主立即交接。
+    let preview = allow_preview
+        && widgets::version(&version).is_ok_and(|version| version.as_slice() >= &[0, 3, 38]);
+    let store = core.store.clone();
+    let charts = core.business.charts.clone();
+    let feed = core.business.feed_for(&request.key.market).clone();
+    let wait_for_cache = preview
+        && store.root.join("market-cache.sqlite").is_file()
+        && charts
+            .frame_candles(&feed, &request, None)
+            .is_ok_and(|rows| rows.len() < 2);
+    let (finished, wait) = if wait_for_cache {
+        let (finished, wait) = std::sync::mpsc::sync_channel(1);
+        (Some(finished), Some(wait))
+    } else {
+        (None, None)
+    };
+    let prefetch = request.clone();
+    tauri::async_runtime::spawn(async move {
+        let known = feed.state.lock().is_ok_and(|state| {
+            market::find_sorted_contract(&state.catalog, &prefetch.key.symbol)
+                .is_some_and(|contract| contract.status == "TRADING")
+        });
+        // 内存序列与修复请求由宿主共用。详情握手前无需额外订阅实时流。
+        let _ = charts.view(store, feed, None, prefetch, known, true).await;
+        if let Some(finished) = finished {
+            let _ = finished.send(());
+        }
+    });
+    if let Some(wait) = wait {
+        // 最多短等本地缓存入内存。历史 REST 在共用视图的后台任务中执行。
+        let _ = wait.recv_timeout(Duration::from_millis(35));
+    }
+    preview.then_some(request)
+}
+
+fn chart_snapshot(core: &Core, instance: &str, key: MarketKey) -> AppResult<Value> {
+    key.validate()?;
+    let (settings, storage, _) = detail_preferences(&core.store, instance)?;
+    let feed = core.business.feed_for(&key.market);
+    let request = detail_history_request(key, &settings, &storage);
+    let mut keys = HashSet::from([MarketKey {
+        price_kind: PriceKind::Last,
+        ..request.key.clone()
+    }]);
+    if request.key.market == "usd_m" {
+        keys.insert(MarketKey {
+            price_kind: PriceKind::Mark,
+            ..request.key.clone()
+        });
+    }
+    let mut quotes = feed.snapshot_for(&keys)?;
+    let series = core.business.charts.first_view(feed, &request)?;
+    Ok(json!({
+        "period": request.interval,
+        "limit": request.limit,
+        "template": storage["chartIndicatorTemplate"].as_str(),
+        "maPeriods": settings["maPeriods"].as_str(),
+        "quotes": quotes["quotes"].take(),
+        "series": series,
+    }))
+}
+
+const WARM_TRENDS: usize = 24;
+
+pub(crate) fn install_warm_watchlist_revision(db: &Connection) -> AppResult<()> {
+    let tx = db.unchecked_transaction().map_err(err)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS market_warm_revision(
+            id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
+         INSERT INTO market_warm_revision VALUES(1,0) ON CONFLICT DO NOTHING;
+         CREATE TRIGGER IF NOT EXISTS market_warm_watchlist_added AFTER INSERT ON watchlist
+           BEGIN UPDATE market_warm_revision SET revision=revision+1 WHERE id=1; END;
+         CREATE TRIGGER IF NOT EXISTS market_warm_watchlist_removed AFTER DELETE ON watchlist
+           BEGIN UPDATE market_warm_revision SET revision=revision+1 WHERE id=1; END;
+         CREATE TRIGGER IF NOT EXISTS market_warm_watchlist_changed AFTER UPDATE ON watchlist
+           WHEN old.instance_id IS NOT new.instance_id OR old.symbol IS NOT new.symbol
+             OR old.position IS NOT new.position
+           BEGIN UPDATE market_warm_revision SET revision=revision+1 WHERE id=1; END;
+         CREATE TRIGGER IF NOT EXISTS market_warm_instance_changed
+           AFTER UPDATE OF settings,location,visible,package_id ON widget_instances
+           WHEN (old.package_id='local.souldesk.market' OR new.package_id='local.souldesk.market')
+             AND (old.settings IS NOT new.settings OR old.location IS NOT new.location
+               OR old.visible IS NOT new.visible OR old.package_id IS NOT new.package_id)
+           BEGIN UPDATE market_warm_revision SET revision=revision+1 WHERE id=1; END;
+         CREATE TRIGGER IF NOT EXISTS market_warm_groups_added AFTER INSERT ON app_settings
+           WHEN new.key='panel_groups'
+           BEGIN UPDATE market_warm_revision SET revision=revision+1 WHERE id=1; END;
+         CREATE TRIGGER IF NOT EXISTS market_warm_groups_removed AFTER DELETE ON app_settings
+           WHEN old.key='panel_groups'
+           BEGIN UPDATE market_warm_revision SET revision=revision+1 WHERE id=1; END;
+         CREATE TRIGGER IF NOT EXISTS market_warm_groups_changed AFTER UPDATE ON app_settings
+           WHEN (old.key='panel_groups' OR new.key='panel_groups')
+             AND (old.key IS NOT new.key OR old.value IS NOT new.value)
+           BEGIN UPDATE market_warm_revision SET revision=revision+1 WHERE id=1; END;",
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)
+}
+
+#[derive(Default)]
+pub(crate) struct WarmWatchlist {
+    revision: Option<u64>,
+    quotes: HashSet<MarketKey>,
+    requests: Vec<crate::market_history::ViewRequest>,
+}
+
+impl WarmWatchlist {
+    fn read_changes(&self, db: &Connection) -> AppResult<Option<Self>> {
+        fn revision(db: &Connection) -> AppResult<u64> {
+            db.prepare_cached("SELECT revision FROM market_warm_revision WHERE id=1")
+                .and_then(|mut query| query.query_row([], |row| row.get(0)))
+                .map_err(err)
+        }
+
+        if Some(revision(db)?) == self.revision {
+            return Ok(None);
+        }
+        // 版本和自选配置读同一个快照，另一进程可以在两个查询之间提交。
+        let tx = db.unchecked_transaction().map_err(err)?;
+        let next = Self {
+            revision: Some(revision(&tx)?),
+            quotes: watchlist_keys_in(&tx)?,
+            requests: warm_watchlist(&tx)?,
+        };
+        tx.commit().map_err(err)?;
+        Ok(Some(next))
+    }
+
+    fn refresh(&mut self, core: &Core) -> AppResult<()> {
+        let changes = {
+            let db = core.store.db.lock().map_err(err)?;
+            self.read_changes(&db)
+        };
+        let changes = match changes {
+            Ok(changes) => changes,
+            Err(error) => {
+                // 预热设置损坏时仍刷新独立的报价集合。
+                self.quotes = watchlist_keys(&core.store)?;
+                return Err(error);
+            }
+        };
+        if let Some(next) = changes {
+            self.quotes = next.quotes;
+            if self.requests != next.requests {
+                // 握手前就登记常驻序列。用户视图的短期订阅独立续约。
+                for feed in core.business.feeds() {
+                    feed.candles.set_warm(
+                        next.requests
+                            .iter()
+                            .filter(|request| request.key.market == feed.market),
+                    )?;
+                }
+                self.requests = next.requests;
+            }
+            self.revision = next.revision;
+        }
+        Ok(())
+    }
+}
+
+fn warm_watchlist(db: &Connection) -> AppResult<Vec<crate::market_history::ViewRequest>> {
+    let groups = crate::store::panel_groups(db)?;
+    let mut query = db
+        .prepare_cached(
+            "SELECT i.id,i.location,i.settings,w.symbol FROM widget_instances i
+         JOIN watchlist w ON w.instance_id=i.id
+         WHERE i.package_id='local.souldesk.market' AND i.visible=1
+         ORDER BY w.position,i.id",
+        )
+        .map_err(err)?;
+    let rows = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(err)?;
+    let mut prioritized = Vec::new();
+    let mut other = Vec::new();
+    for row in rows {
+        let (id, location, settings, item) = row.map_err(err)?;
+        let item = WatchItem::decode(item)?;
+        let key = item.key(PriceKind::Last);
+        key.validate()?;
+        let settings = serde_json::from_str(&settings).map_err(err)?;
+        let request = watch_trend(&settings, key);
+        if location == "desktop" || groups.contains(&id) {
+            prioritized.push(request);
+        } else {
+            other.push(request);
+        }
+    }
+    let mut requests: Vec<crate::market_history::ViewRequest> = Vec::new();
+    for request in prioritized.into_iter().chain(other) {
+        if let Some(existing) = requests
+            .iter_mut()
+            .find(|item| item.key == request.key && item.interval == request.interval)
+        {
+            existing.limit = existing.limit.max(request.limit);
+        } else if requests.len() < WARM_TRENDS {
+            requests.push(request);
+        }
+    }
+    Ok(requests)
+}
+
+async fn warm_trends(
+    core: &Core,
+    requests: &[crate::market_history::ViewRequest],
+) -> AppResult<()> {
+    core.business.charts.trim_idle_views(Instant::now())?;
+    let mut jobs = Vec::with_capacity(requests.len());
+    for feed in core.business.feeds() {
+        let catalog = feed.state.lock().map_err(err)?;
+        jobs.extend(
+            requests
+                .iter()
+                .filter(|request| request.key.market == feed.market)
+                .map(|request| {
+                    let known = market::find_sorted_contract(&catalog.catalog, &request.key.symbol)
+                        .is_some_and(|entry| entry.status == "TRADING");
+                    core.business.charts.view(
+                        core.store.clone(),
+                        feed.clone(),
+                        None,
+                        request.clone(),
+                        known,
+                        false,
+                    )
+                }),
+        );
+    }
+    futures_util::future::try_join_all(jobs).await?;
+    Ok(())
+}
+
+pub(crate) fn prepare_market_start(core: &Core, watchlist: &mut WarmWatchlist) -> AppResult<()> {
+    let warmed = watchlist.refresh(core);
+    let mut keys = Cow::Borrowed(&watchlist.quotes);
+    if !core.market_role.is_desktop() {
+        keys.to_mut().extend(rule_keys(&core.store)?);
+    }
+    core.business.set_market_keys(&keys);
+    warmed
 }
 
 pub(crate) fn rule_keys(store: &Store) -> AppResult<HashSet<MarketKey>> {
@@ -1154,8 +1928,9 @@ pub(crate) fn rule_keys(store: &Store) -> AppResult<HashSet<MarketKey>> {
 }
 fn active_contract(service: &Service, key: &MarketKey) -> AppResult<()> {
     key.validate()?;
-    if !service
-        .feed_for(&key.market)
+    let feed = service.feed_for(&key.market);
+    feed.request_catalog();
+    if !feed
         .state
         .lock()
         .map_err(err)?
@@ -1183,6 +1958,81 @@ fn save_market_rule(
     Ok(json!(rule))
 }
 
+fn watchlist_configuration(store: &Store, instance: &str) -> AppResult<(Value, Vec<WatchItem>)> {
+    let db = store.db.lock().map_err(err)?;
+    let settings: String = db
+        .query_row(
+            "SELECT settings FROM widget_instances WHERE id=?1",
+            [instance],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    Ok((
+        serde_json::from_str(&settings).map_err(err)?,
+        watch_items_in(&db, instance)?,
+    ))
+}
+
+pub(crate) fn watchlist_trends(
+    store: &Store,
+    instance: &str,
+) -> AppResult<(Value, Vec<(String, crate::market_history::ViewRequest)>)> {
+    let (settings, items) = watchlist_configuration(store, instance)?;
+    let trends = items
+        .into_iter()
+        .map(|item| {
+            let request = watch_trend(&settings, item.key(PriceKind::Last));
+            let name = if item.alias.is_empty() {
+                item.symbol
+            } else {
+                item.alias
+            };
+            (name, request)
+        })
+        .collect();
+    Ok((settings, trends))
+}
+
+pub(crate) async fn prime_watchlist_from_disk(
+    core: &Core,
+    requests: Vec<crate::market_history::ViewRequest>,
+) -> AppResult<()> {
+    let work = requests.into_iter().map(|request| {
+        let feed = core.business.feed_for(&request.key.market).clone();
+        core.business
+            .charts
+            .view(core.store.clone(), feed, None, request, false, false)
+    });
+    futures_util::future::try_join_all(work).await?;
+    Ok(())
+}
+
+pub(crate) fn watchlist_snapshot(core: &Core, instance: &str) -> AppResult<Value> {
+    let (settings, items) = watchlist_configuration(&core.store, instance)?;
+    let keys = items
+        .iter()
+        .map(|item| item.key(PriceKind::Last))
+        .collect::<Vec<_>>();
+    let quotes = core.business.snapshot(&keys.iter().cloned().collect())?;
+    let directory = core
+        .business
+        .instrument_directory(Some(&Value::Null), Some(&keys))?;
+    let mut series = Vec::with_capacity(items.len());
+    for item in &items {
+        let request = watch_trend(&settings, item.key(PriceKind::Last));
+        if let Some(snapshot) = core
+            .business
+            .charts
+            .first_view(core.business.feed_for(&request.key.market), &request)?
+        {
+            series.push(snapshot);
+        }
+    }
+    Ok(
+        json!({"settings":settings,"items":items,"quotes":quotes,"series":series,"directory":directory}),
+    )
+}
+
 pub async fn gateway(
     app: &AppHandle,
     window: &str,
@@ -1191,6 +2041,155 @@ pub async fn gateway(
     args: Value,
 ) -> AppResult<Value> {
     let core = app.state::<Core>();
+    if method == "market.openChart" {
+        let key = serde_json::from_value(args).map_err(err)?;
+        let require = || {
+            widgets::require_capability(&core.store, &core.sessions, window, token, "market.chart")
+        };
+        let instance = require()?;
+        if window.strip_prefix("detail-") != Some(instance.as_str()) {
+            return Err("CAPABILITY_DENIED: 当前窗口不是该实例的 K 线详情".into());
+        }
+        let value = chart_snapshot(&core, &instance, key)?;
+        require()?;
+        return Ok(value);
+    }
+    if matches!(method, "market.openWatchlist" | "market.surfacePainted") {
+        if !args.is_null() {
+            return Err("INVALID_ARGUMENT: 行情首屏消息不需要参数".into());
+        }
+        if method == "market.surfacePainted" {
+            return widgets::with_capability(
+                &core.store,
+                &core.sessions,
+                window,
+                token,
+                "market.chart",
+                |session| {
+                    crate::windows::market_painted(app, window, &session.instance)?;
+                    Ok(Value::Null)
+                },
+            );
+        }
+        let instance = widgets::require_capability(
+            &core.store,
+            &core.sessions,
+            window,
+            token,
+            "market.chart",
+        )?;
+        let value = watchlist_snapshot(&core, &instance)?;
+        widgets::require_capability(&core.store, &core.sessions, window, token, "market.chart")?;
+        return Ok(value);
+    }
+    if matches!(
+        method,
+        "market.viewCandles" | "market.nextCandles" | "market.cancelCandles"
+    ) {
+        let require = || {
+            widgets::require_capability(&core.store, &core.sessions, window, token, "market.chart")
+        };
+        require()?;
+        if method == "market.cancelCandles" {
+            let id = args.as_u64().ok_or("INVALID_ARGUMENT: 缺少 K 线更新标识")?;
+            core.business.charts.view_waits.cancel(token, Some(id))?;
+            return Ok(Value::Null);
+        }
+        let (wait_id, requests): (_, Vec<crate::market_history::ViewRequest>) =
+            if method == "market.nextCandles" {
+                let request: CandleWaitRequest = serde_json::from_value(args).map_err(err)?;
+                (Some(request.id), request.views)
+            } else {
+                (None, serde_json::from_value(args).map_err(err)?)
+            };
+        if requests.len() > 20 {
+            return Err("LIMIT: 图表视图最多请求20组 K 线".into());
+        }
+        if requests.is_empty() {
+            return Ok(json!([]));
+        }
+        let mut series = HashSet::new();
+        let mut views = Vec::with_capacity(requests.len());
+        for mut request in requests {
+            request.validate()?;
+            if !series.insert((request.key.clone(), request.interval.clone())) {
+                return Err("INVALID_ARGUMENT: 图表序列重复".into());
+            }
+            if core
+                .integration
+                .as_ref()
+                .is_some_and(crate::integration::Config::market_full_view_rows)
+            {
+                request.tail_updates = false;
+            }
+            let feed = core.business.feed_for(&request.key.market).clone();
+            let known = feed
+                .state
+                .lock()
+                .map_err(err)?
+                .catalog
+                .iter()
+                .any(|entry| entry.symbol == request.key.symbol);
+            views.push((feed, request, known));
+        }
+        let snapshots = || {
+            futures_util::future::try_join_all(views.iter().map(|(feed, request, known)| {
+                core.business.charts.view(
+                    core.store.clone(),
+                    feed.clone(),
+                    Some(token),
+                    request.clone(),
+                    *known,
+                    window.starts_with("detail-"),
+                )
+            }))
+        };
+        let values = if let Some(id) = wait_id {
+            let wait = core.business.charts.view_waits.begin(token, id)?;
+            require()?;
+            let listeners = views
+                .iter()
+                .map(|(feed, request, _)| feed.candles.updates.listen(request))
+                .collect::<AppResult<Vec<_>>>()?;
+            let start = tokio::time::Instant::now();
+            let deliver = async {
+                let first = snapshots().await?;
+                if first.iter().any(|view| view["rows"].is_array()) {
+                    return Ok(first);
+                }
+                let earliest_live = start + Duration::from_secs(1);
+                let mut changes = listeners
+                    .into_iter()
+                    .map(|listener| listener.changed(earliest_live))
+                    .collect::<futures_util::stream::FuturesUnordered<_>>();
+                use futures_util::StreamExt;
+                let deadline = start + Duration::from_secs(5);
+                let mut pending = first.iter().any(|view| view["backfilling"] == true);
+                loop {
+                    tokio::select! {
+                        _ = changes.next() => break,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = tokio::time::sleep(Duration::from_secs(1)), if pending => {
+                            let retry = snapshots().await?;
+                            pending = retry.iter().any(|view| view["backfilling"] == true);
+                            if !pending || retry.iter().any(|view| view["rows"].is_array()) {
+                                return Ok(retry);
+                            }
+                        }
+                    }
+                }
+                snapshots().await
+            };
+            tokio::select! { biased;
+                _ = wait.cancelled() => return Ok(Value::Null),
+                values = deliver => values?,
+            }
+        } else {
+            snapshots().await?
+        };
+        require()?;
+        return Ok(json!(values));
+    }
     if matches!(
         method,
         "market.candles" | "market.openInterest" | "market.candleLive"
@@ -1257,6 +2256,12 @@ pub async fn gateway(
     if method == "market.poll" {
         return core.business.poll(&core.sessions, window, token, &args);
     }
+    if method == "market.next" {
+        return core
+            .business
+            .next_quote_snapshot(&core.sessions, window, token, &args)
+            .await;
+    }
     let sessions = core.sessions.0.lock().map_err(err)?;
     let session = market_session(&sessions, window, token)?;
     let definition:String=core.store.db.lock().map_err(err)?.query_row("SELECT p.manifest FROM widget_instances i JOIN widget_packages p ON p.id=i.package_id WHERE i.id=?1",[&session.instance],|r|r.get(0)).map_err(err)?;
@@ -1310,8 +2315,14 @@ pub async fn gateway(
             .map_err(err)?;
             Ok(settings)
         }
-        "market.catalog" => Ok(json!(core.business.feed.state.lock().map_err(err)?.catalog)),
+        "market.catalog" => {
+            let feed = &core.business.feed;
+            feed.request_catalog();
+            let catalog = feed.state.lock().map_err(err)?.catalog.clone();
+            Ok(json!(catalog.as_ref()))
+        }
         "market.instruments" => core.business.instruments(&args),
+        "market.searchInstruments" => core.business.search_instruments(args),
         "watchlist.get" => Ok(json!(watchlist(&core.store, &session.instance)?)),
         "watchlist.getItems" => Ok(json!(watch_items(&core.store, &session.instance)?)),
         "watchlist.setItems" => {
@@ -1472,8 +2483,53 @@ pub(crate) fn start_feed(
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        let store = market_app.state::<Core>().store.clone();
-        market::run_shared(feed, rx, tx, Some(store)).await;
+        let core = market_app.state::<Core>();
+        let store = core.store.clone();
+        if let Some(config) = core
+            .integration
+            .as_ref()
+            .filter(|c| c.market_recovery_proxy().is_some())
+        {
+            feed.trace_recovery_prices.store(true, Ordering::Relaxed);
+            feed.skip_recovery_prices
+                .store(config.market_stream_only_recovery(), Ordering::Relaxed);
+            feed.skip_startup_prices.store(
+                std::env::args().any(|arg| arg == "--market-stream-only-startup"),
+                Ordering::Relaxed,
+            );
+        }
+        if core
+            .integration
+            .as_ref()
+            .is_some_and(crate::integration::Config::market_serial_handshake)
+        {
+            feed.serial_handshake.store(true, Ordering::Relaxed);
+        }
+        if core
+            .integration
+            .as_ref()
+            .and_then(crate::integration::Config::market_startup_catalog)
+            == Some(false)
+        {
+            feed.ignore_startup_catalog.store(true, Ordering::Relaxed);
+        }
+        if let Some(port) = core
+            .integration
+            .as_ref()
+            .and_then(crate::integration::Config::market_view_fixture)
+        {
+            let origin = format!("http://127.0.0.1:{port}");
+            core.business.charts.set_isolation_origin(&origin);
+            let endpoints = market::Endpoints {
+                time: format!("{origin}/time"),
+                catalog: format!("{origin}/exchangeInfo"),
+                ws: format!("ws://127.0.0.1:{port}/stream"),
+                last_prices: None,
+            };
+            market::run_endpoints(feed, rx, tx, endpoints, Some(store)).await;
+        } else {
+            market::run_shared(feed, rx, tx, Some(store)).await;
+        }
     });
 }
 
@@ -1647,7 +2703,13 @@ fn current_quote_context(
     };
     crate::alerts::quote_fresh(&input.observation, context).then_some(context)
 }
-pub fn start(app: &AppHandle) {
+pub fn start(app: &AppHandle, mut watchlist: WarmWatchlist) {
+    let sweep_rest_samples = app
+        .state::<Core>()
+        .integration
+        .as_ref()
+        .and_then(crate::integration::Config::market_rest_cache_sweep)
+        .unwrap_or(true);
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -1664,6 +2726,9 @@ pub fn start(app: &AppHandle) {
                     feed.cancel.cancel();
                 }
                 break;
+            }
+            if sweep_rest_samples {
+                core.business.charts.trim_expired_rest_samples();
             }
             let cleanup_due = last_history_cleanup.is_none_or(|at| at.elapsed().as_secs() >= 60);
             let now = crate::store::now_ms();
@@ -1697,32 +2762,30 @@ pub fn start(app: &AppHandle) {
                     core.report(error);
                 }
             }
+            if let Err(error) = watchlist.refresh(&core) {
+                core.report(error);
+            }
             let refresh = || -> AppResult<()> {
+                let mut keys = Cow::Borrowed(&watchlist.quotes);
+                if !core.market_role.is_desktop() {
+                    keys.to_mut().extend(rule_keys(&core.store)?);
+                }
                 let sessions = core.sessions.0.lock().map_err(err)?;
                 let mut subs = core.business.subscriptions.lock().map_err(err)?;
                 subs.retain(|_, s| sessions.contains_key(&s.owner));
-                let mut keys = if core.market_role.is_desktop() {
-                    watchlist_keys(&core.store)?
-                } else {
-                    persistent_keys(&core.store)?
-                };
-                for sub in subs.values() {
-                    keys.extend(sub.keys.iter().cloned());
-                }
+                core.business
+                    .charts
+                    .view_waits
+                    .retain(|owner| sessions.contains_key(owner));
                 for feed in core.business.feeds() {
-                    let market_keys = keys
-                        .iter()
-                        .filter(|key| key.market == feed.market)
-                        .cloned()
-                        .collect::<HashSet<_>>();
-                    feed.desired.send_if_modified(|d| {
-                        if d.keys == market_keys {
-                            return false;
-                        }
-                        d.keys = market_keys;
-                        true
-                    });
+                    feed.candles
+                        .retain_owners(|owner| sessions.contains_key(owner));
                 }
+                if !subs.is_empty() {
+                    keys.to_mut()
+                        .extend(subs.values().flat_map(|sub| sub.keys.iter().cloned()));
+                }
+                core.business.set_market_keys(&keys);
                 Ok(())
             };
             if let Err(e) = refresh() {
@@ -1741,7 +2804,9 @@ pub fn start(app: &AppHandle) {
                     _ => {}
                 }
             }
-            let _ = handle.emit("business:changed", ());
+            if let Err(error) = warm_trends(&core, &watchlist.requests).await {
+                core.report(error);
+            }
         }
     });
     if app.state::<Core>().market_role.is_desktop() {

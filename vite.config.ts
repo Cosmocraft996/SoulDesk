@@ -23,6 +23,8 @@ export default defineConfig({
       input: {
         app: fileURLToPath(new URL('./index.html', import.meta.url)),
         island: fileURLToPath(new URL('./island.html', import.meta.url)),
+        surface: fileURLToPath(new URL('./surface.html', import.meta.url)),
+        detail: fileURLToPath(new URL('./detail.html', import.meta.url)),
       },
     },
   },

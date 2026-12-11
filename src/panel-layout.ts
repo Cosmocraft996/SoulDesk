@@ -3,6 +3,18 @@ export type SnapEdge = 'left' | 'right' | 'top' | 'bottom';
 export interface SnapMatch { edge: SnapEdge; peer?: number; peerEdge: SnapEdge }
 export interface PanelWidget { id: string; packageId: string; width: number | null; height: number | null }
 export interface PanelPackage { id: string; defaultSize: { width: number; height: number }; minSize: { width: number; height: number } }
+export const panelPadding = 12;
+export const panelLoadMargin = 180;
+
+export function initialPanelCards(layouts: Record<string, PanelLayout>, viewport: PanelLayout): string[] {
+  if (viewport.width <= 0 || viewport.height <= 0) return [];
+  const left = viewport.x - panelLoadMargin, top = viewport.y - panelLoadMargin;
+  const right = viewport.x + viewport.width + panelLoadMargin, bottom = viewport.y + viewport.height + panelLoadMargin;
+  return Object.entries(layouts).filter(([, layout]) => {
+    const x = layout.x + panelPadding, y = layout.y + panelPadding;
+    return x <= right && x + layout.width >= left && y <= bottom && y + layout.height >= top;
+  }).map(([id]) => id);
+}
 export function fitLayout(layout: PanelLayout, available: number, min: { width: number; height: number }): PanelLayout {
   // 极窄工作区保留组件最小宽度，画布提供横向滚动，不把组件压坏。
   const width = Math.max(min.width, Math.min(layout.width, Math.max(min.width, available)));

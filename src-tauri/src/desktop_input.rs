@@ -183,7 +183,7 @@ fn desktop_hit(click: Click) -> DesktopHit {
 
 fn outside_panel(app: &AppHandle, click: Click) -> bool {
     let hit = click.window as HWND;
-    if let Some(panel) = app.get_webview_window("panel") {
+    if let Some(panel) = coordinator::open_panel_window(app) {
         if let Ok(raw) = desktop_native::handle(&panel) {
             let panel = raw as HWND;
             // 面板内的 WebView 和由面板拥有的系统弹窗都属于面板。
@@ -367,7 +367,8 @@ pub fn start(app: &AppHandle, enabled: bool) -> Result<Listener, String> {
                             previous = Some(BlankClick {
                                 click,
                                 scene_after: coordinator::panel_scene(),
-                                collapsed: foreground && app.get_webview_window("panel").is_none(),
+                                collapsed: foreground
+                                    && coordinator::open_panel_window(app).is_none(),
                             });
                         }
                     }

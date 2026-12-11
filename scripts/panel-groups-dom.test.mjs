@@ -39,18 +39,31 @@ function moduleUrl(name) {
   if (name.endsWith('.png') || name.endsWith('.svg')) return dataUrl('export default ' + JSON.stringify(new URL('../src/' + name, import.meta.url).href) + ';');
   if (name.endsWith('.json')) return dataUrl('export default ' + readFileSync(new URL('../src/' + name, import.meta.url), 'utf8') + ';');
   const source = name === 'host' ? 'export const invoke=(...args)=>globalThis.panelFixture.invoke(...args);'
-    : name === 'WidgetFrame' ? `import {useEffect,createElement} from 'react';export function WidgetFrame({instance,page}){useEffect(()=>{const f=globalThis.panelFixture;f.mounted.add(instance);f.mounts.push(instance);return()=>f.mounted.delete(instance);},[instance]);return createElement('div',{'data-instance':instance,'data-page':page});}`
+    : name === 'WidgetFrame' ? `
+      import {useEffect,createElement} from 'react';
+      import {WidgetFrame as ActualWidgetFrame} from './ActualWidgetFrame';
+      export function WidgetFrame(props) {
+        const {instance,page}=props;
+        useEffect(()=>{
+          const f=globalThis.panelFixture;
+          f.mounted.add(instance); f.mounts.push(instance);
+          return()=>f.mounted.delete(instance);
+        },[instance]);
+        return globalThis.panelFixture.realFrames ? createElement(ActualWidgetFrame,props)
+          : createElement('div',{'data-instance':instance,'data-page':page});
+      }`
+    : name === 'ActualWidgetFrame' ? readFileSync(new URL('../src/WidgetFrame.tsx', import.meta.url), 'utf8')
     : name === 'NetworkSettings' ? 'export const NetworkSettings=()=>null;'
     : name === 'ActualNetworkSettings' ? readFileSync(new URL('../src/NetworkSettings.tsx', import.meta.url), 'utf8')
     : name === 'UpdateSettings' ? 'export const UpdateSettings=()=>null;'
-    : readFileSync(new URL(`../src/${name}${name.endsWith('.ts') ? '' : name === 'panel-layout' ? '.ts' : '.tsx'}`, import.meta.url), 'utf8');
+    : readFileSync(new URL(`../src/${name}${name.endsWith('.ts') ? '' : ['panel-layout', 'HostSnapshot', 'widget-url', 'widget-permissions', 'widget-frame-session', 'widget-version', 'mount-detail'].includes(name) ? '.ts' : '.tsx'}`, import.meta.url), 'utf8');
   let compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-  compiled = compiled.replace(/from\s*(['"])([^'"]+)\1/g, (_all, _quote, specifier) => {
-    const url = specifier.endsWith('?raw') ? dataUrl('export default ' + JSON.stringify(readFileSync(new URL(`../src/${specifier.slice(0, -4)}`, import.meta.url), 'utf8')))
+  const fixtureImport = specifier =>
+    specifier.endsWith('?raw') ? dataUrl('export default ' + JSON.stringify(readFileSync(new URL(`../src/${specifier.slice(0, -4)}`, import.meta.url), 'utf8')))
       : specifier.endsWith('.svg') ? moduleUrl(specifier)
       : specifier.startsWith('./') ? moduleUrl(specifier.slice(2))
       : specifier === 'virtual:desktop-grid-settings' ? dataUrl('export default ' + JSON.stringify(readGridSettingsCatalog()))
-      : specifier === '@tauri-apps/api/core' ? dataUrl('export const isTauri=()=>true;')
+      : specifier === '@tauri-apps/api/core' ? dataUrl("export const isTauri=()=>true;export const convertFileSrc=(path,protocol)=>'http://'+protocol+'.localhost/'+encodeURIComponent(path);")
       : specifier === '@tauri-apps/api/event' ? dataUrl(`
         export const listen=async(name,callback,{target}={})=>{
           const listeners=globalThis.panelFixture?.listeners;
@@ -61,11 +74,13 @@ function moduleUrl(name) {
           set.add(receive);
           return()=>set.delete(receive);
         };`) : import.meta.resolve(specifier);
-    return 'from ' + JSON.stringify(url);
-  });
+  compiled = compiled
+    .replace(/from\s*(['"])([^'"]+)\1/g, (_all, _quote, specifier) => 'from ' + JSON.stringify(fixtureImport(specifier)))
+    .replace(/\bimport\(\s*(['"])([^'"]+)\1\s*\)/g, (_all, _quote, specifier) => 'import(' + JSON.stringify(fixtureImport(specifier)) + ')');
   const url = dataUrl(compiled); cache.set(name, url); return url;
 }
 const { App } = await import(moduleUrl('App'));
+const { PresentationApp } = await import(moduleUrl('PresentationApp'));
 const { PanelCanvas } = await import(moduleUrl('PanelCanvas'));
 const { WidgetSurface } = await import(moduleUrl('WidgetSurface'));
 const { NetworkSettings } = await import(moduleUrl('ActualNetworkSettings'));
@@ -82,7 +97,8 @@ test('公开行情分别显示桌面两市和警报后台状态', async () => {
   const spot = { ...connected, status: 'reconnecting', error: '现货测试中断', interruptions: 1 };
   const data = { config: { mode: 'direct' }, markets: { spot, usd_m: connected }, separateAlertWorker: true, alertMarkets: null, monitorGaps: [] };
   const root = createRoot(document.getElementById('root'));
-  globalThis.panelFixture = { invoke: async () => data };
+  const cache = { candles: { databaseBytes: 2048, journalBytes: 1024, reusableBytes: 0, candles: 12, busy: false }, browserBytes: 4096 };
+  globalThis.panelFixture = { invoke: async (_, { action }) => action === 'cache-usage' ? cache : data };
   try {
     await act(async () => root.render(h(NetworkSettings)));
     const panel = document.getElementById('market-network');
@@ -96,7 +112,7 @@ test('公开行情分别显示桌面两市和警报后台状态', async () => {
   }
 });
 
-async function fixture({ legacy = false, active = null, locked = false, query = '?panel=1', positions = new Map(), outside, shortcutRegistered = true, appTheme } = {}) {
+async function fixture({ legacy = false, active = null, locked = false, query = '?panel=1', positions = new Map(), outside, shortcutRegistered = true, appTheme, readyResponse, realFrames, snapshotGate, sessionGate } = {}) {
   dom.reconfigure({ url: `http://fixture.local/${query}` });
   const state = {
     appTheme,
@@ -117,10 +133,20 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
     marketTones: { up: '', down: '' }, marketToneDefaults: { up: '', down: '' }, marketToneGroups: [],
   };
   if (legacy) delete state.panelGroups;
-  const f = { state, mounted: new Set(), mounts: [], calls: [], fail: false, gate: undefined, outside, listeners: new Map(),
+  const f = { state, mounted: new Set(), mounts: [], calls: [], fail: false, gate: undefined, outside, listeners: new Map(), realFrames,
     async invoke(command, args) {
       f.calls.push([command, args]);
-      if (command === 'snapshot') return { ...structuredClone(state), panelScroll: positions.get(state.panelGroups?.active ?? null) };
+      if (command === 'snapshot') {
+        if (snapshotGate) await snapshotGate;
+        return { ...structuredClone(state), panelScroll: positions.get(state.panelGroups?.active ?? null) };
+      }
+      if (command === 'open_session' && realFrames) {
+        if (sessionGate) await sessionGate;
+        const pkg = state.packages[0];
+        return { token: `session-${f.calls.length}`, instanceId: args.instance, packageId: pkg.id,
+          entry: 'dist/index.html', resourcePath: `clock/${pkg.digest ?? pkg.version}/dist/index.html`,
+          version: pkg.version, digest: pkg.digest, verify: false };
+      }
       if (command === 'desktop_grid_settings') {
         const grid = f.grid ??= {
           Active: false, CanEnable: true, Status: 'Windows 桌面图标正在显示', Isolated: false,
@@ -144,6 +170,7 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
         return structuredClone(notificationPreferences);
       }
       if (command === 'panel_view' && args.update.event === 'scroll') { positions.set(args.update.group, args.update.position); return; }
+      if (command === 'panel_view' && args.update.event === 'ready') return readyResponse;
       if (command === 'create_instance' && f.fail) throw Error('测试添加失败');
       if (command === 'set_shortcut') {
         if (f.fail) throw Error('快捷键已被占用');
@@ -196,11 +223,42 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
   };
   globalThis.panelFixture = f;
   const root = createRoot(document.getElementById('root'));
-  await act(async () => root.render(h(App)));
+  const view = ['panel', 'edge', 'instance', 'detail', 'trial'].some(key => new URLSearchParams(location.search).has(key));
+  await act(async () => root.render(h(view ? PresentationApp : App)));
   f.close = () => act(async () => root.unmount());
   return f;
 }
 test.after(() => dom.window.close());
+
+test('桌面与详情并行打开会话和快照，包摘要更新才换发会话', async () => {
+  for (const query of ['?instance=desktop', '?detail=desktop']) {
+    const snapshot = Promise.withResolvers();
+    const f = await fixture({ query, realFrames: true, snapshotGate: snapshot.promise });
+    const refresh = () => act(async () => {
+      for (const receive of f.listeners.get('host:changed')) receive({});
+    });
+    const frameUrl = () => document.querySelector('iframe')?.src;
+    const sessionCount = () => f.calls.filter(([command]) => command === 'open_session').length;
+    try {
+      assert.equal(f.calls.find(([command]) => command === 'open_session')?.[1].instance, 'desktop');
+      assert.equal(sessionCount(), 1);
+      assert.match(frameUrl(), /\/clock\/1\.0\.0\//);
+      await act(async () => snapshot.resolve());
+      assert.equal(sessionCount(), 1);
+      delete f.state.panel;
+      delete f.state.diagnostics;
+      await refresh();
+      assert.equal(sessionCount(), 1);
+      f.state.packages[0].digest = 'updated';
+      await refresh();
+      assert.equal(sessionCount(), 2);
+      assert.equal(f.calls.filter(([command]) => command === 'close_session').length, 1);
+      assert.match(frameUrl(), /\/clock\/updated\//);
+    } finally {
+      await f.close();
+    }
+  }
+});
 
 test('桌面格子使用独立设置分类，暂停时可保存并从同一入口操作', async () => {
   const f = await fixture({ query: '?tab=grid-general' });
@@ -229,9 +287,9 @@ test('桌面格子使用独立设置分类，暂停时可保存并从同一入�
 
 test('独立详情只响应投递给本实例窗口的切页事件', async () => {
   for (const [current, other] of [['a', 'b'], ['b', 'a']]) {
-    const f = await fixture({ query: `?detail=${current}&page=quotes` });
+    const f = await fixture({ query: `?detail=${current}&page=quotes`, realFrames: true });
     const handlers = f.listeners.get('host:detail-page');
-    const page = () => document.querySelector(`[data-instance="${current}"]`).dataset.page;
+    const page = () => new URL(document.querySelector('iframe').src).searchParams.get('page');
     const navigate = (id, payload) => act(async () => {
       for (const receive of handlers) receive({ target: `detail-${id}`, payload });
     });
@@ -248,6 +306,18 @@ test('独立详情只响应投递给本实例窗口的切页事件', async () =>
     }
     assert.equal(handlers.size, 0);
   }
+});
+
+test('详情在会话返回前关闭时回收迟到会话，不再加载组件页面', async () => {
+  const session = Promise.withResolvers();
+  const f = await fixture({ query: '?detail=desktop', realFrames: true, sessionGate: session.promise });
+  assert.equal(f.calls.filter(([command]) => command === 'open_session').length, 1);
+  assert.equal(document.querySelector('iframe'), null);
+  await f.close();
+  await act(async () => session.resolve());
+  assert.equal(document.querySelector('iframe'), null);
+  assert.equal(f.calls.filter(([command]) => command === 'close_session').length, 1);
+  for (const listeners of f.listeners.values()) assert.equal(listeners.size, 0);
 });
 
 test('按组跨窗口记住两轴滚动，屏外组件滚近才加载，显式恢复可以加载提前指定的目标', async () => {
@@ -287,6 +357,23 @@ test('按组跨窗口记住两轴滚动，屏外组件滚近才加载，显式�
     await act(async () => { for (const notify of second.listeners.get('host:changed')) await notify(); });
     assert.equal(second.mounted.has('a'), true);
   } finally { await second.close(); }
+});
+
+test('面板显示会话在容器回执返回前挂载，收起后卸载', async () => {
+  const {promise,resolve} = Promise.withResolvers();
+  const f = await fixture({query:'?panel=1&view=opening',readyResponse:promise});
+  try {
+    assert.ok(f.calls.some(([command,args]) => command==='panel_view' && args.update.event==='ready'));
+    assert.deepEqual([...f.mounted], ['b']);
+    f.state.panelOpen = false;
+    await act(async () => { for (const notify of f.listeners.get('host:changed')) await notify(); });
+    assert.equal(f.mounted.size,0);
+    await act(async () => resolve());
+    assert.equal(f.mounted.size,0);
+  } finally {
+    resolve();
+    await f.close();
+  }
 });
 
 test('锁定从宿主状态恢复，保存失败时保持原状态，锁定时挂件用于置底', async () => {

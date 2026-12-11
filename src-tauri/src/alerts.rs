@@ -10,14 +10,12 @@ const CLOCK_SHIFT_TOLERANCE_MS: i128 = 30_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Price(Decimal);
 pub fn parse_price(value: &str) -> AppResult<Price> {
-    let parts = value.split('.').collect::<Vec<_>>();
-    if value.len() > 64
-        || parts.is_empty()
-        || parts.len() > 2
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let valid = |value: &str| match value.split_once('.') {
+        Some((integer, fraction)) => digits(integer) && digits(fraction),
+        None => digits(value),
+    };
+    if value.len() > 64 || !valid(value) {
         return Err("INVALID_PRICE: 价格需要正的普通十进制字符串".into());
     }
     let value = Decimal::from_str_exact(value)

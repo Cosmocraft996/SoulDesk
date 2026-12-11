@@ -1,4 +1,5 @@
 use crate::{
+    desktop_edge,
     desktop_geometry::WorkArea,
     panel::{EdgePosition, EdgeStyle, Preferences},
     store::{err, AppResult},
@@ -21,15 +22,28 @@ pub struct Visibility {
     pub dialog: bool,
     pub monitors: String,
     pub ready: std::collections::HashMap<String, std::time::Instant>,
+    pub(crate) market_frames: std::collections::HashMap<String, Instant>,
+    pub(crate) market_previews:
+        std::collections::HashMap<String, (Instant, crate::market_frame::Preview)>,
     pub failed: std::collections::HashMap<String, String>,
     pub(crate) panel_view: Option<PanelView>,
+    pub(crate) panel_parked: bool,
+    pub(crate) panel_cycle: u64,
     pub panel_target: Option<String>,
     pub panel_scroll: std::collections::HashMap<Option<String>, PanelScroll>,
 }
 
 pub(crate) struct PanelView {
-    id: String,
-    ready: bool,
+    pub(crate) id: String,
+    ready_at: Option<Instant>,
+    accepts_chart_click: bool,
+    chart_click: Option<MarketChartClick>,
+}
+
+struct MarketChartClick {
+    instance: String,
+    key: crate::alerts::MarketKey,
+    early: Option<crate::market_frame::EarlyDetail>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -49,12 +63,19 @@ pub enum PanelViewUpdate {
 }
 
 impl Visibility {
+    fn clear_panel_previews(&mut self) {
+        self.market_previews
+            .retain(|key, _| !key.starts_with("panel/"));
+    }
+
     pub fn update_panel_view(&mut self, id: &str, update: PanelViewUpdate) -> AppResult<()> {
         let Some(view) = self.panel_view.as_mut().filter(|view| view.id == id) else {
             return Ok(());
         };
         match update {
-            PanelViewUpdate::Ready => view.ready = true,
+            PanelViewUpdate::Ready => {
+                view.ready_at.get_or_insert_with(Instant::now);
+            }
             PanelViewUpdate::Scroll { group, position } => {
                 if ![position.left, position.top]
                     .iter()
@@ -62,7 +83,9 @@ impl Visibility {
                 {
                     return Err("面板滚动位置无效".into());
                 }
-                self.panel_scroll.insert(group, position);
+                if self.panel_scroll.insert(group, position) != Some(position) {
+                    self.clear_panel_previews();
+                }
             }
         }
         Ok(())
@@ -86,6 +109,19 @@ fn set_panel_foreground(foreground: bool) {
 }
 
 const PANEL_DISMISS_DELAY: Duration = Duration::from_secs(3);
+pub(crate) const PANEL_RETAIN_TIME: Duration = Duration::from_secs(5);
+
+fn panel_parked(app: &AppHandle) -> bool {
+    app.state::<Core>()
+        .visibility
+        .lock()
+        .is_ok_and(|state| state.panel_parked)
+}
+
+pub(crate) fn open_panel_window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window("panel")
+        .filter(|_| !panel_parked(app))
+}
 
 #[derive(Clone, Copy, Default)]
 enum PanelPresence {
@@ -196,6 +232,70 @@ fn html_drop_for_window(store: &crate::store::Store, label: &str) -> AppResult<b
     Ok(false)
 }
 
+fn shares_market_browser(store: &crate::store::Store, label: &str) -> AppResult<bool> {
+    let Some(id) = label
+        .strip_prefix("float-")
+        .or_else(|| label.strip_prefix("detail-"))
+    else {
+        return Ok(false);
+    };
+    store
+        .db
+        .lock()
+        .map_err(err)?
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM widget_instances WHERE id=?1 AND package_id=?2)",
+            rusqlite::params![id, crate::alert_notice::MARKET_PACKAGE],
+            |row| row.get(0),
+        )
+        .map_err(err)
+}
+
+const MARKET_BROWSER_PROFILE: &str = "market-display";
+const MARKET_WEBVIEW_PROFILE_DIR: &str = "WV2Profile_souldeskmarket";
+
+pub(crate) async fn market_browser_usage(root: &std::path::Path) -> Option<u64> {
+    fn bytes(path: &std::path::Path) -> std::io::Result<u64> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Ok(0);
+            }
+        }
+        if metadata.is_file() {
+            return Ok(metadata.len());
+        }
+        if !metadata.is_dir() {
+            return Ok(0);
+        }
+        std::fs::read_dir(path)?.try_fold(0u64, |size, entry| {
+            Ok(size.saturating_add(bytes(&entry?.path())?))
+        })
+    }
+    let root = root.join("webview");
+    tauri::async_runtime::spawn_blocking(move || {
+        let market = bytes(
+            &root
+                .join("panel")
+                .join("EBWebView")
+                .join(MARKET_WEBVIEW_PROFILE_DIR),
+        )
+        .ok()?;
+        let previous = bytes(&root.join(MARKET_BROWSER_PROFILE)).ok()?;
+        Some(market.saturating_add(previous))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub(crate) fn build(
     app: &AppHandle,
     label: &str,
@@ -218,9 +318,8 @@ pub(crate) fn build(
     };
     // 管理窗口的 ZIP 导入和支持文档拖放的组件使用 WebView2 的网页拖放。
     let html_drop = label == "main" || html_drop_for_window(&core.store, label)?;
-    let create = |profile: &str| -> tauri::Result<WebviewWindow> {
+    let create = |directory: std::path::PathBuf| -> tauri::Result<WebviewWindow> {
         // 隔离运行连 WebView 缓存也写入本次目录，不接触正常用户数据。
-        let directory = core.store.root.join("webview").join(profile);
         std::fs::create_dir_all(&directory)?;
         let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.as_str().into()))
             .title(match label {
@@ -281,27 +380,81 @@ pub(crate) fn build(
         builder.build()
     };
     let shared_notice = notice && app.get_webview_window("edge").is_some();
-    let result = create(if shared_notice {
+    let panel_shares_browser = label == "panel"
+        && app.get_webview_window("edge").is_some()
+        && core
+            .integration
+            .as_ref()
+            .is_some_and(crate::integration::Config::market_panel_shared_browser);
+    let directory = |profile: &str| core.store.root.join("webview").join(profile);
+    let shared_market = !core
+        .integration
+        .as_ref()
+        .is_some_and(crate::integration::Config::isolated_market_display_profile)
+        && shares_market_browser(&core.store, label)?;
+    let market_profile_in_panel = cfg!(windows)
+        && shared_market
+        && !core
+            .integration
+            .as_ref()
+            .is_some_and(crate::integration::Config::separate_market_panel_browser);
+    let settings_profile_in_panel = cfg!(windows)
+        && label == "main"
+        && core
+            .integration
+            .as_ref()
+            .and_then(crate::integration::Config::market_settings_browser)
+            != Some(false);
+    let profile = if shared_notice {
         "edge"
     } else if notice && core.market_role.is_notifier() {
         "market-notification-overlay"
     } else if notice {
         "notification-overlay"
+    } else if market_profile_in_panel || settings_profile_in_panel {
+        "panel"
+    } else if shared_market {
+        MARKET_BROWSER_PROFILE
     } else {
         label
+    };
+    let result = create(if panel_shares_browser {
+        edge_browser_directory(app)?
+    } else {
+        directory(profile)
     });
+    #[cfg(windows)]
+    let result = match result {
+        Err(tauri::Error::Runtime(error)) if market_profile_in_panel => {
+            core.log_error(&format!("行情浏览器配置不可用，改用独立目录：{error}"));
+            create(directory(MARKET_BROWSER_PROFILE))
+        }
+        Err(tauri::Error::Runtime(error)) if settings_profile_in_panel => {
+            core.log_error(&format!(
+                "设置窗口共享浏览器配置不可用，改用独立目录：{error}"
+            ));
+            create(directory("main"))
+        }
+        result => result,
+    };
     #[cfg(windows)]
     let result = match result {
         Err(tauri::Error::Runtime(error))
             if shared_notice && error.to_string().contains("HRESULT(0x8007139F)") =>
         {
-            create("notification-overlay")
+            create(directory("notification-overlay"))
+        }
+        Err(tauri::Error::Runtime(error))
+            if shared_market && error.to_string().contains("HRESULT(0x8007139F)") =>
+        {
+            core.log_error("行情共用浏览器环境暂不可用，当前窗口使用独立目录");
+            create(directory(label))
         }
         Err(tauri::Error::Runtime(error))
             if label == "main" && error.to_string().contains("HRESULT(0x8007139F)") =>
         {
             // WebView2 拒绝复用现有环境时，设置窗口可使用单独的缓存目录。
-            let window = create("main-recovery").map_err(|retry| {
+            let window = create(directory("main-recovery")).map_err(|retry| {
                 format!("设置窗口 WebView2 初始化失败：{error}；备用目录初始化失败：{retry}")
             })?;
             core.log_error(&format!("设置窗口已通过备用 WebView2 目录打开：{error}"));
@@ -310,6 +463,18 @@ pub(crate) fn build(
         result => result,
     };
     let w = result.map_err(err)?;
+    if label.starts_with("detail-")
+        && core
+            .integration
+            .as_ref()
+            .is_some_and(crate::integration::Config::market_native_frame)
+    {
+        crate::integration::observe_market_view(
+            label,
+            "host.detailWebviewReady",
+            &serde_json::Value::Null,
+        );
+    }
     if surface {
         native::prepare(&w)?;
     }
@@ -608,17 +773,6 @@ fn instances(app: &AppHandle) -> AppResult<Vec<serde_json::Value>> {
         .ok_or("实例列表无效")?
         .clone())
 }
-fn active_panel_instances(app: &AppHandle) -> AppResult<Vec<serde_json::Value>> {
-    let groups = app.state::<Core>().store.panel_groups()?;
-    Ok(instances(app)?
-        .into_iter()
-        .filter(|i| {
-            i["visible"] == true
-                && i["location"] == "panel"
-                && i["id"].as_str().is_some_and(|id| groups.contains(id))
-        })
-        .collect())
-}
 pub(crate) fn hidden(app: &AppHandle) -> AppResult<bool> {
     let core = app.state::<Core>();
     if core.market_role.is_notifier() {
@@ -651,9 +805,24 @@ fn take_surface_sessions(
     removed
 }
 fn release_surface(app: &AppHandle, label: &str, instance: Option<&str>) -> AppResult<()> {
+    release_surface_sessions(app, label, instance, false)
+}
+
+fn release_surface_sessions(
+    app: &AppHandle,
+    label: &str,
+    instance: Option<&str>,
+    retain_shell: bool,
+) -> AppResult<()> {
     let core = app.state::<Core>();
     let mut sessions = core.sessions.0.lock().map_err(err)?;
     let removed = take_surface_sessions(&mut sessions, label, instance);
+    if !removed.is_empty() {
+        core.business
+            .charts
+            .view_waits
+            .retain(|owner| !removed.contains(owner));
+    }
     core.coin_live.release_owners(&removed)?;
     core.business
         .subscriptions
@@ -669,9 +838,12 @@ fn release_surface(app: &AppHandle, label: &str, instance: Option<&str>) -> AppR
         )
     };
     state.ready.retain(|key, _| keep(key));
+    state.market_frames.retain(|key, _| keep(key));
+    state.market_previews.retain(|key, _| keep(key));
     state.failed.retain(|key, _| keep(key));
-    if instance.is_none() && label == "panel" {
+    if instance.is_none() && label == "panel" && !retain_shell {
         state.panel_view = None;
+        state.panel_parked = false;
     }
     Ok(())
 }
@@ -929,28 +1101,33 @@ pub(crate) fn drag_island(
     let mut monitor = origin.clone();
     let initial_scale = origin.scale_factor();
     let mut position = None;
-    let attempt = native::drag_panel_edge(window, press, initial_scale, |start, pointer| {
-        if let Some(next) = app
-            .monitor_from_point(f64::from(pointer.0), f64::from(pointer.1))
-            .map_err(err)?
-        {
-            monitor = next;
-        }
-        let area = work_area(&monitor);
-        let attach_x = f64::from(start.0 - initial.x) / initial_scale;
-        let attach_y = f64::from(start.1 - initial.y) / initial_scale;
-        let left = f64::from(pointer.0 - area.left) / area.scale_factor - attach_x;
-        let top = f64::from(pointer.1 - area.top) / area.scale_factor - attach_y;
-        let (x, y, width, height) = island_geometry(area, target.height, Some((left, top)));
-        native::place_docked(window, x, y, width, height, false)?;
-        position = Some(IslandPosition {
-            monitor: monitor.name().cloned(),
-            monitor_origin: (monitor.position().x, monitor.position().y),
-            left: f64::from(x - area.left) / area.scale_factor,
-            top: f64::from(y - area.top) / area.scale_factor,
-        });
-        Ok(())
-    });
+    let attempt = native::drag_panel_edge(
+        native::handle(window)?,
+        press,
+        initial_scale,
+        |start, pointer| {
+            if let Some(next) = app
+                .monitor_from_point(f64::from(pointer.0), f64::from(pointer.1))
+                .map_err(err)?
+            {
+                monitor = next;
+            }
+            let area = work_area(&monitor);
+            let attach_x = f64::from(start.0 - initial.x) / initial_scale;
+            let attach_y = f64::from(start.1 - initial.y) / initial_scale;
+            let left = f64::from(pointer.0 - area.left) / area.scale_factor - attach_x;
+            let top = f64::from(pointer.1 - area.top) / area.scale_factor - attach_y;
+            let (x, y, width, height) = island_geometry(area, target.height, Some((left, top)));
+            native::place_docked(window, x, y, width, height, false)?;
+            position = Some(IslandPosition {
+                monitor: monitor.name().cloned(),
+                monitor_origin: (monitor.position().x, monitor.position().y),
+                left: f64::from(x - area.left) / area.scale_factor,
+                top: f64::from(y - area.top) / area.scale_factor,
+            });
+            Ok(())
+        },
+    );
     let dropped = matches!(&attempt, Ok(native::EdgeDrag::Dropped));
     let result = match attempt {
         Ok(native::EdgeDrag::Click) => return Ok(false),
@@ -1175,13 +1352,69 @@ pub fn ready(app: &AppHandle, label: &str, id: &str) -> AppResult<()> {
         .insert(format!("{label}/{id}"), std::time::Instant::now());
     Ok(())
 }
+pub(crate) fn market_painted(app: &AppHandle, label: &str, id: &str) -> AppResult<()> {
+    let core = app.state::<Core>();
+    let mut state = core.visibility.lock().map_err(err)?;
+    let key = format!("{label}/{id}");
+    state.market_previews.remove(&key);
+    state.market_frames.insert(key, Instant::now());
+    Ok(())
+}
+
+fn handoff_market_frames(
+    app: &AppHandle,
+    label: &str,
+    started: Instant,
+    previews: impl IntoIterator<Item = (String, crate::market_frame::Preview)>,
+) -> AppResult<()> {
+    let core = app.state::<Core>();
+    let mut state = core.visibility.lock().map_err(err)?;
+    let mut pending = Vec::new();
+    for (id, preview) in previews {
+        let key = format!("{label}/{id}");
+        if !state
+            .market_frames
+            .get(&key)
+            .is_some_and(|painted| *painted >= started)
+            && !state.failed.contains_key(&key)
+        {
+            pending.push(key.clone());
+            state.market_previews.insert(key, (started, preview));
+        }
+    }
+    drop(state);
+    if !pending.is_empty() {
+        let lifetime = if label.starts_with("detail-") {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_millis(1400)
+        };
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(lifetime).await;
+            let core = app.state::<Core>();
+            let Ok(mut state) = core.visibility.lock() else {
+                return;
+            };
+            for key in pending {
+                if state
+                    .market_previews
+                    .get(&key)
+                    .is_some_and(|(opened, _)| *opened == started)
+                {
+                    state.market_previews.remove(&key);
+                }
+            }
+        });
+    }
+    Ok(())
+}
 pub fn failed(app: &AppHandle, label: &str, id: &str, error: String) -> AppResult<()> {
-    app.state::<Core>()
-        .visibility
-        .lock()
-        .map_err(err)?
-        .failed
-        .insert(format!("{label}/{id}"), error);
+    let core = app.state::<Core>();
+    let mut state = core.visibility.lock().map_err(err)?;
+    let key = format!("{label}/{id}");
+    state.market_previews.remove(&key);
+    state.failed.insert(key, error);
     Ok(())
 }
 fn wait_ready(app: &AppHandle, label: &str, id: &str) -> AppResult<()> {
@@ -1223,19 +1456,19 @@ fn wait_ready_while(
         }));
     }
 }
-fn wait_panel_shell(app: &AppHandle) -> AppResult<()> {
+fn wait_panel_shell(app: &AppHandle) -> AppResult<(Duration, Option<Instant>)> {
     let core = app.state::<Core>();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
         let ready = core
             .visibility
             .lock()
             .map_err(err)?
             .panel_view
             .as_ref()
-            .is_some_and(|view| view.ready);
-        if ready {
-            return Ok(());
+            .and_then(|view| view.ready_at);
+        if ready.is_some() {
+            return Ok((started.elapsed(), ready));
         }
         if app.get_webview_window("panel").is_none() {
             return Err("面板已关闭".into());
@@ -1243,7 +1476,7 @@ fn wait_panel_shell(app: &AppHandle) -> AppResult<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
     // 宿主页未及时报告时仍显示窗口，保留加载状态和收起入口。
-    Ok(())
+    Ok((started.elapsed(), None))
 }
 pub(crate) fn area(
     app: &AppHandle,
@@ -1253,8 +1486,7 @@ pub(crate) fn area(
         let p = app.cursor_position().map_err(err)?;
         app.monitor_from_point(p.x, p.y).map_err(err)?
     } else {
-        app.get_webview_window("panel")
-            .and_then(|w| w.current_monitor().ok().flatten())
+        open_panel_window(app).and_then(|w| w.current_monitor().ok().flatten())
     };
     monitor_area(app, monitor)
 }
@@ -1292,7 +1524,7 @@ fn dock_monitor(app: &AppHandle, settings: &Preferences) -> AppResult<tauri::Mon
 fn panel_area(app: &AppHandle) -> AppResult<WorkArea> {
     Ok(work_area(&dock_monitor(app, &read_panel_settings(app)?)?))
 }
-fn read_panel_settings(app: &AppHandle) -> AppResult<Preferences> {
+pub(crate) fn read_panel_settings(app: &AppHandle) -> AppResult<Preferences> {
     let raw = app.state::<Core>().store.preference("panel");
     let value = raw
         .map(|s| serde_json::from_str::<Preferences>(&s).map_err(err))
@@ -1304,9 +1536,12 @@ fn read_panel_settings(app: &AppHandle) -> AppResult<Preferences> {
 pub fn panel_preferences(app: &AppHandle) -> AppResult<serde_json::Value> {
     serde_json::to_value(read_panel_settings(app)?).map_err(err)
 }
-pub fn panel_metrics(app: &AppHandle) -> AppResult<serde_json::Value> {
-    if let Some(w) = app.get_webview_window("panel") {
-        let area = panel_area(app)?;
+pub(crate) fn panel_metrics(
+    app: &AppHandle,
+    settings: &Preferences,
+) -> AppResult<serde_json::Value> {
+    if let Some(w) = open_panel_window(app) {
+        let area = work_area(&dock_monitor(app, settings)?);
         let r = native::describe(&w);
         return Ok(
             serde_json::json!({"effective_ratio":r["rect"]["width"].as_f64().unwrap_or(0.)/area.width as f64,"rect":r["rect"]}),
@@ -1394,22 +1629,53 @@ fn panel_placement_area(app: &AppHandle) -> AppResult<crate::panel::PlacementAre
     })
 }
 
+struct PanelLayoutView {
+    data: serde_json::Value,
+    groups: crate::panel::Groups,
+}
+
+impl PanelLayoutView {
+    fn read(app: &AppHandle) -> AppResult<Self> {
+        let data = app.state::<Core>().store.presentation_snapshot(None)?;
+        let groups = serde_json::from_value(data["panelGroups"].clone()).map_err(err)?;
+        Ok(Self { data, groups })
+    }
+
+    fn min_width(&self) -> AppResult<f64> {
+        let packages = self.data["packages"].as_array().ok_or("组件包列表无效")?;
+        let instances = self.data["instances"].as_array().ok_or("实例列表无效")?;
+        let mut minimum = 0f64;
+        for instance in instances.iter().filter(|item| {
+            item["visible"] == true
+                && item["id"]
+                    .as_str()
+                    .is_some_and(|id| self.groups.contains(id))
+        }) {
+            let width = packages
+                .iter()
+                .find(|package| package["id"] == instance["packageId"])
+                .and_then(|package| package["minSize"]["width"].as_f64())
+                .ok_or("组件最小宽度无效")?;
+            minimum = minimum.max(width);
+        }
+        Ok(crate::panel::minimum_panel_width(minimum))
+    }
+}
+
 fn panel_min_width(app: &AppHandle) -> AppResult<f64> {
-    let minimum = active_panel_instances(app)?
-        .iter()
-        .filter_map(|i| i["id"].as_str())
-        .map(|id| dimensions(app, id).map(|(_, _, min, _)| min))
-        .collect::<AppResult<Vec<_>>>()?
-        .into_iter()
-        .fold(0f64, f64::max);
-    Ok(crate::panel::minimum_panel_width(minimum))
+    PanelLayoutView::read(app)?.min_width()
 }
 
 pub fn resize_panel_width(app: &AppHandle) -> AppResult<()> {
     if hidden(app)? {
         return Err("请先恢复组件显示".into());
     }
-    let window = app.get_webview_window("panel").ok_or("面板已关闭")?;
+    let window = open_panel_window(app).ok_or("面板已关闭")?;
+    app.state::<Core>()
+        .visibility
+        .lock()
+        .map_err(err)?
+        .clear_panel_previews();
     let area = panel_area(app)?;
     let minimum = panel_min_width(app)?;
     let result = (|| {
@@ -1433,7 +1699,12 @@ pub fn resize_panel_width(app: &AppHandle) -> AppResult<()> {
 }
 
 fn layout_panel(app: &AppHandle) -> AppResult<()> {
-    if let Some(w) = app.get_webview_window("panel") {
+    if let Some(w) = open_panel_window(app) {
+        app.state::<Core>()
+            .visibility
+            .lock()
+            .map_err(err)?
+            .clear_panel_previews();
         let a = panel_area(app)?;
         place_panel(app, &w, panel_geometry(app, a)?)?;
     }
@@ -1444,8 +1715,15 @@ fn panel_geometry(
     area: crate::desktop_geometry::WorkArea,
 ) -> AppResult<crate::desktop_geometry::PanelGeometry> {
     let settings = read_panel_settings(app)?;
-    let mut geometry =
-        crate::desktop_geometry::panel_geometry(area, settings.ratio, panel_min_width(app)?)?;
+    fit_panel_geometry(area, &settings, panel_min_width(app)?)
+}
+
+fn fit_panel_geometry(
+    area: WorkArea,
+    settings: &Preferences,
+    minimum: f64,
+) -> AppResult<crate::desktop_geometry::PanelGeometry> {
+    let mut geometry = crate::desktop_geometry::panel_geometry(area, settings.ratio, minimum)?;
     geometry.left = settings.edge.side.window_left(area, geometry.width);
     Ok(geometry)
 }
@@ -1466,13 +1744,14 @@ fn place_panel(
         .map_err(err)
 }
 pub fn dimensions(app: &AppHandle, id: &str) -> AppResult<(f64, f64, f64, f64)> {
-    let i = instance(app, id)?;
-    let snapshot = app.state::<Core>().store.snapshot()?;
+    let snapshot = app.state::<Core>().store.presentation_snapshot(Some(id))?;
+    let i = snapshot["instances"]
+        .as_array()
+        .and_then(|items| items.first())
+        .ok_or("实例不存在")?;
     let p = snapshot["packages"]
         .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["id"] == i["packageId"])
+        .and_then(|packages| packages.first())
         .ok_or("组件包不存在")?;
     let n = |v: &serde_json::Value| v.as_f64().ok_or("组件尺寸无效");
     Ok((
@@ -1486,15 +1765,40 @@ pub fn dimensions(app: &AppHandle, id: &str) -> AppResult<(f64, f64, f64, f64)> 
         n(&p["minSize"]["height"])?,
     ))
 }
-fn desktop_window(app: &AppHandle, id: &str) -> AppResult<WebviewWindow> {
-    let label = format!("float-{id}");
-    if let Some(w) = app.get_webview_window(&label) {
-        return Ok(w);
+struct DesktopPlacement {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+impl DesktopPlacement {
+    fn rect(&self) -> windows_sys::Win32::Foundation::RECT {
+        windows_sys::Win32::Foundation::RECT {
+            left: self.x,
+            top: self.y,
+            right: self.x + self.width as i32,
+            bottom: self.y + self.height as i32,
+        }
     }
+}
+
+fn windows_overlap(
+    a: windows_sys::Win32::Foundation::RECT,
+    b: windows_sys::Win32::Foundation::RECT,
+) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn desktop_placement(
+    app: &AppHandle,
+    id: &str,
+    saved: Option<&serde_json::Value>,
+) -> AppResult<DesktopPlacement> {
     let (width, height, _, _) = dimensions(app, id)?;
-    let g = app.state::<Core>().store.window_layout(&label)?;
     let a = area(app, false)?;
-    let (x, y, width, height) = if let Some(g) = g {
+    let (x, y, width, height) = if let Some(g) = saved {
         let old_scale = g["scale"]
             .as_f64()
             .filter(|s| s.is_finite() && *s > 0.)
@@ -1548,21 +1852,92 @@ fn desktop_window(app: &AppHandle, id: &str) -> AppResult<WebviewWindow> {
         let (x, y) = crate::desktop_geometry::initial_position(a, width, height, &occupied);
         (x as f64, y as f64, width as f64, height as f64)
     };
-    let w = build(
-        app,
-        &label,
-        format!("index.html?instance={id}"),
-        width / a.scale_factor,
-        height / a.scale_factor,
-    )?;
-    // 附着前先设定物理尺寸；attach 沿用已经验证的无焦点显示路径。
-    native::place(&w, x as i32, y as i32, width as u32, height as u32, false)?;
-    if let Err(e) = native::attach(&w, x as i32, y as i32) {
-        let _ = dispose(app, &label);
+    Ok(DesktopPlacement {
+        x: x as i32,
+        y: y as i32,
+        width: width as u32,
+        height: height as u32,
+        scale: a.scale_factor,
+    })
+}
+
+struct DesktopMarketPreview {
+    placement: DesktopPlacement,
+    started: Instant,
+    preview: crate::market_frame::Preview,
+}
+
+fn show_desktop_instance(app: &AppHandle, id: &str, state: &serde_json::Value) -> AppResult<()> {
+    let label = format!("float-{id}");
+    let w = match app.get_webview_window(&label) {
+        Some(w) => w,
+        None => create_desktop_window(app, id, &label, state, None)?,
+    };
+    finish_desktop_instance(app, id, &w)
+}
+
+fn finish_desktop_instance(app: &AppHandle, id: &str, w: &WebviewWindow) -> AppResult<()> {
+    if let Err(e) = wait_ready(app, w.label(), id) {
+        let _ = dispose(app, w.label());
         return Err(e);
     }
-    if instance(app, id)?["pinned"] == true {
-        native::toggle_pin(&w)?;
+    native::show(w)
+}
+
+fn create_desktop_window(
+    app: &AppHandle,
+    id: &str,
+    label: &str,
+    state: &serde_json::Value,
+    prepared: Option<DesktopMarketPreview>,
+) -> AppResult<WebviewWindow> {
+    let pinned = state["pinned"] == true;
+    let (placement, started, preview) = if let Some(prepared) = prepared {
+        (prepared.placement, prepared.started, Some(prepared.preview))
+    } else {
+        let core = app.state::<Core>();
+        let saved = core.store.window_layout(label)?;
+        let placement = desktop_placement(app, id, saved.as_ref())?;
+        let started = Instant::now();
+        let preview = if market_frame_enabled(app)
+            && state["packageId"] == crate::alert_notice::MARKET_PACKAGE
+        {
+            crate::market_frame::Preview::start(app, label, id, placement.rect(), !pinned)
+        } else {
+            None
+        };
+        (placement, started, preview)
+    };
+    let DesktopPlacement {
+        x,
+        y,
+        width,
+        height,
+        scale,
+    } = placement;
+    let w = build(
+        app,
+        label,
+        format!("surface.html?instance={id}"),
+        f64::from(width) / scale,
+        f64::from(height) / scale,
+    )?;
+    // 附着前先设定物理尺寸；attach 沿用已经验证的无焦点显示路径。
+    let attached = native::place(&w, x, y, width, height, false)
+        .and_then(|_| native::attach(&w, x, y))
+        .and_then(|_| {
+            if pinned {
+                native::toggle_pin(&w)?;
+            }
+            Ok(())
+        });
+    if let Err(e) = attached {
+        let _ = dispose(app, label);
+        return Err(e);
+    }
+    if let Some(preview) = preview {
+        preview.raise();
+        handoff_market_frames(app, label, started, [(id.to_owned(), preview)])?;
     }
     Ok(w)
 }
@@ -1573,7 +1948,7 @@ pub fn show_instance(app: &AppHandle, id: &str) -> AppResult<()> {
     let i = instance(app, id)?;
     if i["location"] == "panel" {
         let core = app.state::<Core>();
-        if app.get_webview_window("panel").is_none() || !core.store.panel_groups()?.contains(id) {
+        if open_panel_window(app).is_none() || !core.store.panel_groups()?.contains(id) {
             // 面板收起或目标不在当前组时，首次显示由面板视口负责。
             return changed(app);
         }
@@ -1583,12 +1958,7 @@ pub fn show_instance(app: &AppHandle, id: &str) -> AppResult<()> {
         core.visibility.lock().map_err(err)?.panel_target = None;
         result?;
     } else {
-        let w = desktop_window(app, id)?;
-        if let Err(e) = wait_ready(app, w.label(), id) {
-            let _ = dispose(app, w.label());
-            return Err(e);
-        }
-        native::show(&w)?;
+        show_desktop_instance(app, id, &i)?;
     }
     Ok(())
 }
@@ -1616,10 +1986,13 @@ pub(crate) fn open_notification_source(app: &AppHandle, id: &str) -> AppResult<(
     }
 }
 pub fn show_panel_on_hover(app: &AppHandle) -> AppResult<bool> {
-    let Some(edge) = app.get_webview_window("edge") else {
+    let Some(edge) = desktop_edge::handle().or_else(|| {
+        app.get_webview_window("edge")
+            .and_then(|w| native::handle(&w).ok())
+    }) else {
         return Ok(false);
     };
-    if hidden(app)? || scene_is_foreground(panel_scene()) || !edge.is_visible().map_err(err)? {
+    if hidden(app)? || scene_is_foreground(panel_scene()) || !edge_visible(edge) {
         return Ok(false);
     }
     let blocked = app
@@ -1629,7 +2002,7 @@ pub fn show_panel_on_hover(app: &AppHandle) -> AppResult<bool> {
         .map_err(err)?
         .edge_hover_block
         .is_some();
-    if blocked || app.get_webview_window("panel").is_some() || !native::hover_hits(&edge)? {
+    if blocked || open_panel_window(app).is_some() || !native::hover_hits(edge as _)? {
         return Ok(false);
     }
     show_panel(app, false)?;
@@ -1647,12 +2020,131 @@ fn set_panel_layer(window: &WebviewWindow, foreground: bool, focus: bool) -> App
     Ok(())
 }
 
+fn market_frame_enabled(app: &AppHandle) -> bool {
+    let core = app.state::<Core>();
+    core.verification.is_none()
+        && core
+            .integration
+            .as_ref()
+            .is_none_or(|config| config.market_native_frame() || !config.standalone_check())
+}
+
+fn panel_market_targets(
+    app: &AppHandle,
+    layout_view: &PanelLayoutView,
+    area: WorkArea,
+    geometry: crate::desktop_geometry::PanelGeometry,
+) -> AppResult<Vec<(String, windows_sys::Win32::Foundation::RECT)>> {
+    use windows_sys::Win32::Foundation::RECT;
+    let core = app.state::<Core>();
+    let snapshot = &layout_view.data;
+    let groups = &layout_view.groups;
+    let scroll = core
+        .visibility
+        .lock()
+        .map_err(err)?
+        .panel_scroll
+        .get(&groups.active)
+        .copied()
+        .unwrap_or_default();
+    let layouts = &snapshot["panelLayouts"];
+    let dpi = area.scale_factor;
+    let viewport_width = f64::from(geometry.width) / dpi;
+    let viewport_height = f64::from(geometry.height) / dpi;
+    let available = (viewport_width - 24.).max(0.);
+    let packages = snapshot["packages"].as_array().ok_or("组件包列表无效")?;
+    let instances = snapshot["instances"].as_array().ok_or("实例列表无效")?;
+    let mut next_y = 0f64;
+    let mut visible = Vec::new();
+    for item in instances {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        if item["visible"] != true || item["location"] != "panel" || !groups.contains(id) {
+            continue;
+        }
+        let Some(package) = packages.iter().find(|p| p["id"] == item["packageId"]) else {
+            continue;
+        };
+        let min = serde_json::from_value::<crate::widgets::Size>(package["minSize"].clone())
+            .map_err(err)?;
+        let layout = layouts
+            .get(id)
+            .and_then(|value| serde_json::from_value::<crate::panel::Layout>(value.clone()).ok())
+            .unwrap_or_else(|| crate::panel::Layout {
+                x: 0.,
+                y: next_y,
+                width: item["width"]
+                    .as_f64()
+                    .or_else(|| package["defaultSize"]["width"].as_f64())
+                    .unwrap_or(f64::from(min.width)),
+                height: item["height"]
+                    .as_f64()
+                    .or_else(|| package["defaultSize"]["height"].as_f64())
+                    .unwrap_or(f64::from(min.height)),
+            })
+            .fitted(available, &min);
+        next_y = next_y.max(layout.y + layout.height + 12.);
+        let x = 12. + layout.x - scroll.left;
+        let y = 56. + layout.y - scroll.top;
+        let (l, t, r, b) = (
+            x.max(0.),
+            y.max(44.),
+            (x + layout.width).min(viewport_width),
+            (y + layout.height).min(viewport_height),
+        );
+        if r <= l || b <= t {
+            continue;
+        }
+        visible.push((
+            id.to_owned(),
+            item["packageId"] == "local.souldesk.market"
+                && x == l
+                && y == t
+                && r - l >= 220.
+                && b - t >= 122.,
+            RECT {
+                left: geometry.left + (l * dpi).round() as i32,
+                top: geometry.top + (t * dpi).round() as i32,
+                right: geometry.left + (r * dpi).round() as i32,
+                bottom: geometry.top + (b * dpi).round() as i32,
+            },
+        ));
+    }
+    // 临时窗位于 WebView 上方，跳过被后排组件覆盖的卡片，保留面板原有层级。
+    let mut targets = Vec::new();
+    for (index, (id, eligible, rect)) in visible.iter().enumerate() {
+        if *eligible
+            && !visible[index + 1..]
+                .iter()
+                .any(|(_, _, other)| windows_overlap(*rect, *other))
+        {
+            targets.push((id.clone(), *rect));
+        }
+    }
+    targets.sort_by_key(|(_, rect)| (rect.top, rect.left));
+    Ok(targets)
+}
+
 pub fn show_panel(app: &AppHandle, focus: bool) -> AppResult<()> {
+    show_panel_with_chart_priority(app, focus, true)
+}
+
+pub(crate) fn show_panel_with_chart_priority(
+    app: &AppHandle,
+    focus: bool,
+    prioritize_chart: bool,
+) -> AppResult<()> {
     if hidden(app)? {
         return Ok(());
     }
+    let started = Instant::now();
+    let parked = panel_parked(app);
     let created = app.get_webview_window("panel").is_none();
-    let area = panel_area(app)?;
+    let settings = read_panel_settings(app)?;
+    let area = work_area(&dock_monitor(app, &settings)?);
+    let layout = PanelLayoutView::read(app)?;
+    let geometry = fit_panel_geometry(area, &settings, layout.min_width()?)?;
     let view_id = created.then(|| uuid::Uuid::new_v4().to_string());
     {
         let core = app.state::<Core>();
@@ -1660,38 +2152,128 @@ pub fn show_panel(app: &AppHandle, focus: bool) -> AppResult<()> {
         if let Some(id) = &view_id {
             v.panel_view = Some(PanelView {
                 id: id.clone(),
-                ready: false,
+                ready_at: None,
+                accepts_chart_click: prioritize_chart,
+                chart_click: None,
             });
         }
     }
-    let geometry = panel_geometry(app, area)?;
-    let w = if let Some(id) = view_id {
-        build(
+    let previews = if created && market_frame_enabled(app) {
+        match panel_market_targets(app, &layout, area, geometry) {
+            Ok(targets) => crate::market_frame::Preview::start_many(
+                app,
+                targets
+                    .into_iter()
+                    .map(|(instance, rect)| crate::market_frame::WatchTarget {
+                        label: "panel".into(),
+                        instance,
+                        rect,
+                        desktop_child: false,
+                    })
+                    .collect(),
+            ),
+            Err(reason) => {
+                let core = app.state::<Core>();
+                if core
+                    .integration
+                    .as_ref()
+                    .is_some_and(crate::integration::Config::market_native_frame)
+                {
+                    let _ = core.store.log(
+                        "market-frame",
+                        &format!(
+                            "panel: {reason}; {}×{} @{}",
+                            geometry.width, geometry.height, area.scale_factor
+                        ),
+                    );
+                }
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let creating = Instant::now();
+    let (w, chart_click) = if let Some(id) = view_id.as_deref() {
+        let built = build(
             app,
             "panel",
-            format!("index.html?panel=1&view={id}"),
+            format!("surface.html?panel=1&view={id}"),
             f64::from(geometry.width) / area.scale_factor,
             f64::from(geometry.height) / area.scale_factor,
-        )?
+        );
+        let chart_click = {
+            let core = app.state::<Core>();
+            let mut state = core.visibility.lock().map_err(err)?;
+            state
+                .panel_view
+                .as_mut()
+                .filter(|view| view.id == id)
+                .and_then(|view| {
+                    view.accepts_chart_click = false;
+                    view.chart_click.take()
+                })
+        };
+        (built?, chart_click)
     } else {
-        app.get_webview_window("panel").ok_or("面板已关闭")?
+        (app.get_webview_window("panel").ok_or("面板已关闭")?, None)
     };
+    let webview_ready = Instant::now();
+    let webview = webview_ready.duration_since(creating);
+    if parked {
+        set_panel_memory_target(app, &w, false);
+    }
     place_panel(app, &w, geometry)?;
+    for (_, view) in &previews {
+        view.raise();
+    }
     let pointer_started_inside = native::pointer_inside(&w).unwrap_or(false);
     let entering_foreground = created || !scene_is_foreground(panel_scene());
-    if created {
-        wait_panel_shell(app)?;
-        let settings = read_panel_settings(app)?;
-        if let Err(e) = native::slide_panel(&w, true, settings.slide_in_ms, settings.edge.side) {
-            app.state::<Core>().report(e);
+    // 控制器已建好。先处理原生帧收到的详情点击，再完成侧栏网页的就绪等待和滑入。
+    let detail_opened = if let Some(click) = chart_click {
+        match open_market_preview_chart(app, "panel", view_id.as_deref(), click) {
+            Ok(opened) => opened,
+            Err(error) => {
+                app.state::<Core>().report(error);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let focus = focus && !detail_opened;
+    let shell = if created {
+        wait_panel_shell(app)?
+    } else {
+        (Duration::ZERO, None)
+    };
+    let mut slide = None;
+    if created || parked {
+        let slide_started = Instant::now();
+        match native::slide_panel(
+            &w,
+            true,
+            settings.slide_in_ms,
+            settings.edge.side,
+            panel_slide_options(app, true),
+        ) {
+            Ok(timing) => slide = Some((slide_started.elapsed(), timing)),
+            Err(e) => app.state::<Core>().report(e),
         }
         native::maintain_panel_layer(&w, true, focus)?;
         set_panel_foreground(true);
+        if parked {
+            let core = app.state::<Core>();
+            core.visibility.lock().map_err(err)?.panel_parked = false;
+        }
     } else if !scene_is_foreground(panel_scene()) {
         set_panel_layer(&w, true, focus)?;
     } else {
         native::maintain_panel_layer(&w, true, focus)?;
         native::show(&w)?;
+    }
+    if !previews.is_empty() {
+        handoff_market_frames(app, "panel", started, previews)?;
     }
     if focus {
         w.set_focus().map_err(err)?;
@@ -1699,56 +2281,189 @@ pub fn show_panel(app: &AppHandle, focus: bool) -> AppResult<()> {
     if let Some(edge) = app.get_webview_window("edge") {
         native::hide(&edge)?;
     }
+    desktop_edge::hide(app, false)?;
     if entering_foreground && !panel_locked(app)? {
         watch_panel_dismissal(&w, pointer_started_inside)?;
     }
+    crate::integration::observe_panel_open(
+        app,
+        created,
+        parked,
+        webview,
+        webview_ready,
+        shell,
+        started.elapsed(),
+        detail_opened,
+        slide,
+    );
     changed(app)
 }
+
+fn panel_slide_options(app: &AppHandle, opening: bool) -> native::PanelSlideOptions {
+    use crate::integration::Config;
+    let core = app.state::<Core>();
+    let config = core.integration.as_ref();
+    native::PanelSlideOptions {
+        legacy_frames: config.is_some_and(Config::market_panel_legacy_slide),
+        force_clip: config.is_some_and(Config::market_panel_force_slide_clip),
+        geometry_baseline: config.is_some_and(Config::market_panel_slide_geometry_baseline),
+        trace: opening && config.is_some_and(Config::market_native_frame),
+    }
+}
+
 pub fn collapse(app: &AppHandle) -> AppResult<()> {
-    let Some(w) = app.get_webview_window("panel") else {
+    let Some(w) = open_panel_window(app) else {
         return Ok(());
     };
     let settings = read_panel_settings(app)?;
+    app.state::<Core>()
+        .visibility
+        .lock()
+        .map_err(err)?
+        .clear_panel_previews();
     if panel_locked(app)? {
         if !scene_is_foreground(panel_scene()) {
             return Ok(());
         }
         set_panel_layer(&w, false, false)?;
     } else {
-        if let Err(e) = native::slide_panel(&w, false, settings.slide_out_ms, settings.edge.side) {
+        if let Err(e) = native::slide_panel(
+            &w,
+            false,
+            settings.slide_out_ms,
+            settings.edge.side,
+            panel_slide_options(app, false),
+        ) {
             app.state::<Core>().report(e);
         }
-        dispose(app, "panel")?;
         set_panel_foreground(false);
+        if retain_panel_shell(app)? {
+            native::hide(&w)?;
+            set_panel_memory_target(app, &w, true);
+            let core = app.state::<Core>();
+            {
+                let mut state = core.visibility.lock().map_err(err)?;
+                state.panel_parked = true;
+                state.panel_cycle = state.panel_cycle.wrapping_add(1);
+            }
+            expire_panel_shell(app, panel_scene());
+            release_surface_sessions(app, "panel", None, true)?;
+        } else {
+            dispose(app, "panel")?;
+        }
     }
     if !hidden(app)? {
-        let edge = edge_window(app)?;
-        place_edge(
-            &edge,
-            work_area(&dock_monitor(app, &settings)?),
-            settings.edge_style,
-            settings.edge,
-        )?;
-        emit_edge(app, "edge", settings.edge_style, settings.edge)?;
-        native::show(&edge)?;
-        block_hover_until_exit(app, &edge)?;
+        let edge = show_edge(app, &settings)?;
+        block_hover_until_exit(app, edge)?;
     }
     changed(app)
 }
-fn block_hover_until_exit(app: &AppHandle, edge: &WebviewWindow) -> AppResult<()> {
-    let block = native::pointer_inside(edge)?.then(std::time::Instant::now);
+
+fn retain_panel_shell(app: &AppHandle) -> AppResult<bool> {
+    let core = app.state::<Core>();
+    let enabled = core.verification.is_none()
+        && core.integration.as_ref().is_none_or(|config| {
+            config.market_native_frame()
+                || config.panel_reuse().unwrap_or(!config.standalone_check())
+        });
+    let retain_for_test = core
+        .integration
+        .as_ref()
+        .is_some_and(|config| config.panel_reuse() == Some(true));
+    let native_warm = enabled
+        && !retain_for_test
+        && market_frame_enabled(app)
+        && (|| {
+            let settings = read_panel_settings(app).ok()?;
+            let area = work_area(&dock_monitor(app, &settings).ok()?);
+            let layout = PanelLayoutView::read(app).ok()?;
+            let geometry = fit_panel_geometry(area, &settings, layout.min_width().ok()?).ok()?;
+            panel_market_targets(app, &layout, area, geometry).ok()
+        })()
+        .is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|(id, _)| crate::market_frame::Preview::available(app, id))
+        });
+    Ok(enabled
+        && !native_warm
+        && core
+            .visibility
+            .lock()
+            .map_err(err)?
+            .panel_view
+            .as_ref()
+            .is_some_and(|view| view.ready_at.is_some()))
+}
+
+fn set_panel_memory_target(app: &AppHandle, window: &WebviewWindow, hidden: bool) {
+    use ::windows::core::Interface;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    if !app
+        .state::<Core>()
+        .integration
+        .as_ref()
+        .is_some_and(crate::integration::Config::market_panel_low_memory)
+    {
+        return;
+    }
+    // 低内存目标保留宿主页面执行，让关栏状态正常卸载组件。
+    let level = if hidden {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    let handle = app.clone();
+    if let Err(error) = window.with_webview(move |platform| {
+        let result = unsafe {
+            platform
+                .controller()
+                .CoreWebView2()
+                .and_then(|view| view.cast::<ICoreWebView2_19>())
+                .and_then(|view| view.SetMemoryUsageTargetLevel(level))
+        };
+        if let Err(error) = result {
+            handle.state::<Core>().report(err(error));
+        }
+    }) {
+        app.state::<Core>().report(err(error));
+    }
+}
+
+fn expire_panel_shell(app: &AppHandle, scene: u64) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(PANEL_RETAIN_TIME).await;
+        dispatch(&handle, move |app| {
+            if panel_scene() == scene && panel_parked(app) {
+                dispose(app, "panel")?;
+            }
+            Ok(())
+        });
+    });
+}
+fn edge_visible(raw: usize) -> bool {
+    native::owned_alive(raw)
+        && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(raw as _) } != 0
+}
+
+fn block_hover_until_exit(app: &AppHandle, edge: usize) -> AppResult<()> {
+    let block = native::pointer_inside_window(edge as _)?.then(std::time::Instant::now);
     app.state::<Core>()
         .visibility
         .lock()
         .map_err(err)?
         .edge_hover_block = block;
     if let Some(block) = block {
-        let edge = edge.clone();
+        let app = app.clone();
         tauri::async_runtime::spawn(async move {
             loop {
-                let inside = edge.is_visible().unwrap_or(false)
-                    && native::pointer_inside(&edge).unwrap_or(false);
-                let core = edge.state::<Core>();
+                let inside =
+                    edge_visible(edge) && native::pointer_inside_window(edge as _).unwrap_or(false);
+                let core = app.state::<Core>();
                 if let Ok(mut state) = core.visibility.lock() {
                     if state.edge_hover_block != Some(block) {
                         break;
@@ -1787,7 +2502,7 @@ pub fn set_panel_locked(app: &AppHandle, locked: bool) -> AppResult<()> {
     if panel_locked(app)? == locked {
         return Ok(());
     }
-    let panel = app.get_webview_window("panel");
+    let panel = open_panel_window(app);
     if !locked && panel.is_some() && !scene_is_foreground(panel_scene()) {
         show_panel(app, true)?;
     }
@@ -1802,6 +2517,58 @@ pub fn set_panel_locked(app: &AppHandle, locked: bool) -> AppResult<()> {
     }
     changed(app)
 }
+fn edge_browser_directory(app: &AppHandle) -> AppResult<std::path::PathBuf> {
+    let core = app.state::<Core>();
+    if core.integration.is_some() || core.verification.is_some() {
+        return Ok(core.store.root.join("webview").join("edge-shell"));
+    }
+    app.path().app_local_data_dir().map_err(err)
+}
+
+fn native_edge_enabled(app: &AppHandle) -> bool {
+    let core = app.state::<Core>();
+    core.verification.is_none()
+        && core
+            .integration
+            .as_ref()
+            .is_none_or(|config| !config.standalone_check() || config.market_native_entry())
+}
+
+fn edge_visual(area: WorkArea, style: EdgeStyle, position: EdgePosition) -> desktop_edge::Visual {
+    let (width, height) = edge_size(area, style);
+    desktop_edge::Visual {
+        x: position.side.window_left(area, width),
+        y: position.top(area, height),
+        width: width as i32,
+        height: height as i32,
+        style,
+        side: position.side,
+    }
+}
+
+fn show_edge(app: &AppHandle, settings: &Preferences) -> AppResult<usize> {
+    let area = work_area(&dock_monitor(app, settings)?);
+    if native_edge_enabled(app) && app.get_webview_window("edge").is_none() {
+        match desktop_edge::place(
+            app,
+            edge_visual(area, settings.edge_style, settings.edge),
+            true,
+        ) {
+            Ok(()) => return desktop_edge::handle().ok_or("原生挂件窗口未就绪".into()),
+            Err(error) => {
+                desktop_edge::hide(app, true)?;
+                app.state::<Core>()
+                    .log_error(&format!("恢复网页侧边入口：{error}"));
+            }
+        }
+    }
+    let edge = edge_window(app)?;
+    place_edge(&edge, area, settings.edge_style, settings.edge)?;
+    emit_edge(app, "edge", settings.edge_style, settings.edge)?;
+    native::show(&edge)?;
+    native::handle(&edge)
+}
+
 pub fn edge_window(app: &AppHandle) -> AppResult<WebviewWindow> {
     if let Some(w) = app.get_webview_window("edge") {
         return Ok(w);
@@ -1810,7 +2577,7 @@ pub fn edge_window(app: &AppHandle) -> AppResult<WebviewWindow> {
     let style = serde_json::json!(settings.edge_style);
     let side = serde_json::json!(settings.edge.side);
     let url = format!(
-        "index.html?edge=1&style={}&side={}",
+        "surface.html?edge=1&style={}&side={}",
         style.as_str().unwrap(),
         side.as_str().unwrap()
     );
@@ -1828,6 +2595,7 @@ pub fn edge_window(app: &AppHandle) -> AppResult<WebviewWindow> {
         .always_on_top(true)
         .visible(false)
         .focused(false)
+        .data_directory(edge_browser_directory(app)?)
         .initialization_script(host_script(app))
         .build()
         .map_err(err)?;
@@ -1888,6 +2656,14 @@ fn emit_edge(
     .map_err(err)
 }
 fn sync_edge(app: &AppHandle, settings: &Preferences) -> AppResult<()> {
+    if desktop_edge::handle().is_some() {
+        let area = work_area(&dock_monitor(app, settings)?);
+        desktop_edge::place(
+            app,
+            edge_visual(area, settings.edge_style, settings.edge),
+            false,
+        )?;
+    }
     if let Some(w) = app.get_webview_window("edge") {
         place_edge(
             &w,
@@ -1908,16 +2684,65 @@ pub fn drag_panel_edge(
     source: &WebviewWindow,
     press: native::EdgePress,
 ) -> AppResult<bool> {
-    let panel = app.get_webview_window("panel");
     // 置底时独立挂件仍可拖动，已开始滑入时则由面板上的挂件接手。
+    let panel = open_panel_window(app);
     let window = if source.label() == "edge" && !source.is_visible().map_err(err)? {
         panel.as_ref().unwrap_or(source)
     } else {
         source
     };
-    if hidden(app)? || !window.is_visible().map_err(err)? {
+    drag_edge(
+        app,
+        native::handle(window)?,
+        window.label() == "edge",
+        press,
+    )
+}
+
+pub(crate) fn native_edge_input(
+    app: &AppHandle,
+    edge: usize,
+    scene: u64,
+    press: Option<native::EdgePress>,
+    hover: bool,
+) -> AppResult<()> {
+    if desktop_edge::handle() != Some(edge)
+        || scene != panel_scene()
+        || hidden(app)?
+        || !edge_visible(edge)
+        || scene_is_foreground(scene)
+    {
+        return Ok(());
+    }
+    let opened = if hover {
+        show_panel_on_hover(app)?
+    } else {
+        if let Some(press) = press {
+            if drag_edge(app, edge, true, press)? || !native::pointer_inside_window(edge as _)? {
+                return Ok(());
+            }
+        }
+        toggle(app)?;
+        true
+    };
+    if opened {
+        app.state::<Core>()
+            .edge_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+fn drag_edge(
+    app: &AppHandle,
+    handle: usize,
+    from_edge: bool,
+    press: native::EdgePress,
+) -> AppResult<bool> {
+    if hidden(app)? || !edge_visible(handle) {
         return Ok(false);
     }
+    let panel = open_panel_window(app);
     let mut settings = read_panel_settings(app)?;
     let original = settings.edge;
     let origin = dock_monitor(app, &settings)?;
@@ -1932,7 +2757,7 @@ pub fn drag_panel_edge(
     let mut current = original;
     let mut target = &origin;
     let attempt =
-        native::drag_panel_edge(window, press, origin_area.scale_factor, |start, pointer| {
+        native::drag_panel_edge(handle, press, origin_area.scale_factor, |start, pointer| {
             let next_monitor = monitors
                 .iter()
                 .find(|monitor| {
@@ -1964,9 +2789,17 @@ pub fn drag_panel_edge(
                     }
                     emit_edge(app, "panel", settings.edge_style, next)?;
                 }
-                if window.label() == "edge" {
-                    place_edge(window, area, settings.edge_style, next)?;
-                    emit_edge(app, "edge", settings.edge_style, next)?;
+                if from_edge {
+                    if desktop_edge::handle() == Some(handle) {
+                        desktop_edge::place(
+                            app,
+                            edge_visual(area, settings.edge_style, next),
+                            false,
+                        )?;
+                    } else if let Some(web) = app.get_webview_window("edge") {
+                        place_edge(&web, area, settings.edge_style, next)?;
+                        emit_edge(app, "edge", settings.edge_style, next)?;
+                    }
                 }
             }
             Ok(())
@@ -1989,8 +2822,8 @@ pub fn drag_panel_edge(
         layout_panel(app)?;
         sync_edge(app, &read_panel_settings(app)?)?;
     }
-    if window.label() == "edge" && !matches!(&result, Ok(false)) {
-        block_hover_until_exit(app, window)?;
+    if from_edge && !matches!(&result, Ok(false)) {
+        block_hover_until_exit(app, handle)?;
     }
     result
 }
@@ -2043,7 +2876,7 @@ pub fn move_to(app: &AppHandle, id: &str, location: &str) -> AppResult<()> {
         .transpose()?;
     let core = app.state::<Core>();
     let pinned = before["pinned"] == true;
-    let panel_open = app.get_webview_window("panel").is_some();
+    let panel_open = open_panel_window(app).is_some();
     let resize_for_embed = area.is_some() && panel_open && core.store.panel_groups()?.contains(id);
     save_instance_geometry(app, id)?;
     dispose(app, &format!("float-{id}"))?;
@@ -2141,31 +2974,36 @@ pub fn pin(app: &AppHandle, id: &str) -> AppResult<()> {
 pub fn detail(app: &AppHandle, id: &str) -> AppResult<()> {
     detail_at(app, id, "quotes")
 }
+fn market_chart_key(page: &str) -> AppResult<Option<crate::alerts::MarketKey>> {
+    let Some(chart) = page.strip_prefix("market-chart:") else {
+        return Ok(None);
+    };
+    let mut fields = chart.split(':');
+    let market = fields.next().unwrap_or_default();
+    let symbol = fields.next().ok_or("行情详情缺少标的")?;
+    let price_kind = match fields.next() {
+        None | Some("last") => crate::alerts::PriceKind::Last,
+        Some("mark") => crate::alerts::PriceKind::Mark,
+        _ => return Err("行情详情价格来源无效".into()),
+    };
+    if fields.next().is_some() {
+        return Err("行情详情参数无效".into());
+    }
+    let key = crate::alerts::MarketKey {
+        market: market.into(),
+        ..crate::alerts::MarketKey::binance(symbol, price_kind)
+    };
+    key.validate()?;
+    Ok(Some(key))
+}
+
 pub fn detail_capability(page: &str) -> AppResult<Option<&'static str>> {
     match page {
         "quotes" | "rules" | "history" => Ok(None),
         "cloud-workbench" => Ok(Some(crate::cloud_workbench::CAPABILITY)),
         "binance-account" => Ok(Some(crate::binance_account::READ)),
         "pomodoro-scenes" | "pomodoro-settings" | "pomodoro-history" => Ok(Some("focus.pomodoro")),
-        page if page.starts_with("market-chart:") => {
-            let mut fields = page["market-chart:".len()..].split(':');
-            let market = fields.next().unwrap_or_default();
-            let symbol = fields.next().ok_or("行情详情缺少标的")?;
-            let price_kind = match fields.next() {
-                None | Some("last") => crate::alerts::PriceKind::Last,
-                Some("mark") => crate::alerts::PriceKind::Mark,
-                _ => return Err("行情详情价格来源无效".into()),
-            };
-            if fields.next().is_some() {
-                return Err("行情详情参数无效".into());
-            }
-            let key = crate::alerts::MarketKey {
-                market: market.into(),
-                ..crate::alerts::MarketKey::binance(symbol, price_kind)
-            };
-            key.validate()?;
-            Ok(Some("market.chart"))
-        }
+        page if market_chart_key(page)?.is_some() => Ok(Some("market.chart")),
         _ => Err("未知详情页".into()),
     }
 }
@@ -2175,6 +3013,122 @@ pub fn detail_at(app: &AppHandle, id: &str, page: &str) -> AppResult<()> {
         return Err("请先显示组件".into());
     }
     show_detail(app, id, page)
+}
+
+pub(crate) fn market_preview_chart_allowed(
+    app: &AppHandle,
+    label: &str,
+    panel_view_id: Option<&str>,
+    id: &str,
+    require_window: bool,
+) -> AppResult<bool> {
+    use rusqlite::OptionalExtension;
+    let core = app.state::<Core>();
+    if hidden(app)? {
+        return Ok(false);
+    }
+    let location = if label == "panel" {
+        let same_panel = {
+            let state = core.visibility.lock().map_err(err)?;
+            !state.panel_parked
+                && state
+                    .panel_view
+                    .as_ref()
+                    .is_some_and(|view| Some(view.id.as_str()) == panel_view_id)
+        };
+        if !same_panel
+            || (require_window && open_panel_window(app).is_none())
+            || !core.store.panel_groups()?.contains(id)
+        {
+            return Ok(false);
+        }
+        "panel"
+    } else if label.strip_prefix("float-") == Some(id)
+        && (!require_window || app.get_webview_window(label).is_some())
+    {
+        "desktop"
+    } else {
+        return Ok(false);
+    };
+    let manifest: Option<String> = core
+        .store
+        .db
+        .lock()
+        .map_err(err)?
+        .query_row(
+            "SELECT p.manifest FROM widget_instances i JOIN widget_packages p ON p.id=i.package_id
+             WHERE i.id=?1 AND i.visible=1 AND i.location=?2 AND p.id=?3",
+            rusqlite::params![id, location, crate::alert_notice::MARKET_PACKAGE],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    let Some(manifest) = manifest else {
+        return Ok(false);
+    };
+    let manifest: crate::widgets::Manifest = serde_json::from_str(&manifest).map_err(err)?;
+    Ok(manifest
+        .capabilities
+        .iter()
+        .any(|capability| capability == "market.chart"))
+}
+
+pub(crate) fn dispatch_market_preview_chart(
+    app: &AppHandle,
+    label: String,
+    panel_view_id: Option<String>,
+    instance: String,
+    key: crate::alerts::MarketKey,
+    early: Option<crate::market_frame::EarlyDetail>,
+) {
+    let click = MarketChartClick {
+        instance,
+        key,
+        early,
+    };
+    if label == "panel" {
+        let core = app.state::<Core>();
+        let state = core.visibility.lock();
+        if let Ok(mut state) = state {
+            if let Some(view) = state.panel_view.as_mut().filter(|view| {
+                view.accepts_chart_click
+                    && view.chart_click.is_none()
+                    && Some(view.id.as_str()) == panel_view_id.as_deref()
+            }) {
+                view.chart_click = Some(click);
+                return;
+            }
+        }
+    }
+    dispatch(app, move |app| {
+        open_market_preview_chart(app, &label, panel_view_id.as_deref(), click).map(|_| ())
+    });
+}
+
+fn open_market_preview_chart(
+    app: &AppHandle,
+    label: &str,
+    panel_view_id: Option<&str>,
+    click: MarketChartClick,
+) -> AppResult<bool> {
+    if !market_preview_chart_allowed(app, label, panel_view_id, &click.instance, true)? {
+        return Ok(false);
+    }
+    show_detail_with_frame(
+        app,
+        &click.instance,
+        &market_chart_page(&click.key),
+        click.early,
+    )?;
+    Ok(true)
+}
+
+fn market_chart_page(key: &crate::alerts::MarketKey) -> String {
+    let price = match key.price_kind {
+        crate::alerts::PriceKind::Last => "last",
+        crate::alerts::PriceKind::Mark => "mark",
+    };
+    format!("market-chart:{}:{}:{price}", key.market, key.symbol)
 }
 
 pub(crate) fn open_market_alert_chart(
@@ -2191,20 +3145,42 @@ pub(crate) fn open_market_alert_chart(
         return Err("找不到行情组件实例，请从组件库添加后打开 K 线".into());
     };
     let id = instance["id"].as_str().ok_or("行情组件实例无效")?;
-    let price = match key.price_kind {
-        crate::alerts::PriceKind::Last => "last",
-        crate::alerts::PriceKind::Mark => "mark",
-    };
-    show_detail(
-        app,
-        id,
-        &format!("market-chart:{}:{}:{price}", key.market, key.symbol),
-    )
+    show_detail(app, id, &market_chart_page(key))
 }
 
 fn show_detail(app: &AppHandle, id: &str, page: &str) -> AppResult<()> {
+    show_detail_with_frame(app, id, page, None)
+}
+
+fn show_detail_with_frame(
+    app: &AppHandle,
+    id: &str,
+    page: &str,
+    early: Option<crate::market_frame::EarlyDetail>,
+) -> AppResult<()> {
     let label = format!("detail-{id}");
-    let w = if let Some(w) = app.get_webview_window(&label) {
+    let existing = app.get_webview_window(&label);
+    let chart_key = market_chart_key(page)?;
+    let preview = early
+        .as_ref()
+        .map(|frame| frame.request.clone())
+        .or_else(|| {
+            chart_key.and_then(|key| {
+                crate::business::prepare_market_detail(
+                    app,
+                    id,
+                    key,
+                    existing.is_none() && market_frame_enabled(app),
+                )
+            })
+        });
+    let w = if let Some(w) = existing {
+        app.state::<Core>()
+            .visibility
+            .lock()
+            .map_err(err)?
+            .market_previews
+            .remove(&format!("{label}/{id}"));
         w
     } else {
         let query = url::form_urlencoded::Serializer::new(String::new())
@@ -2218,7 +3194,42 @@ fn show_detail(app: &AppHandle, id: &str, page: &str) -> AppResult<()> {
         } else {
             (820., 740.)
         };
-        build(app, &label, format!("index.html?{query}"), width, height)?
+        let create = || build(app, &label, format!("detail.html?{query}"), width, height);
+        if let Some(request) = preview {
+            let handle = app.clone();
+            let frame_label = label.clone();
+            let instance = id.to_owned();
+            let started = Instant::now();
+            let built = tauri::Wry::with_before_webview(
+                &label,
+                move |owner| {
+                    if let Some(frame) = crate::market_frame::Preview::start_detail(
+                        &handle,
+                        &frame_label,
+                        &instance,
+                        owner,
+                        request,
+                        early,
+                    ) {
+                        if let Err(error) = handoff_market_frames(
+                            &handle,
+                            &frame_label,
+                            started,
+                            [(instance, frame)],
+                        ) {
+                            handle.state::<Core>().report(error);
+                        }
+                    }
+                },
+                create,
+            );
+            if built.is_err() {
+                let _ = release_surface(app, &label, Some(id));
+            }
+            built?
+        } else {
+            create()?
+        }
     };
     clamp(&w)?;
     w.show().map_err(err)?;
@@ -2243,6 +3254,7 @@ pub fn hide_all(app: &AppHandle) -> AppResult<()> {
         v.hidden = true;
     }
     set_panel_foreground(false);
+    desktop_edge::hide(app, true)?;
     for label in app
         .webview_windows()
         .keys()
@@ -2254,7 +3266,86 @@ pub fn hide_all(app: &AppHandle) -> AppResult<()> {
     }
     Ok(())
 }
+
+fn preview_saved_desktop_markets(
+    app: &AppHandle,
+    desktop: &[(&str, &serde_json::Value)],
+    opening_panel: bool,
+) -> Option<std::collections::HashMap<String, DesktopMarketPreview>> {
+    use crate::alert_notice::MARKET_PACKAGE;
+    use crate::market_frame::{Preview, WatchTarget};
+    let core = app.state::<Core>();
+    if (!opening_panel && desktop.len() < 2)
+        || !desktop
+            .iter()
+            .any(|(_, state)| state["packageId"] == MARKET_PACKAGE)
+        || !market_frame_enabled(app)
+        || core
+            .integration
+            .as_ref()
+            .and_then(crate::integration::Config::market_desktop_restore_compare)
+            == Some(false)
+        || app
+            .webview_windows()
+            .keys()
+            .any(|label| label.starts_with("float-"))
+    {
+        return None;
+    }
+    // 已保存的位置可以在浏览器建窗前确定。不确定位置时交给原有桌面排布即时计算。
+    let placements = desktop
+        .iter()
+        .map(|(id, state)| {
+            let label = format!("float-{id}");
+            let saved = core.store.window_layout(&label).ok()??;
+            let placement = desktop_placement(app, id, Some(&saved)).ok()?;
+            Some((*id, *state, placement))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let targets = placements
+        .iter()
+        .filter_map(|(id, state, placement)| {
+            let rect = placement.rect();
+            (state["packageId"] == MARKET_PACKAGE
+                && !placements.iter().any(|(other, _, other_placement)| {
+                    other != id && windows_overlap(rect, other_placement.rect())
+                }))
+            .then(|| WatchTarget {
+                label: format!("float-{id}"),
+                instance: (*id).to_owned(),
+                rect,
+                desktop_child: state["pinned"] != true,
+            })
+        })
+        .collect::<Vec<_>>();
+    let started = Instant::now();
+    let mut previews = Preview::start_many(app, targets)
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    Some(
+        placements
+            .into_iter()
+            .filter_map(|(id, _, placement)| {
+                previews.remove(id).map(|preview| {
+                    (
+                        id.to_owned(),
+                        DesktopMarketPreview {
+                            placement,
+                            started,
+                            preview,
+                        },
+                    )
+                })
+            })
+            .collect(),
+    )
+}
+
 pub fn restore(app: &AppHandle) -> AppResult<()> {
+    restore_views(app, false)
+}
+
+fn restore_views(app: &AppHandle, opening_panel: bool) -> AppResult<()> {
     app.state::<Core>()
         .store
         .save_preference("hidden_all", "false")?;
@@ -2264,16 +3355,49 @@ pub fn restore(app: &AppHandle) -> AppResult<()> {
         v.hidden = false;
     }
     let mut errors = Vec::new();
-    for i in instances(app)?
+    let instances = instances(app)?;
+    let desktop = instances
         .iter()
         .filter(|i| i["visible"] == true && i["location"] == "desktop")
-    {
-        if let Err(e) = show_instance(app, i["id"].as_str().unwrap()) {
+        .filter_map(|i| i["id"].as_str().map(|id| (id, i)))
+        .collect::<Vec<_>>();
+    let mut previews =
+        preview_saved_desktop_markets(app, &desktop, opening_panel).unwrap_or_default();
+    // 快捷键同时请求侧栏时，先交付两处行情首帧。桌面浏览器建窗及错误观察留在后面。
+    let mut panel_to_raise = None;
+    if opening_panel {
+        if let Err(error) = show_panel(app, true) {
+            errors.push(error);
+        } else if desktop.iter().any(|(_, state)| state["pinned"] == true) {
+            panel_to_raise = Some(panel_scene());
+        }
+    }
+    let mut pending = Vec::new();
+    for (id, state) in desktop {
+        let result = if let Some(preview) = previews.remove(id) {
+            let label = format!("float-{id}");
+            create_desktop_window(app, id, &label, state, Some(preview))
+                .map(|window| pending.push((id, window)))
+        } else {
+            show_desktop_instance(app, id, state)
+        };
+        if let Err(e) = result {
+            errors.push(e);
+        }
+    }
+    // 已附着窗口的握手和载入错误观察可与后续窗口初始化重叠。
+    for (id, window) in pending {
+        if let Err(e) = finish_desktop_instance(app, id, &window) {
             errors.push(e);
         }
     }
     if !scene_is_foreground(panel_scene()) {
-        native::show(&edge_window(app)?)?;
+        show_edge(app, &read_panel_settings(app)?)?;
+    } else if panel_to_raise == Some(panel_scene()) {
+        // 后创建的置顶桌面组件可能遮住侧栏。只调整本次打开的面板，不重新抢焦点。
+        if let Some(panel) = open_panel_window(app) {
+            native::set_panel_layer(&panel, true, false)?;
+        }
     }
     changed(app)?;
     if errors.is_empty() {
@@ -2284,8 +3408,17 @@ pub fn restore(app: &AppHandle) -> AppResult<()> {
 }
 pub fn toggle(app: &AppHandle) -> AppResult<()> {
     if hidden(app)? {
-        restore(app)?;
-        return show_panel(app, true);
+        if app
+            .state::<Core>()
+            .integration
+            .as_ref()
+            .and_then(crate::integration::Config::market_hidden_panel_compare)
+            == Some(false)
+        {
+            restore(app)?;
+            return show_panel(app, true);
+        }
+        return restore_views(app, true);
     }
     if !scene_is_foreground(panel_scene()) {
         return show_panel(app, true);
@@ -2305,7 +3438,7 @@ pub fn toggle(app: &AppHandle) -> AppResult<()> {
 }
 
 pub fn toggle_locked_panel(app: &AppHandle) -> AppResult<()> {
-    let open = app.get_webview_window("panel").is_some();
+    let open = open_panel_window(app).is_some();
     let was_locked = panel_locked(app)?;
     let locked = !open;
     if locked != was_locked {
@@ -2313,7 +3446,7 @@ pub fn toggle_locked_panel(app: &AppHandle) -> AppResult<()> {
     }
     let result = if open { collapse(app) } else { toggle(app) };
     if let Err(error) = result {
-        if locked != was_locked && app.get_webview_window("panel").is_some() == open {
+        if locked != was_locked && open_panel_window(app).is_some() == open {
             if let Err(restore) = save_panel_lock(app, was_locked) {
                 return Err(format!("{error}；恢复面板锁定失败：{restore}"));
             }
@@ -2391,6 +3524,15 @@ pub fn repair(app: &AppHandle) -> AppResult<()> {
     if let Some(w) = app.get_webview_window("edge") {
         position_edge(app, &w)?;
     }
+    if desktop_edge::handle().is_some() {
+        let settings = read_panel_settings(app)?;
+        let area = work_area(&dock_monitor(app, &settings)?);
+        desktop_edge::place(
+            app,
+            edge_visual(area, settings.edge_style, settings.edge),
+            false,
+        )?;
+    }
     Ok(())
 }
 pub fn destroy_views(app: &AppHandle) -> AppResult<()> {
@@ -2441,7 +3583,9 @@ mod document_drop_tests {
         let view = |id: &str| {
             Some(PanelView {
                 id: id.into(),
-                ready: false,
+                ready_at: None,
+                accepts_chart_click: false,
+                chart_click: None,
             })
         };
         let mut state = Visibility {
@@ -2475,12 +3619,12 @@ mod document_drop_tests {
                 },
             )
             .unwrap();
-        assert!(!state.panel_view.as_ref().unwrap().ready);
+        assert!(state.panel_view.as_ref().unwrap().ready_at.is_none());
         assert_eq!(state.panel_scroll[&group], position);
         state
             .update_panel_view("second", PanelViewUpdate::Ready)
             .unwrap();
-        assert!(state.panel_view.unwrap().ready);
+        assert!(state.panel_view.unwrap().ready_at.is_some());
         assert!(state.ready.is_empty());
     }
 

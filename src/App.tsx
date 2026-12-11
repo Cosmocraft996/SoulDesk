@@ -1,48 +1,24 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DatabaseBackup, Eye, EyeOff, LayoutGrid, Moon, PanelRight, Plus, Power, Scan, Layers } from 'lucide-react';
 import appPackage from '../package.json' with { type: 'json' };
 import lucideLicense from '../docs/licenses/lucide-0.563.0.txt?raw';
 import { invoke } from './host';
-import { OfficialGallery, UpdateAllWidgets, type CatalogResponse } from './OfficialGallery';
+import type { CatalogResponse } from './OfficialGallery';
 import { WidgetBrowser, widgetCategory } from './WidgetBrowser';
-import { WidgetFrame } from './WidgetFrame';
-import { NetworkSettings } from './NetworkSettings';
-import { BinanceAccountSettings } from './BinanceAccountSettings';
-import { NotificationSettings } from './NotificationSettings';
 import { heldShortcutModifiers, shortcutMainKey } from './shortcut-keys.ts';
-import { PanelCanvas, type PanelScroll } from './PanelCanvas';
-import { defaultEdge, edgeStyles, EdgeStylePicker, PanelEdge, readEdgeStyle, type EdgeStyle, type EdgeVisual } from './PanelEdge';
-import { PanelGroups, MovePanelGroupDialog, ungrouped, type PanelGroupsState, type GroupChange } from './PanelGroups';
-import { WidgetSurface, type SurfaceAction } from './WidgetSurface';
 import { Icon } from './Icon';
-import { UpdateSettings, type UpdateState } from './UpdateSettings';
+import { action, appThemes, useAppTheme, useHostWindow, useInstanceRemoval, usePanelPreferences, type Package } from './HostWindow';
 import { DesktopSettingsLink, isGridTab, SettingsGroup, SettingsLayout, SettingsRow, SettingsSwitch, settingsTab, type SettingsTab } from './SettingsLayout';
-import { DesktopGridSettings } from './DesktopGridSettings';
-import type { PanelLayout } from './panel-layout';
 
-interface Package { id: string; name: string; version: string; digest?: string; capabilities?: string[]; defaultSize: { width: number; height: number }; minSize: { width: number; height: number } }
-interface Instance { id: string; packageId: string; location: 'desktop' | 'panel'; visible: boolean; pinned: boolean; width: number | null; height: number | null }
-const appThemes = [
-  { id: 'ink', name: '浮格蓝', tone: '深色' },
-  { id: 'ice-light', name: '浮格蓝', tone: '浅色' },
-  { id: 'pine', name: '松烟', tone: '深色' },
-  { id: 'oat', name: '燕麦', tone: '浅色' },
-  { id: 'iris', name: '雾紫', tone: '浅色' },
-] as const;
-type AppTheme = (typeof appThemes)[number]['id'];
-type PanelChanges = Partial<Pick<Snapshot['panel'], 'tint' | 'slideInMs' | 'slideOutMs' | 'desktopDoubleClick' | 'edgeStyle'>>;
-interface Snapshot {
-  appTheme?: AppTheme;
-  panelGroups: PanelGroupsState;
-  widgetBackdrop: boolean;
-  panelScroll?: PanelScroll; panelTarget?: string | null;
-  packages: Package[]; instances: Instance[]; autostart: boolean | null; silentStartup: boolean; hiddenAll: boolean; panelOpen: boolean; panelLocked: boolean; panelLowered?: boolean; panelShortcutEnabled?: boolean; panelGeometry?: { effective_ratio: number }; panel: { ratio: number; tint: number; slideInMs: number; slideOutMs: number; desktopDoubleClick: boolean; edge: EdgeVisual['position']; edgeStyle: EdgeStyle }; panelLayouts: Record<string, PanelLayout>; updates: UpdateState;
-  panelShortcutRegistered?: boolean;
-  diagnostics: { ticks: number; tasks: number; sessions: number; views: number; error: string | null; dataRoot: string; shortcut: string };
-}
-const action = (action: string, instance?: string) => invoke('window_action', { action, instance });
+const OfficialGallery = lazy(() => import('./OfficialGallery').then(module => ({ default: module.OfficialGallery })));
+const UpdateAllWidgets = lazy(() => import('./OfficialGallery').then(module => ({ default: module.UpdateAllWidgets })));
+const DesktopGridSettings = lazy(() => import('./DesktopGridSettings').then(module => ({ default: module.DesktopGridSettings })));
+const NotificationSettings = lazy(() => import('./NotificationSettings').then(module => ({ default: module.NotificationSettings })));
+const NetworkSettings = lazy(() => import('./NetworkSettings').then(module => ({ default: module.NetworkSettings })));
+const BinanceAccountSettings = lazy(() => import('./BinanceAccountSettings').then(module => ({ default: module.BinanceAccountSettings })));
+const UpdateSettings = lazy(() => import('./UpdateSettings').then(module => ({ default: module.UpdateSettings })));
 
 function WidgetPackageImport({ disabled, onImport, onError }: {
   disabled: boolean;
@@ -90,30 +66,15 @@ function WidgetPackageImport({ disabled, onImport, onError }: {
   </div>;
 }
 
-function RemoveInstanceDialog({ name, busy, message, onCancel, onConfirm }: { name: string; busy: boolean; message: string; onCancel: () => void; onConfirm: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => { const node = dialog.current!; node.showModal(); return () => node.close(); }, []);
-  return <dialog ref={dialog} className="remove-instance-dialog" aria-label="删除实例确认" onCancel={event => { event.preventDefault(); if (!busy) onCancel(); }}>
-    <form onSubmit={event => { event.preventDefault(); if (!busy) onConfirm(); }}>
-      <h2>删除“{name}”的此实例？</h2>
-      <p>实例配置、保存内容及自选将一并移除，无法撤销。已有价格警报和历史保留。</p>
-      {message && <p role="alert" className="error">{message}</p>}
-      <div className="actions"><button type="button" data-action="cancel-remove" autoFocus disabled={busy} onClick={onCancel}>取消</button><button type="submit" data-action="confirm-remove" className="danger" disabled={busy}>{busy ? '正在删除…' : '确认删除'}</button></div>
-    </form>
-  </dialog>;
-}
 export function App() {
   const query = new URLSearchParams(location.search);
-  const desktop = query.get('instance'), detail = query.get('detail'), trial = query.get('trial');
-  const panel = query.has('panel'), edge = query.has('edge');
-  const panelView = panel ? query.get('view') : null;
-  const [panelReady, setPanelReady] = useState(false);
-  const [data, setData] = useState<Snapshot>();
-  const appTheme = data?.appTheme ?? appThemes.find(theme => theme.id === window.__SOULDESK_APP_THEME__)?.id ?? 'ink';
-  const [message, setMessage] = useState(''), [busy, setBusy] = useState(false);
-  const [removing, setRemoving] = useState<string>();
-  const [movingGroup, setMovingGroup] = useState<string>();
-  const [dropGroup, setDropGroup] = useState<string | null>();
+  const host = useHostWindow('management');
+  const { data, refresh, message, setMessage, busy, run } = host;
+  const { requestRemove, removeDialog } = useInstanceRemoval(host);
+  const { controls: panelControls } = usePanelPreferences(data, refresh, setMessage);
+  const appTheme = useAppTheme(data);
+  const widgetBackdrop = data?.widgetBackdrop === true;
+  useLayoutEffect(() => { document.documentElement.dataset.surface = 'management'; }, []);
   const [focusedPackage, setFocusedPackage] = useState<string>();
   const [tab, setTab] = useState<SettingsTab>(() => query.has('notificationHistory') ? 'notifications' : settingsTab(query.get('tab')));
   const [notificationHistory, setNotificationHistory] = useState(() => {
@@ -122,7 +83,7 @@ export function App() {
   });
   const [localCatalog, setLocalCatalog] = useState<CatalogResponse['catalog']>(null);
   const [updatingAll, setUpdatingAll] = useState(false);
-  const browsingLocal = (tab === 'library' || tab === 'instances') && !panel && !edge && !desktop && !detail && !trial;
+  const browsingLocal = tab === 'library' || tab === 'instances';
   useEffect(() => {
     if (!browsingLocal || !isTauri()) return;
     let current = true;
@@ -139,17 +100,8 @@ export function App() {
   }, [browsingLocal]);
   const [shortcut, setShortcut] = useState<string>();
   const [shortcutModifiers, setShortcutModifiers] = useState('');
-  const [menu, setMenu] = useState(false);
-  const [resizingPanel, setResizingPanel] = useState(false);
-  const [panelDraft, setPanelDraft] = useState<PanelChanges>({});
-  const queuedPanelChanges = useRef<PanelChanges | undefined>(undefined);
-  const savingPanel = useRef(false);
-  const snapshotRequest = useRef(0);
-  const [edgeVisual, setEdgeVisual] = useState<EdgeVisual>();
-  const [effective, setEffective] = useState<number>();
-  const [detailPage, setDetailPage] = useState(query.get('page') ?? 'quotes');
   const shortcutEnabled = data?.panelShortcutEnabled ?? true;
-  const configuredShortcut = data?.diagnostics.shortcut;
+  const configuredShortcut = data?.diagnostics?.shortcut;
   const shortcutInput = shortcut ?? configuredShortcut ?? '';
   const shortcutUnavailable = shortcutEnabled && data?.panelShortcutRegistered === false;
   const canSaveShortcut = !!shortcutInput && !shortcutModifiers && (!!shortcut || shortcutUnavailable);
@@ -170,69 +122,21 @@ export function App() {
     setShortcutModifiers(key ? '' : modifiers);
     if (key) setShortcut(modifiers + '+' + key);
   };
-  const refresh = useCallback(async () => {
-    const request = ++snapshotRequest.current;
-    try {
-      const snapshot = await invoke<Snapshot>('snapshot');
-      if (request === snapshotRequest.current) setData(snapshot);
-    } catch (e) { if (request === snapshotRequest.current) setMessage(String(e)); }
-  }, []);
-  const hasPanelData = panel && !!data;
-  useLayoutEffect(() => {
-    if (!panelView || !hasPanelData) return;
-    let current = true;
-    void invoke('panel_view', { viewId: panelView, update: { event: 'ready' } }).then(() => {
-      if (current) setPanelReady(true);
-    }).catch(error => { if (current) setMessage(String(error)); });
-    return () => { current = false; };
-  }, [panelView, hasPanelData]);
-  const savePanelScroll = useCallback((group: string | null, position: PanelScroll) => {
-    if (panelView) void invoke('panel_view', { viewId: panelView, update: { event: 'scroll', group, position } })
-      .catch(error => setMessage(String(error)));
-  }, [panelView]);
-  useLayoutEffect(() => {
-    document.documentElement.dataset.surface = edge ? 'edge' : panel ? 'panel' : desktop ? 'desktop' : detail ? 'detail' : 'management';
-  }, [edge, panel, desktop, detail]);
-  useLayoutEffect(() => {
-    if (edge || detail || trial) return;
-    document.documentElement.dataset.appTheme = appTheme;
-    return () => { delete document.documentElement.dataset.appTheme; };
-  }, [appTheme, edge, detail, trial]);
   useEffect(() => {
-    if (!isTauri() || edge || trial) return;
-    void refresh();
-    const off = listen('host:changed', refresh);
-    const nav = listen<string>('host:navigate', e => {
+    if (!isTauri()) return;
+    const nav = listen<string>('host:navigate', event => {
       setFocusedPackage(undefined);
-      setTab(settingsTab(e.payload));
+      setTab(settingsTab(event.payload));
     });
     const notificationNav = listen<string>('host:notification-history', event => {
       setTab('notifications');
       setNotificationHistory({ id: event.payload });
     });
-    const geometry = listen<{ effective_ratio: number }>('host:panel-geometry', e => setEffective(e.payload.effective_ratio));
-    const timer = setInterval(refresh, 3000);
-    return () => { clearInterval(timer); for (const item of [off, nav, notificationNav, geometry]) void item.then(fn => fn()); };
-  }, [refresh, edge, trial]);
-  useEffect(() => {
-    if (!isTauri() || !detail) return;
-    const off = listen<string>('host:detail-page', e => setDetailPage(e.payload), { target: `detail-${detail}` });
-    return () => { void off.then(unlisten => unlisten()); };
-  }, [detail]);
-  useEffect(() => {
-    if (!isTauri() || !(panel || edge)) return;
-    const off = listen<EdgeVisual>('host:panel-edge', e => setEdgeVisual(e.payload));
-    return () => { void off.then(unlisten => unlisten()); };
-  }, [edge, panel]);
-  const run = async <T,>(task: () => Promise<T>, success: string | ((result: T) => string) = '') => {
-    setBusy(true); setMessage('');
-    try {
-      const result = await task();
-      setMessage(typeof success === 'function' ? success(result) : success);
-      await refresh();
-      return true;
-    } catch (e) { setMessage(`操作失败：${String(e)}`); return false; } finally { setBusy(false); }
-  };
+    return () => {
+      for (const item of [nav, notificationNav]) void item.then(unlisten => unlisten(), () => {});
+    };
+  }, []);
+  const notice = message && <p className="notice" role="status">{message}</p>;
   const importPackage = (file?: File) => run(
     async () => invoke<Package | null>('import_package', file ? await file.arrayBuffer() : undefined),
     result => result ? `已导入“${result.name}”` : '',
@@ -243,106 +147,6 @@ export function App() {
   };
   const unregister = (packageId: string) =>
     void run(() => invoke('unregister_package', { packageId }), '已卸载组件');
-  const version = (id: string) => data?.packages.find(p => p.id === data.instances.find(i => i.id === id)?.packageId)?.version;
-  const groups = data?.panelGroups ?? ungrouped;
-  const panelInstances = data?.instances.filter(i => i.visible && i.location === 'panel' && (groups.membership[i.id] ?? null) === groups.active) ?? [];
-  const changeGroup = (change: GroupChange, success = '') => run(() => invoke('manage_panel_group', { change }), success);
-  const groupName = (id: string | null) => groups.groups.find(group => group.id === id)?.name ?? '未分组';
-  const dropIntoGroup = (instance: string, group: string | null) =>
-    changeGroup({ action: 'move', instance, group }, `已移到“${groupName(group)}”`);
-  const moveGroupDialog = movingGroup && <MovePanelGroupDialog key={movingGroup} instance={movingGroup} name={data?.packages.find(p => p.id === data.instances.find(i => i.id === movingGroup)?.packageId)?.name ?? '组件'} state={groups} busy={busy} message={message.startsWith('操作失败：') ? message : ''} onChange={changeGroup} onClose={() => setMovingGroup(undefined)} />;
-  useEffect(() => { if (data?.panelGeometry) setEffective(data.panelGeometry.effective_ratio); }, [data?.panelGeometry?.effective_ratio]);
-  const widthRatio = (data?.panelOpen ? effective : undefined) ?? data?.panel.ratio ?? .4;
-  const panelLocked = data?.panelLocked ?? false;
-  const widgetBackdrop = data?.widgetBackdrop === true;
-  const resizePanel = async () => {
-    if (busy || resizingPanel) return;
-    setResizingPanel(true);
-    try { await run(() => action('resize-panel')); }
-    finally { setResizingPanel(false); }
-  };
-  const activeEdge = edgeVisual ?? {
-    style: edge ? readEdgeStyle(query.get('style')) : data?.panel.edgeStyle ?? defaultEdge.style,
-    position: edge ? { ...defaultEdge.position, side: query.get('side') === 'left' ? 'left' as const : 'right' as const } : data?.panel.edge ?? defaultEdge.position,
-  };
-  const edgeOnLeft = activeEdge.position.side === 'left';
-  const edgeSize = edgeStyles[activeEdge.style];
-  const preferences = { ...data?.panel, ...panelDraft };
-  const tint = preferences.tint ?? .5;
-  const { slideInMs: slideIn = 100, slideOutMs: slideOut = 100, desktopDoubleClick: doubleClick = true, edgeStyle = 'classic' } = preferences;
-  const updatePanel = async (change: PanelChanges) => {
-    setPanelDraft(previous => ({ ...previous, ...change }));
-    queuedPanelChanges.current = { ...queuedPanelChanges.current, ...change };
-    if (savingPanel.current) return;
-    savingPanel.current = true;
-    setMessage('');
-    try {
-      do {
-        while (queuedPanelChanges.current) {
-          const next = queuedPanelChanges.current;
-          queuedPanelChanges.current = undefined;
-          try { await invoke('set_panel', next); }
-          catch (error) { setMessage(`保存面板偏好失败：${String(error)}`); }
-        }
-        await refresh();
-      } while (queuedPanelChanges.current);
-    } finally {
-      setPanelDraft({});
-      savingPanel.current = false;
-    }
-  };
-  const panelControls = <fieldset className="panel-preferences" disabled={!data} aria-label="面板偏好">
-    <p className="panel-width-hint">面板宽度 <output>{(widthRatio * 100).toFixed(0)}%</output> · 拖动朝屏幕内的边沿调整，松开自动保存。</p>
-    <label className="panel-tint">背景遮罩 <output>{Math.round(tint * 100)}%</output><input aria-label="面板背景遮罩" type="range" min="0" max="100" value={Math.round(tint * 100)} onChange={e => void updatePanel({ tint: e.target.valueAsNumber / 100 })} /></label>
-    <div className="panel-animation-row">
-      <label>滑入 <output>{slideIn ? `${slideIn}毫秒` : '无动效'}</output><input aria-label="滑入时长" type="range" min="0" max="1000" step="10" value={slideIn} onChange={e => void updatePanel({ slideInMs: e.target.valueAsNumber })} /></label>
-      <label>滑出 <output>{slideOut ? `${slideOut}毫秒` : '无动效'}</output><input aria-label="滑出时长" type="range" min="0" max="1000" step="10" value={slideOut} onChange={e => void updatePanel({ slideOutMs: e.target.valueAsNumber })} /></label>
-    </div>
-    <label className="panel-double-click"><input type="checkbox" checked={doubleClick} onChange={e => void updatePanel({ desktopDoubleClick: e.target.checked })} />双击桌面空白处开关面板</label>
-    <EdgeStylePicker value={edgeStyle} onChange={style => void updatePanel({ edgeStyle: style })} />
-    <small>面板宽度遵守组件最小尺寸，拖动时按 Esc 可取消。</small>
-  </fieldset>;
-  const notice = message && <p className="notice" role="status">{message}</p>;
-  const requestRemove = (id: string) => { setMessage(''); setRemoving(id); };
-  const removeDialog = removing && <RemoveInstanceDialog name={data?.packages.find(p => p.id === data.instances.find(i => i.id === removing)?.packageId)?.name ?? '组件'} busy={busy} message={message} onCancel={() => setRemoving(undefined)} onConfirm={() => void run(() => action('remove', removing), '实例已删除').then(removed => { if (removed) setRemoving(undefined); })} />;
-  const controls = (id: string, inPanel: boolean): SurfaceAction[] => [
-    { label: inPanel ? '放回桌面' : '移入面板', icon: inPanel ? 'desktop' : 'panel', disabled: busy, action: () => void run(() => action(inPanel ? 'float' : 'embed', id)) },
-    ...(!inPanel ? [{ label: data?.instances.find(i => i.id === id)?.pinned ? '取消置顶' : '置顶', icon: 'pin' as const, disabled: busy, action: () => void run(() => action('pin', id)) }] : []),
-    { label: '隐藏组件', icon: 'eye', disabled: busy, action: () => void run(() => action('hide', id)) },
-    ...(inPanel ? [{ label: '移动到分组', icon: 'moveToGroup' as const, placement: 'always' as const, disabled: busy, action: () => { setMessage(''); setMovingGroup(id); } }] : []),
-    { label: '删除实例', icon: 'trash', placement: 'always', disabled: busy, action: () => requestRemove(id) },
-    ...(data?.instances.find(i => i.id === id)?.packageId === 'local.souldesk.market' ? [{ label: '自选与警报', icon: 'detail' as const, placement: 'more' as const, disabled: busy, action: () => void run(() => action('detail', id)) }] : []),
-  ];
-  const panelToggle = (expanded: boolean) => <PanelEdge visual={activeEdge} expanded={expanded} locked={panelLocked} onError={setMessage} onHover={() => void action('edge-hover').catch(e => setMessage(String(e)))} onActivate={() => void action('edge-activate').catch(e => setMessage(String(e)))} />;
-  if (edge) return <>{panelToggle(false)}{message && <span className="edge-error" role="alert" title={message}>!</span>}</>;
-  if (trial) return <WidgetFrame instance={trial} />;
-  if (detail) return <main className="detail-shell"><WidgetFrame key={version(detail)} instance={detail} page={detailPage} /></main>;
-  if (desktop) return <main className="desktop-shell" data-widget-backdrop={widgetBackdrop || undefined}>
-    <WidgetSurface instance={desktop} items={controls(desktop, false)} notice={notice} onError={setMessage} onDrag={e => { if (e.button === 0) void invoke('surface_pointer', { resize: false }).catch(e => setMessage(String(e))); }} onResize={e => { if (e.button === 0) void invoke('surface_pointer', { resize: true }).catch(e => setMessage(String(e))); }}>
-    <WidgetFrame key={version(desktop)} instance={desktop} />
-    </WidgetSurface>
-    {removeDialog}
-  </main>;
-  if (panel) return <main data-edge-side={activeEdge.position.side} data-widget-backdrop={widgetBackdrop || undefined} className={`panel-shell${resizingPanel ? ' resizing-width' : ''}`} style={{ '--panel-tint': tint, '--edge-width': `${edgeSize.width}px`, '--edge-height': `${edgeSize.height}px`, '--edge-offset': activeEdge.position.offset } as React.CSSProperties}>
-    <button className="panel-width-handle" role="separator" aria-orientation="vertical" aria-label="调整面板宽度" aria-valuemin={1} aria-valuemax={100} aria-valuenow={Math.round(widthRatio * 100)} title="拖动调整面板宽度；左右方向键微调" disabled={busy || !data} onPointerDown={e => { if (e.button === 0) { e.preventDefault(); void resizePanel(); } }} onKeyDown={e => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); if (!busy) void run(() => invoke('set_panel', { ratio: Math.max(.01, Math.min(1, widthRatio + ((e.key === 'ArrowLeft') !== edgeOnLeft ? .02 : -.02))) })); } }} />
-    {resizingPanel && <output className="panel-width-output">{(widthRatio * 100).toFixed(0)}%</output>}
-    <header className="panel-topbar">
-      {data && <PanelGroups state={groups} instances={data.instances} busy={busy} message={message.startsWith('操作失败：') ? message : ''} onChange={changeGroup} dropGroup={dropGroup} />}
-      <nav className="panel-tools" aria-label="面板操作">
-        <button className="icon-button" title="管理组件" aria-label="管理组件" onClick={() => void run(() => action('show'))}><Icon name="grid" /></button>
-        <button className="icon-button" title="面板设置" aria-label="面板设置" aria-expanded={menu} onClick={() => setMenu(!menu)}><Icon name="sliders" /></button>
-        <button className="icon-button" title={panelLocked ? '解锁面板' : '锁定面板'} aria-label="锁定面板" aria-pressed={panelLocked} disabled={busy || !data} onClick={() => void run(() => action(panelLocked ? 'unlock-panel' : 'lock-panel'))}>
-          <Icon name={panelLocked ? 'pin' : 'pinOff'} fill={panelLocked ? 'currentColor' : 'none'} />
-        </button>
-      </nav>
-    </header>
-    {!data?.panelLowered && panelToggle(true)}{removeDialog}{moveGroupDialog}
-    {menu && <aside className="panel-settings-popover">{panelControls}<button className="icon-button" title="关闭设置" aria-label="关闭设置" onClick={() => setMenu(false)}><Icon name="close" /></button></aside>}
-    {notice && <div className="panel-notice">{notice}</div>}
-    <section id="panel-group-content" className="panel-group-content" role="tabpanel" aria-label={groupName(groups.active)}>
-      {!data ? <div className="empty panel-empty" role="status">正在加载面板…</div> : panelInstances.length ? <PanelCanvas key={groups.active ?? 'ungrouped'} group={groups.active} instances={panelInstances} packages={data.packages} saved={data.panelLayouts} version={version} items={id => controls(id, true)} onError={setMessage} position={data.panelScroll} onScrollPosition={savePanelScroll} enabled={!panelView || panelReady} target={data.panelTarget} onGroupDropChange={setDropGroup} onMoveToGroup={dropIntoGroup} /> : <div className="empty panel-empty"><button className="icon-button" title="添加组件" aria-label="添加组件" onClick={() => void action('show')}><Icon name="plus" width="28" height="28" /></button><p>{groups.active ? '这个分组还没有可见组件' : '从组件库添加到面板'}<br />可用组件工具栏的“移动到分组”按钮调整归属</p></div>}
-    </section>
-  </main>;
   const catalogById = new Map(localCatalog?.widgets.map(entry => [entry.id, entry]));
   const localPackages = data?.packages.map(pkg => {
     const official = catalogById.get(pkg.id);
@@ -370,14 +174,15 @@ export function App() {
         void action('outside-panel').catch(error => setMessage(String(error)));
       }
     }}>
-    <SettingsLayout tab={tab} onNavigate={navigate} version={data?.updates.currentVersion ?? appPackage.version} connected={!!data}
+    <SettingsLayout tab={tab} onNavigate={navigate} version={data?.updates?.currentVersion ?? appPackage.version} connected={!!data}
       notice={<>
         {!isTauri() && <p className="notice">网页仅供布局预览，桌面操作需在 SoulDesk 中运行。</p>}
-        {notice}{data?.diagnostics.error && <p role="alert" className="notice error">{data.diagnostics.error}</p>}
+        {notice}{data?.diagnostics?.error && <p role="alert" className="notice error">{data.diagnostics.error}</p>}
         {shortcutUnavailable && tab !== 'shortcuts' && <div className="notice error"><span role="alert">面板快捷键 {configuredShortcut} 未能注册。</span><button onClick={() => navigate('shortcuts')}>快捷键设置</button></div>}
         {data?.hiddenAll && (tab === 'gallery' || tab === 'library' || tab === 'instances') &&
           <div className="notice">所有组件当前隐藏。请先恢复显示，再添加或显示单个组件。<button disabled={busy} onClick={() => void run(() => action('restore-all'))}>恢复组件显示</button></div>}
       </>}>
+      <Suspense fallback={<p className="muted" role="status">正在加载设置…</p>}>
       {isGridTab(tab) ? <DesktopGridSettings tab={tab} onComponents={() => navigate('library')} />
       : tab === 'gallery' ? <OfficialGallery packages={data?.packages ?? []}
         instances={data?.instances ?? []} unavailable={busy || !data} canAdd={!data?.hiddenAll}
@@ -541,8 +346,8 @@ export function App() {
       <NetworkSettings />
       <section className="settings-panel" id="local-data" tabIndex={-1}>
         <h2>本地数据与诊断</h2>
-        <p>数据目录：{data?.diagnostics.dataRoot ?? '未连接'}</p>
-        <p>{data?.diagnostics.views ?? 0} 个宿主窗口 · {data?.diagnostics.sessions ?? 0} 个组件会话。</p>
+        <p>数据目录：{data?.diagnostics?.dataRoot ?? '未连接'}</p>
+        <p>{data?.diagnostics?.views ?? 0} 个宿主窗口 · {data?.diagnostics?.sessions ?? 0} 个组件会话。</p>
         <div className="actions">
           <button disabled={busy || !data} onClick={() => void run(() => invoke('schedule_test', { notification: true, sound: false, delay: 3 }), '已安排通知测试')}>测试通知</button>
           <button disabled={busy || !data} onClick={() => void run(() => invoke('schedule_test', { notification: false, sound: true, delay: 3 }), '已安排声音测试')}>测试声音</button>
@@ -564,6 +369,7 @@ export function App() {
       {updatingAll && <UpdateAllWidgets packages={data?.packages ?? []} onCatalog={setLocalCatalog}
         onClose={() => setUpdatingAll(false)} onInstalled={refresh} />}
       {removeDialog}
+      </Suspense>
     </SettingsLayout>
   </main>;
 }

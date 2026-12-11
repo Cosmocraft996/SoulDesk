@@ -143,6 +143,23 @@ use std::{
 pub type WebviewId = u32;
 type IpcHandler = dyn Fn(Request<String>) + 'static;
 
+#[cfg(windows)]
+type BeforeWebview = Box<dyn FnOnce(isize) + Send>;
+#[cfg(windows)]
+static BEFORE_WEBVIEW: Mutex<BTreeMap<String, Option<BeforeWebview>>> = Mutex::new(BTreeMap::new());
+
+#[cfg(windows)]
+struct BeforeWebviewGuard<'a>(&'a str);
+
+#[cfg(windows)]
+impl Drop for BeforeWebviewGuard<'_> {
+  fn drop(&mut self) {
+    if let Ok(mut pending) = BEFORE_WEBVIEW.lock() {
+      pending.remove(self.0);
+    }
+  }
+}
+
 #[cfg(not(debug_assertions))]
 mod dialog;
 mod monitor;
@@ -2754,6 +2771,25 @@ impl<T: UserEvent> RuntimeHandle<T> for WryHandle<T> {
 }
 
 impl<T: UserEvent> Wry<T> {
+  /// 在目标原生窗口创建成功、开始建立浏览器控制器前，调用一次宿主首帧回调。
+  #[cfg(windows)]
+  pub fn with_before_webview<R>(
+    label: &str,
+    callback: impl FnOnce(isize) + Send + 'static,
+    create: impl FnOnce() -> R,
+  ) -> R {
+    let guard = BEFORE_WEBVIEW.lock().ok().and_then(|mut pending| {
+      if pending.contains_key(label) {
+        return None;
+      }
+      pending.insert(label.to_owned(), Some(Box::new(callback)));
+      Some(BeforeWebviewGuard(label))
+    });
+    let result = create();
+    drop(guard);
+    result
+  }
+
   fn init_with_builder(
     mut event_loop_builder: EventLoopBuilder<Message<T>>,
     #[allow(unused_variables)] args: RuntimeInitArgs,
@@ -4624,6 +4660,16 @@ fn create_window<T: UserEvent, F: Fn(RawWindow) + Send + 'static>(
   let has_children = false;
 
   if let Some(webview) = webview {
+    #[cfg(windows)]
+    {
+      let before = BEFORE_WEBVIEW
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.get_mut(&label)?.take());
+      if let Some(before) = before {
+        before(window.hwnd() as isize);
+      }
+    }
     webviews.push(create_webview(
       #[cfg(feature = "unstable")]
       WebviewKind::WindowChild,
@@ -5006,6 +5052,19 @@ You may have it installed on another user account, but it is not available for t
 
   #[cfg(windows)]
   {
+    // 设置、行情桌面和详情与侧栏共用浏览器进程，各自使用指定的浏览数据配置。
+    if web_context_key
+      .as_deref()
+      .and_then(|path| path.file_name())
+      .is_some_and(|name| name == "panel")
+    {
+      if label == "main" {
+        webview_builder = webview_builder.with_profile_name("SoulDeskSettings");
+      } else if label.starts_with("float-") || label.starts_with("detail-") {
+        webview_builder = webview_builder.with_profile_name("SoulDeskMarket");
+      }
+    }
+
     if let Some(additional_browser_args) = webview_attributes.additional_browser_args {
       webview_builder = webview_builder.with_additional_browser_args(&additional_browser_args);
     }

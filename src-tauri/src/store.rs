@@ -357,6 +357,7 @@ impl Store {
             Self::recover_market_deliveries(&db)?;
         }
         crate::market_replay::install(&db)?;
+        crate::business::install_warm_watchlist_revision(&db)?;
         // 待发送事件使用交易所校正UTC判断时效；启动时尚未校时，不能按本地墙钟提前过期。
         db.execute(
             "UPDATE test_events SET sound='unknown' WHERE sound='sending'",
@@ -425,6 +426,79 @@ impl Store {
         let events = events.query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"created":r.get::<_,u64>(1)?,"completed":r.get::<_,Option<u64>>(2)?,"notification":r.get::<_,String>(3)?,"sound":r.get::<_,String>(4)?,"viewCount":r.get::<_,Option<u64>>(5)?}))).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
         Ok(
             json!({"packages":packages,"instances":instances,"events":events,"panelGroups":panel_groups(&db)?}),
+        )
+    }
+
+    pub(crate) fn detail_snapshot(&self, instance: &str) -> AppResult<Value> {
+        let package: Option<(String, String)> = self
+            .db
+            .lock()
+            .map_err(err)?
+            .query_row(
+                "SELECT p.id,p.digest FROM widget_instances i
+                 JOIN widget_packages p ON p.id=i.package_id WHERE i.id=?1",
+                [instance],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(err)?;
+        Ok(match package {
+            Some((id, digest)) => json!({
+                "instances":[{"id":instance,"packageId":id}],
+                "packages":[{"id":id,"digest":digest}],
+            }),
+            None => json!({"instances":[],"packages":[]}),
+        })
+    }
+
+    pub(crate) fn presentation_snapshot(&self, instance: Option<&str>) -> AppResult<Value> {
+        let db = self.db.lock().map_err(err)?;
+        let mut instances = Vec::new();
+        let mut packages = serde_json::Map::new();
+        let mut layouts = serde_json::Map::new();
+        let mut query = db.prepare(
+            "SELECT i.id,i.package_id,i.width,i.height,i.location,i.visible,i.pinned,p.manifest,p.digest,s.value
+             FROM widget_instances i JOIN widget_packages p ON p.id=i.package_id
+             LEFT JOIN app_settings s ON ?1 IS NULL AND s.key='panel_layout:'||i.id
+             WHERE i.id=?1 OR (?1 IS NULL AND i.location='panel')
+             ORDER BY i.position,i.rowid",
+        ).map_err(err)?;
+        let mut rows = query.query([instance]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let id: String = row.get(0).map_err(err)?;
+            let package_id: String = row.get(1).map_err(err)?;
+            if !packages.contains_key(&package_id) {
+                let raw = row.get_ref(7).map_err(err)?.as_str().map_err(err)?;
+                let manifest: Value = serde_json::from_str(raw).map_err(err)?;
+                let digest: String = row.get(8).map_err(err)?;
+                packages.insert(package_id.clone(), json!({
+                    "id":package_id,"name":manifest["name"],"version":manifest["version"],
+                    "digest":digest,"defaultSize":manifest["defaultSize"],"minSize":manifest["minSize"],
+                }));
+            }
+            if let Some(raw) = row.get::<_, Option<String>>(9).map_err(err)? {
+                layouts.insert(
+                    id.clone(),
+                    serde_json::to_value(parse_panel_layout(&raw)?).map_err(err)?,
+                );
+            }
+            instances.push(json!({
+                "id":id,"packageId":package_id,"width":row.get::<_,Option<u32>>(2).map_err(err)?,
+                "height":row.get::<_,Option<u32>>(3).map_err(err)?,"location":row.get::<_,String>(4).map_err(err)?,
+                "visible":row.get::<_,bool>(5).map_err(err)?,"pinned":row.get::<_,bool>(6).map_err(err)?,
+            }));
+        }
+        let groups = if instance.is_none() {
+            panel_groups(&db)?
+        } else {
+            Groups::default()
+        };
+        let packages = packages
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>();
+        Ok(
+            json!({"instances":instances,"packages":packages,"panelGroups":groups,"panelLayouts":layouts}),
         )
     }
 
@@ -620,6 +694,37 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_snapshot_returns_only_its_package_digest() {
+        let root = std::env::temp_dir().join(format!("souldesk-detail-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root).unwrap();
+        let package = crate::widgets::stage_bytes(
+            &store,
+            crate::presets::find("local.fixture.surface")
+                .unwrap()
+                .unwrap()
+                .archive()
+                .unwrap(),
+        )
+        .unwrap();
+        crate::widgets::activate(&store, &package).unwrap();
+        let id = crate::widgets::create_instance(&store, "local.fixture.surface").unwrap();
+        let old = store.presentation_snapshot(Some(&id)).unwrap();
+        let new = store.detail_snapshot(&id).unwrap();
+        assert_eq!(
+            new,
+            json!({
+                "instances":[{"id":id,"packageId":old["instances"][0]["packageId"]}],
+                "packages":[{"id":old["packages"][0]["id"],"digest":old["packages"][0]["digest"]}],
+            })
+        );
+        assert!(new.to_string().len() < old.to_string().len());
+        assert_eq!(
+            store.detail_snapshot("missing").unwrap(),
+            json!({"instances":[],"packages":[]})
+        );
+    }
 
     #[test]
     fn idle_history_wal_reclaims_space_after_a_large_batch() {
@@ -1086,7 +1191,16 @@ mod tests {
         let store = Store::open(root.clone()).unwrap();
         drop(store);
         let db = Connection::open(root.join("workbench.sqlite")).unwrap();
+        // 旧安装没有预热版本表和引用新版实例列的触发器。
         db.execute_batch(r#"
+          DROP TRIGGER market_warm_instance_changed;
+          DROP TRIGGER market_warm_watchlist_added;
+          DROP TRIGGER market_warm_watchlist_removed;
+          DROP TRIGGER market_warm_watchlist_changed;
+          DROP TRIGGER market_warm_groups_added;
+          DROP TRIGGER market_warm_groups_removed;
+          DROP TRIGGER market_warm_groups_changed;
+          DROP TABLE market_warm_revision;
           ALTER TABLE widget_instances DROP COLUMN location;
           ALTER TABLE widget_instances DROP COLUMN visible;
           ALTER TABLE widget_instances DROP COLUMN pinned;
@@ -1128,6 +1242,15 @@ mod tests {
             3
         );
         let db = store.db.lock().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT revision FROM market_warm_revision WHERE id=1",
+                [],
+                |row| { row.get::<_, u64>(0) }
+            )
+            .unwrap(),
+            0
+        );
         for (table, columns) in [
             ("widget_packages", "*"),
             ("widget_versions", "*"),

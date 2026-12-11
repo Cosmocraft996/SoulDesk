@@ -1,12 +1,13 @@
 //! 币安公开历史行情。请求只接受已登记的标的身份和受限时间参数。
 use crate::{
     alerts::{parse_price, MarketKey, PriceKind},
+    market::Feed,
     market_rest::{self, Budget},
     network::NetworkConfig,
     store::{err, AppResult},
 };
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -19,10 +20,16 @@ use std::{
 };
 use tokio::sync::{mpsc, Mutex, Semaphore};
 
+mod view;
+pub(crate) use view::ViewRequest;
+
 const MAX_CANDLE_ROWS: usize = 60_000;
 const LONG_CANDLE_RESERVE: usize = 12_000;
 const CACHE_READ_WAIT: Duration = Duration::from_millis(150);
 const CACHE_WRITE_QUEUE: usize = 16;
+const REST_CLOSE_GRACE_MS: u64 = 5_000;
+const REST_CANDLE_TTL: Duration = Duration::from_secs(8);
+const REST_INTEREST_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -104,12 +111,72 @@ impl Request {
     }
 }
 
-type Sample = Arc<Mutex<Option<(Instant, Value)>>>;
+struct RestSample {
+    received_at: Instant,
+    ttl: Duration,
+    source_at_request: Option<u64>,
+    value: Value,
+}
+
+#[derive(Clone, Copy)]
+struct ClosingGap {
+    open: u64,
+    confirm_at: u64,
+}
+
+struct ViewFetch<'a> {
+    feed: &'a Feed,
+    closing_gap: Option<ClosingGap>,
+    repair: Option<ViewRepair>,
+}
+
+#[derive(Clone, Copy)]
+struct ViewRepair {
+    generation: u64,
+    revision: u64,
+    missing: (u64, u64),
+}
+
+impl RestSample {
+    fn fresh_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.received_at) < self.ttl
+    }
+
+    fn reusable(&self, gap: Option<ClosingGap>, source_now: Option<u64>) -> bool {
+        self.fresh_at(Instant::now())
+            && !gap.is_some_and(|gap| {
+                source_now.is_some_and(|now| now >= gap.confirm_at)
+                    && self.source_at_request.is_none_or(|at| at < gap.confirm_at)
+                    && !self.value["rows"].as_array().is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row["time"] == gap.open && row["closed"] == true)
+                    })
+            })
+    }
+}
+
+type Sample = Arc<Mutex<Option<RestSample>>>;
+type RestSamples = HashMap<(String, url::Url), Sample>;
+
+fn retain_recent_samples(samples: &mut RestSamples, now: Instant) {
+    samples.retain(|_, sample| {
+        // 有消费者正在请求或等待的项保留，避免为同一 URL 创建另一把去重锁。
+        Arc::strong_count(sample) > 1
+            || sample.try_lock().map_or(true, |entry| {
+                entry.as_ref().is_some_and(|value| value.fresh_at(now))
+            })
+    });
+}
+
 pub struct History {
-    samples: Mutex<HashMap<(String, url::Url), Sample>>,
+    samples: Mutex<RestSamples>,
     slots: Semaphore,
     background: Semaphore,
     disk: Arc<Disk>,
+    views: view::Views,
+    pub(crate) view_waits: view::ViewWaits,
+    isolation_origin: OnceLock<String>,
+    recovery_trace: OnceLock<()>,
 }
 impl Default for History {
     fn default() -> Self {
@@ -118,18 +185,116 @@ impl Default for History {
             slots: Semaphore::new(8),
             background: Semaphore::new(1),
             disk: Default::default(),
+            views: Default::default(),
+            view_waits: Default::default(),
+            isolation_origin: OnceLock::new(),
+            recovery_trace: OnceLock::new(),
         }
     }
 }
 
 impl History {
+    pub(crate) fn trim_expired_rest_samples(&self) {
+        if let Ok(mut samples) = self.samples.try_lock() {
+            retain_recent_samples(&mut samples, Instant::now());
+        }
+    }
+
+    pub(crate) async fn isolated_rest_cache_usage(&self) -> Value {
+        let samples = self.samples.lock().await;
+        let now = Instant::now();
+        let (mut candle_rows, mut interest_rows, mut expired_candles, mut expired_interest) =
+            (0, 0, 0, 0);
+        for entry in samples.values() {
+            let Ok(entry) = entry.try_lock() else {
+                continue;
+            };
+            let Some(sample) = entry.as_ref() else {
+                continue;
+            };
+            let rows = sample.value["rows"].as_array().map_or(0, Vec::len);
+            let expired = if sample.fresh_at(now) { 0 } else { rows };
+            if sample.ttl == REST_INTEREST_TTL {
+                interest_rows += rows;
+                expired_interest += expired;
+            } else {
+                candle_rows += rows;
+                expired_candles += expired;
+            }
+        }
+        json!({
+            "candleRows":candle_rows,"interestRows":interest_rows,
+            "expiredCandleRows":expired_candles,"expiredInterestRows":expired_interest,
+        })
+    }
+
+    pub(crate) fn enable_isolated_recovery_trace(&self) {
+        let _ = self.recovery_trace.set(());
+    }
+
+    fn trace(&self, store: &crate::store::Store, event: impl FnOnce() -> Value) {
+        if self.recovery_trace.get().is_some() {
+            let _ = store.log("market-history", &event().to_string());
+        }
+    }
+
+    pub(crate) async fn cache_usage(&self, root: &Path, checkpoint: bool) -> AppResult<CacheUsage> {
+        let database = root.join("market-cache.sqlite");
+        let wal = root.join("market-cache.sqlite-wal");
+        if cache_file_size(&database)? == 0 {
+            return Ok(CacheUsage::default());
+        }
+        let (candles, reusable_bytes, busy) = self
+            .disk
+            .task(root, move |db| {
+                let busy = if checkpoint {
+                    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                        row.get::<_, bool>(0)
+                    })?
+                } else {
+                    false
+                };
+                let candles =
+                    db.query_row("SELECT count(*) FROM candle_cache", [], |row| row.get(0))?;
+                let free: u64 = db.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+                let size: u64 = db.pragma_query_value(None, "page_size", |row| row.get(0))?;
+                Ok((candles, free * size, busy))
+            })
+            .await
+            .ok_or("无法读取或回收行情缓存，请稍后重试")?;
+        Ok(CacheUsage {
+            database_bytes: cache_file_size(&database)?,
+            journal_bytes: cache_file_size(&wal)?,
+            reusable_bytes,
+            candles,
+            busy,
+        })
+    }
+
+    pub(crate) fn set_isolation_origin(&self, origin: &str) {
+        let _ = self.isolation_origin.set(origin.to_owned());
+    }
+
     pub async fn get(
+        &self,
+        args: Request,
+        config: &NetworkConfig,
+        interest: bool,
+        store: &crate::store::Store,
+        source_now: Option<u64>,
+    ) -> AppResult<Value> {
+        self.get_with_view(args, config, interest, store, source_now, None)
+            .await
+    }
+
+    async fn get_with_view(
         &self,
         mut args: Request,
         config: &NetworkConfig,
         interest: bool,
         store: &crate::store::Store,
         source_now: Option<u64>,
+        view: Option<ViewFetch<'_>>,
     ) -> AppResult<Value> {
         args.url(interest)?;
         let now = source_now.unwrap_or_else(crate::store::now_ms);
@@ -146,6 +311,7 @@ impl History {
                 && disk_read.complete
                 && (args.start_time.is_none() || disk_has_every_candle(&disk_read.rows, &args)))
         {
+            self.trace(store, || json!({"event":"disk-hit","series":args.series(),"start":args.start_time,"end":args.end_time,"rows":disk_read.rows.len()}));
             return Ok(json!({"key":args.key,"interval":args.interval,"rows":disk_read.rows}));
         }
         let fill = !interest
@@ -167,7 +333,11 @@ impl History {
                 }
             }
         }
-        let url = args.url(interest)?;
+        let mut url = args.url(interest)?;
+        if let Some(origin) = self.isolation_origin.get() {
+            let suffix = &url[url::Position::BeforePath..];
+            url = url::Url::parse(&format!("{origin}{suffix}")).map_err(err)?;
+        }
         let key = (serde_json::to_string(config).map_err(err)?, url.clone());
         let budget = if interest {
             Budget::OpenInterest
@@ -177,13 +347,7 @@ impl History {
         let sample = {
             let mut cache = self.samples.lock().await;
             if cache.len() >= 256 && !cache.contains_key(&key) {
-                cache.retain(|_, item| {
-                    item.try_lock().map_or(true, |entry| {
-                        entry
-                            .as_ref()
-                            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60))
-                    }) || Arc::strong_count(item) > 1
-                });
+                retain_recent_samples(&mut cache, Instant::now());
             }
             if cache.len() >= 256 && !cache.contains_key(&key) {
                 return Err("BUSY: 图表请求较多，请稍后重试".into());
@@ -192,37 +356,99 @@ impl History {
         };
         let value = tokio::time::timeout(Duration::from_secs(10), async {
             let mut entry = sample.lock().await;
-            let ttl = if interest { 30 } else { 8 };
-            if let Some((_, value)) = entry
-                .as_ref()
-                .filter(|(at, _)| at.elapsed() < Duration::from_secs(ttl))
-            {
-                return Ok(value.clone());
+            let (live_feed, closing_gap, repair) = view.map_or((None, None, None), |view| {
+                (Some(view.feed), view.closing_gap, view.repair)
+            });
+            let requested_source = || live_feed.and_then(Feed::source_now).or(source_now);
+            if let Some(sample) = entry.as_ref().filter(|sample| {
+                sample.reusable(closing_gap, requested_source())
+            }) {
+                self.trace(store, || json!({"event":"memo-hit","series":args.series(),"start":args.start_time,"end":args.end_time}));
+                return Ok(sample.value.clone());
             }
-            let background = if args.background {
-                Some(self.background.acquire().await.map_err(err)?)
-            } else {
-                None
+            let mut retrying: Option<(_, _, ViewRepair)> = None;
+            let (download, source_at_request) = loop {
+                let retry = retrying.is_some();
+                let (download, source_at_request, elapsed) = {
+                    let _background = if args.background {
+                        Some(self.background.acquire().await.map_err(err)?)
+                    } else {
+                        None
+                    };
+                    let _permit = self.slots.acquire().await.map_err(err)?;
+                    if let Some((previous, previous_source, repair)) = retrying.take() {
+                        let same_connection = live_feed.is_some_and(|feed| {
+                            let same_network = feed.desired.borrow().network == *config;
+                            !feed.cancel.is_cancelled()
+                                && same_network
+                                && feed.generation.load(Ordering::Acquire) == repair.generation
+                                && feed.state.lock().is_ok_and(|state| {
+                                    state.status == "connected" && state.generation == repair.generation
+                                })
+                        });
+                        if !same_connection
+                            || !self.views.reserve_transport_retry(
+                                &args.series(),
+                                repair,
+                                interval_ms(&args.interval),
+                            )
+                        {
+                            break (previous, previous_source);
+                        }
+                    }
+                    // 排队和重试等待不属于本次行情样本。
+                    let source_at_request = requested_source();
+                    self.trace(store, || json!({"event":"rest-start","series":args.series(),"start":args.start_time,"end":args.end_time,"limit":args.limit,"sourceNow":source_at_request,"transportRetry":retry}));
+                    let sent = Instant::now();
+                    let result =
+                        market_rest::get(Some(store), config, budget, url.as_str(), 512 * 1024).await;
+                    (result, source_at_request, sent.elapsed())
+                };
+                let (Some(feed), Err(error)) = (live_feed, &download) else {
+                    break (download, source_at_request);
+                };
+                let transport_failed = error.transport_failed();
+                let limited = market_rest::rate_limited(error);
+                self.trace(store, || json!({"event":"rest-failed","series":args.series(),"start":args.start_time,"end":args.end_time,"limited":limited,"transportFailed":transport_failed,"transportRetry":retry}));
+                if transport_failed {
+                    feed.observe_history_transport(config, false);
+                }
+                let Some(repair) = repair.filter(|_| {
+                    !retry && transport_failed && elapsed <= Duration::from_secs(1)
+                }) else {
+                    break (download, source_at_request);
+                };
+                // 保留同一序列的去重锁，将 HTTP 并发额度还给其他序列。
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                retrying = Some((download, source_at_request, repair));
             };
-            let permit = self.slots.acquire().await.map_err(err)?;
-            let bytes =
-                market_rest::get(Some(store), config, budget, url.as_str(), 512 * 1024).await?;
-            drop(permit);
-            drop(background);
             let mut value = parse(
                 &args,
                 interest,
-                serde_json::from_slice(&bytes).map_err(err)?,
+                serde_json::from_slice(&download?).map_err(err)?,
             )?;
+            if let Some(feed) = live_feed {
+                feed.observe_history_transport(config, true);
+            }
             if !interest {
                 self.remember_rest(
                     &store.root,
                     &args,
                     value["rows"].as_array_mut().unwrap(),
-                    source_now,
+                    source_at_request,
                 );
             }
-            *entry = Some((Instant::now(), value.clone()));
+            self.trace(store, || {
+                let rows = value["rows"].as_array().map_or(&[][..], Vec::as_slice);
+                let tail = rows.iter().rev().take(2).map(|row| json!([row["time"], row["closed"]])).collect::<Vec<_>>();
+                json!({"event":"rest-end","series":args.series(),"start":args.start_time,"end":args.end_time,"rows":rows.len(),"tail":tail})
+            });
+            *entry = Some(RestSample {
+                received_at: Instant::now(),
+                ttl: if interest { REST_INTEREST_TTL } else { REST_CANDLE_TTL },
+                source_at_request,
+                value: value.clone(),
+            });
             Ok(value)
         })
         .await
@@ -302,7 +528,7 @@ impl History {
                 root,
                 args,
                 rows,
-                cutoff.saturating_sub(5_000),
+                cutoff.saturating_sub(REST_CLOSE_GRACE_MS),
             ));
         }
     }
@@ -328,6 +554,24 @@ impl History {
         request.validate()?;
         let _ = live.cache.set((root.to_path_buf(), self.disk.clone()));
         live.poll(owner, request, generation, connected)
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CacheUsage {
+    database_bytes: u64,
+    pub(crate) journal_bytes: u64,
+    reusable_bytes: u64,
+    pub(crate) candles: u64,
+    busy: bool,
+}
+
+fn cache_file_size(path: &Path) -> AppResult<u64> {
+    match std::fs::metadata(path) {
+        Ok(file) => Ok(file.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(err(error)),
     }
 }
 
@@ -379,7 +623,7 @@ impl CacheWrite {
 }
 
 fn mark_rest_candles(rows: &mut [Value], sampled_at: Option<u64>) {
-    let cutoff = sampled_at.map_or(0, |time| time.saturating_sub(5_000));
+    let cutoff = sampled_at.map_or(0, |time| time.saturating_sub(REST_CLOSE_GRACE_MS));
     for index in 0..rows.len() {
         let close = rows[index]["closeTime"].as_u64().unwrap();
         let next = rows.get(index + 1).and_then(|row| row["time"].as_u64());
@@ -457,21 +701,32 @@ impl Disk {
         } = job;
         self.task(&root, move |db| {
             let tx = db.transaction()?;
-            for row in rows {
-                tx.execute("INSERT INTO candle_cache(series,time,row) VALUES(?1,?2,?3)
-                    ON CONFLICT(series,time) DO UPDATE SET row=excluded.row",
-                    params![series, row["time"].as_u64(), row.to_string()])?;
+            let mut rows_changed = false;
+            {
+                let mut write = tx.prepare_cached(
+                    "INSERT INTO candle_cache(series,time,row) VALUES(?1,?2,?3)
+                     ON CONFLICT(series,time) DO UPDATE SET row=excluded.row
+                     WHERE candle_cache.row<>excluded.row",
+                )?;
+                for row in rows {
+                    rows_changed |= write.execute(params![series, row["time"].as_u64(), row.to_string()])? != 0;
+                }
             }
             if let Some((mut lo, mut hi)) = coverage {
-                let (a,b): (Option<u64>,Option<u64>) = tx.query_row(
-                    "SELECT min(lo),max(hi) FROM candle_coverage WHERE series=?1 AND lo<=?2 AND hi>=?3",
-                    params![series, hi.saturating_add(1), lo.saturating_sub(1)], |row| Ok((row.get(0)?,row.get(1)?)))?;
-                lo = lo.min(a.unwrap_or(lo));
-                hi = hi.max(b.unwrap_or(hi));
-                tx.execute("DELETE FROM candle_coverage WHERE series=?1 AND lo>=?2 AND hi<=?3", params![series,lo,hi])?;
-                tx.execute("INSERT INTO candle_coverage VALUES(?1,?2,?3)", params![series,lo,hi])?;
+                let (count, a, b): (u64, Option<u64>, Option<u64>) = tx.query_row(
+                    "SELECT count(*),min(lo),max(hi) FROM candle_coverage WHERE series=?1 AND lo<=?2 AND hi>=?3",
+                    params![series, hi.saturating_add(1), lo.saturating_sub(1)],
+                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+                if count != 1 || !a.zip(b).is_some_and(|(start, end)| start <= lo && end >= hi) {
+                    lo = lo.min(a.unwrap_or(lo));
+                    hi = hi.max(b.unwrap_or(hi));
+                    tx.execute("DELETE FROM candle_coverage WHERE series=?1 AND lo>=?2 AND hi<=?3", params![series,lo,hi])?;
+                    tx.execute("INSERT INTO candle_coverage VALUES(?1,?2,?3)", params![series,lo,hi])?;
+                }
             }
-            trim_candle_cache(&tx)?;
+            if rows_changed {
+                trim_candle_cache(&tx)?;
+            }
             tx.commit()
         }).await.is_some()
     }
@@ -604,7 +859,7 @@ impl LiveRequest {
 
 struct Lease {
     stream: String,
-    expires: Instant,
+    expires: Option<Instant>,
     key: MarketKey,
     interval: String,
 }
@@ -618,15 +873,19 @@ struct LiveRow {
 #[derive(Default)]
 struct LiveState {
     leases: HashMap<String, Lease>,
+    warm: HashMap<String, Lease>,
     rows: HashMap<String, Vec<LiveRow>>,
 }
 
 impl LiveState {
     fn prune(&mut self) {
         let now = Instant::now();
-        self.leases.retain(|_, lease| lease.expires > now);
-        self.rows
-            .retain(|stream, _| self.leases.values().any(|lease| lease.stream == *stream));
+        self.leases
+            .retain(|_, lease| lease.expires.is_some_and(|at| at > now));
+        self.rows.retain(|stream, _| {
+            self.warm.contains_key(stream)
+                || self.leases.values().any(|lease| lease.stream == *stream)
+        });
     }
 }
 
@@ -634,9 +893,55 @@ impl LiveState {
 pub struct ChartStreams {
     state: StdMutex<LiveState>,
     cache: OnceLock<(PathBuf, Arc<Disk>)>,
+    pub(crate) updates: view::CandleUpdates,
 }
 
 impl ChartStreams {
+    pub(crate) fn set_warm<'a>(
+        &self,
+        requests: impl Iterator<Item = &'a ViewRequest>,
+    ) -> AppResult<()> {
+        let mut state = self.state.lock().map_err(err)?;
+        state.warm = requests
+            .map(|request| {
+                let stream = format!(
+                    "{}@kline_{}",
+                    request.key.symbol.to_lowercase(),
+                    request.interval
+                );
+                (
+                    stream.clone(),
+                    Lease {
+                        stream,
+                        expires: None,
+                        key: request.key.clone(),
+                        interval: request.interval.clone(),
+                    },
+                )
+            })
+            .collect();
+        state.prune();
+        Ok(())
+    }
+
+    fn warm_snapshot(&self, stream: &str, generation: u64, connected: bool) -> AppResult<Value> {
+        let state = self.state.lock().map_err(err)?;
+        Ok(live_snapshot(&state, stream, generation, connected))
+    }
+
+    pub(crate) fn retain_owners(&self, active: impl Fn(&str) -> bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.leases.retain(|owner, _| {
+                active(
+                    owner
+                        .split_once('#')
+                        .map_or(owner.as_str(), |(token, _)| token),
+                )
+            });
+            state.prune();
+        }
+    }
+
     fn poll(
         &self,
         owner: &str,
@@ -665,23 +970,12 @@ impl ChartStreams {
             owner.into(),
             Lease {
                 stream: stream.clone(),
-                expires: Instant::now() + Duration::from_secs(12),
+                expires: Some(Instant::now() + Duration::from_secs(12)),
                 key: request.key,
                 interval: request.interval,
             },
         );
-        let rows: Vec<_> = state
-            .rows
-            .get(&stream)
-            .into_iter()
-            .flatten()
-            .filter(|row| connected && row.generation == generation)
-            .collect();
-        let event_time = rows.iter().map(|row| row.event_time).max();
-        let rows = rows.iter().map(|row| &row.row).collect::<Vec<_>>();
-        Ok(
-            json!({"generation":generation,"connected":connected,"eventTime":event_time,"rows":rows}),
-        )
+        Ok(live_snapshot(&state, &stream, generation, connected))
     }
 
     pub fn streams(&self, keys: &std::collections::HashSet<MarketKey>) -> BTreeSet<String> {
@@ -692,16 +986,13 @@ impl ChartStreams {
         state
             .leases
             .values()
+            .chain(state.warm.values())
             .filter(|lease| keys.contains(&lease.key))
             .map(|lease| lease.stream.clone())
             .collect()
     }
 
-    pub fn record(&self, frame: &Value, generation: u64, source_now: u64) {
-        let Some(stream) = frame["stream"].as_str() else {
-            return;
-        };
-        let data = &frame["data"];
+    pub(crate) fn record_data(&self, stream: &str, data: &Value, generation: u64, source_now: u64) {
         let Some(event_time) = data["E"].as_u64().filter(|time| {
             *time <= source_now.saturating_add(5_000) && source_now.saturating_sub(*time) < 60_000
         }) else {
@@ -710,11 +1001,13 @@ impl ChartStreams {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let Some(lease) = state
-            .leases
-            .values()
-            .find(|lease| lease.stream == stream && lease.expires > Instant::now())
-        else {
+        let now = Instant::now();
+        let Some(lease) = state.warm.get(stream).or_else(|| {
+            state
+                .leases
+                .values()
+                .find(|lease| lease.stream == stream && lease.expires.is_some_and(|at| at > now))
+        }) else {
             return;
         };
         let series = series_id(&lease.key, &lease.interval);
@@ -729,45 +1022,63 @@ impl ChartStreams {
         }
         let rows = state.rows.entry(stream.into()).or_default();
         rows.retain(|row| row.generation == generation);
-        let mut finalize = row["closed"] == true;
-        match rows.binary_search_by_key(&time, |entry| entry.row["time"].as_u64().unwrap()) {
+        let closed = row["closed"] == true;
+        let position =
+            rows.binary_search_by_key(&time, |entry| entry.row["time"].as_u64().unwrap());
+        let (changed, finalize) = match position {
             Ok(index) => {
-                let entry = &mut rows[index];
+                let entry = &rows[index];
                 let already_closed = entry.row["closed"] == true;
-                if event_time < entry.event_time || (already_closed && !finalize) {
+                if event_time < entry.event_time || (already_closed && !closed) {
                     return;
                 }
-                finalize &= !already_closed;
-                *entry = LiveRow {
-                    event_time,
-                    generation,
-                    row: row.clone(),
-                };
+                (entry.row != row, closed && !already_closed)
             }
-            Err(index) => rows.insert(
-                index,
-                LiveRow {
-                    event_time,
-                    generation,
-                    row: row.clone(),
-                },
-            ),
+            Err(_) => (true, closed),
+        };
+        let persist = self
+            .cache
+            .get()
+            .filter(|_| finalize)
+            .map(|(root, disk)| (root, disk, row.clone()));
+        let updated = LiveRow {
+            event_time,
+            generation,
+            row,
+        };
+        match position {
+            Ok(index) => rows[index] = updated,
+            Err(index) => rows.insert(index, updated),
         }
         if rows.len() > 4 {
             rows.remove(0);
         }
         drop(state);
-        if finalize {
-            if let Some((root, disk)) = self.cache.get() {
-                disk.enqueue(CacheWrite {
-                    root: root.clone(),
-                    series,
-                    rows: vec![row],
-                    coverage: None,
-                });
-            }
+        if changed {
+            self.updates.publish(&series, finalize);
+        }
+        if let Some((root, disk, row)) = persist {
+            disk.enqueue(CacheWrite {
+                root: root.clone(),
+                series,
+                rows: vec![row],
+                coverage: None,
+            });
         }
     }
+}
+
+fn live_snapshot(state: &LiveState, stream: &str, generation: u64, connected: bool) -> Value {
+    let rows: Vec<_> = state
+        .rows
+        .get(stream)
+        .into_iter()
+        .flatten()
+        .filter(|row| connected && row.generation == generation)
+        .collect();
+    let event_time = rows.iter().map(|row| row.event_time).max();
+    let rows: Vec<_> = rows.iter().map(|row| &row.row).collect();
+    json!({"generation":generation,"connected":connected,"eventTime":event_time,"rows":rows})
 }
 
 fn stream_row(data: &Value, key: &MarketKey, interval: &str) -> AppResult<Value> {
@@ -786,12 +1097,8 @@ fn stream_row(data: &Value, key: &MarketKey, interval: &str) -> AppResult<Value>
     let closed = k["x"]
         .as_bool()
         .ok_or("PROTOCOL_CHANGED: K 线收盘标志无效")?;
-    let open = decimal(&k["o"], false)?;
-    let high = decimal(&k["h"], false)?;
-    let low = decimal(&k["l"], false)?;
-    let close = decimal(&k["c"], false)?;
-    let volume = decimal(&k["v"], true)?;
-    check_ohlc(open, high, low, close)?;
+    let [open, high, low, close] = ohlc([&k["o"], &k["h"], &k["l"], &k["c"]])?;
+    let volume = nonnegative_decimal(&k["v"])?;
     Ok(
         json!({"time":time, "closeTime":close_time, "open":open, "high":high, "low":low, "close":close,
         "volume":volume, "closed":closed}),
@@ -816,10 +1123,9 @@ fn interval_ms(interval: &str) -> u64 {
     count.parse::<u64>().unwrap_or(1) * minutes * 60_000
 }
 
-fn decimal(field: &Value, zero_ok: bool) -> AppResult<&str> {
+fn nonnegative_decimal(field: &Value) -> AppResult<&str> {
     let text = field.as_str().ok_or("PROTOCOL_CHANGED: 历史数值缺失")?;
-    if zero_ok
-        && text.len() <= 64
+    if text.len() <= 64
         && text.split('.').count() <= 2
         && text
             .split('.')
@@ -831,13 +1137,16 @@ fn decimal(field: &Value, zero_ok: bool) -> AppResult<&str> {
     Ok(text)
 }
 
-fn check_ohlc(open: &str, high: &str, low: &str, close: &str) -> AppResult<()> {
-    let open = parse_price(open)?;
-    let close = parse_price(close)?;
-    if parse_price(high)? < open.max(close) || parse_price(low)? > open.min(close) {
+fn ohlc(fields: [&Value; 4]) -> AppResult<[&str; 4]> {
+    let [open, high, low, close] =
+        fields.map(|value| value.as_str().ok_or("PROTOCOL_CHANGED: 历史数值缺失"));
+    let text = [open?, high?, low?, close?];
+    let [open, high, low, close] = text.map(parse_price);
+    let [open, high, low, close] = [open?, high?, low?, close?];
+    if high < open.max(close) || low > open.min(close) {
         return Err("PROTOCOL_CHANGED: K线高低价无效".into());
     }
-    Ok(())
+    Ok(text)
 }
 
 fn parse(args: &Request, interest: bool, response: Value) -> AppResult<Value> {
@@ -860,22 +1169,18 @@ fn parse(args: &Request, interest: bool, response: Value) -> AppResult<Value> {
             if row["symbol"] != args.key.symbol {
                 return Err("WRONG_MARKET: 未平仓量标的身份不匹配".into());
             }
-            points.push(json!({"time":time,"value":decimal(&row["sumOpenInterest"],true)?}));
+            points.push(json!({"time":time,"value":nonnegative_decimal(&row["sumOpenInterest"])?}));
         } else {
-            let open = decimal(&row[1], false)?;
-            let high = decimal(&row[2], false)?;
-            let low = decimal(&row[3], false)?;
-            let close = decimal(&row[4], false)?;
+            let [open, high, low, close] = ohlc([&row[1], &row[2], &row[3], &row[4]])?;
             let close_time = row[6]
                 .as_u64()
                 .filter(|close| *close >= time)
                 .ok_or("PROTOCOL_CHANGED: K线收盘时间无效")?;
             let volume = if args.key.price_kind == PriceKind::Last {
-                Some(decimal(&row[5], true)?)
+                Some(nonnegative_decimal(&row[5])?)
             } else {
                 None
             };
-            check_ohlc(open, high, low, close)?;
             points.push(json!({"time":time,"closeTime":close_time,"open":open,"high":high,"low":low,"close":close,"volume":volume}));
         }
     }
@@ -885,6 +1190,51 @@ fn parse(args: &Request, interest: bool, response: Value) -> AppResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_candle_stream_remains_registered_without_a_view_lease() {
+        let charts = ChartStreams::default();
+        let key = MarketKey::binance("BTCUSDT", PriceKind::Last);
+        let keys = std::collections::HashSet::from([key.clone()]);
+        let trend = ViewRequest {
+            key: key.clone(),
+            interval: "5m".into(),
+            limit: 50,
+            known_revision: None,
+            tail_updates: false,
+        };
+        charts.set_warm(std::iter::once(&trend)).unwrap();
+        charts
+            .poll(
+                "view",
+                LiveRequest {
+                    key,
+                    interval: "1m".into(),
+                    release: false,
+                },
+                0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            charts.streams(&keys),
+            BTreeSet::from(["btcusdt@kline_1m".into(), "btcusdt@kline_5m".into()]),
+        );
+        charts
+            .state
+            .lock()
+            .unwrap()
+            .leases
+            .get_mut("view")
+            .unwrap()
+            .expires = Some(Instant::now());
+        assert_eq!(
+            charts.streams(&keys),
+            BTreeSet::from(["btcusdt@kline_5m".into()])
+        );
+        charts.set_warm(std::iter::empty()).unwrap();
+        assert!(charts.streams(&keys).is_empty());
+    }
 
     fn request(key: MarketKey) -> Request {
         Request {
@@ -918,6 +1268,66 @@ mod tests {
         let mut with_successor = vec![row, json!({"time":120_000,"closeTime":179_999})];
         mark_rest_candles(&mut with_successor, None);
         assert_eq!(with_successor[0]["closed"], true);
+    }
+
+    #[test]
+    fn provisional_memo_yields_one_real_request_once_the_latest_close_is_confirmable() {
+        let gap = Some(ClosingGap {
+            open: 60_000,
+            confirm_at: 125_000,
+        });
+        let ttl = Duration::from_secs(8);
+        let mut sample = RestSample {
+            received_at: Instant::now(),
+            ttl,
+            source_at_request: Some(122_000),
+            value: json!({"rows":[{"time":60_000,"closed":false}]}),
+        };
+        assert!(sample.reusable(gap, Some(124_999)));
+        assert!(!sample.reusable(gap, Some(125_000)));
+        assert!(sample.reusable(None, Some(125_000)));
+        sample.value = json!({"rows":[]});
+        assert!(!sample.reusable(gap, Some(125_000)));
+        sample.source_at_request = Some(125_000);
+        assert!(sample.reusable(gap, Some(126_000)));
+        sample.source_at_request = Some(122_000);
+        sample.value = json!({"rows":[{"time":60_000,"closed":true}]});
+        assert!(sample.reusable(gap, Some(125_000)));
+    }
+
+    #[test]
+    fn rest_samples_expire_at_their_own_deadline_and_preserve_inflight_slots() {
+        let now = Instant::now();
+        let key = |name: &str| {
+            (
+                "direct".into(),
+                url::Url::parse(&format!("https://fapi.binance.com/{name}")).unwrap(),
+            )
+        };
+        let sample = |age, ttl| {
+            Arc::new(Mutex::new(Some(RestSample {
+                received_at: now - age,
+                ttl,
+                source_at_request: None,
+                value: json!({"rows":[]}),
+            })))
+        };
+        let in_flight = Arc::new(Mutex::new(None));
+        let mut samples = RestSamples::from([
+            (key("candle"), sample(REST_CANDLE_TTL, REST_CANDLE_TTL)),
+            (key("interest"), sample(REST_CANDLE_TTL, REST_INTEREST_TTL)),
+            (key("loading"), in_flight.clone()),
+        ]);
+        retain_recent_samples(&mut samples, now);
+        assert!(!samples.contains_key(&key("candle")));
+        assert!(samples.contains_key(&key("interest")));
+        assert!(Arc::ptr_eq(
+            samples.get(&key("loading")).unwrap(),
+            &in_flight
+        ));
+        drop(in_flight);
+        retain_recent_samples(&mut samples, now + REST_INTEREST_TTL);
+        assert!(samples.is_empty());
     }
 
     #[test]
@@ -1034,6 +1444,68 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_rows_leave_disk_unchanged_and_checkpoint_preserves_candles() {
+        let root = test_dir();
+        let history = History::default();
+        let empty = history.cache_usage(&root, true).await.unwrap();
+        assert_eq!(empty.database_bytes, 0);
+        assert!(!root.join("market-cache.sqlite").exists());
+
+        let job = |close, coverage| CacheWrite {
+            root: root.clone(),
+            series: "spot:BTCUSDT:5m".to_owned(),
+            rows: vec![
+                json!({"time":300_000,"close":"100"}),
+                json!({"time":600_000,"close":close}),
+            ],
+            coverage: Some(coverage),
+        };
+        let changes = || {
+            history.disk.task(&root, |db| {
+                db.query_row("SELECT total_changes()", [], |row| row.get::<_, u64>(0))
+            })
+        };
+        assert!(history.disk.write(job("200", (300_000, 899_999))).await);
+        let initial = history.cache_usage(&root, false).await.unwrap();
+        let initial_changes = changes().await.unwrap();
+        assert_eq!(initial.candles, 2);
+        assert!(initial.journal_bytes > 0);
+
+        assert!(history.disk.write(job("200", (600_000, 899_999))).await);
+        assert_eq!(changes().await.unwrap(), initial_changes);
+        assert_eq!(
+            history
+                .cache_usage(&root, false)
+                .await
+                .unwrap()
+                .journal_bytes,
+            initial.journal_bytes
+        );
+
+        assert!(history.disk.write(job("201", (600_000, 899_999))).await);
+        assert_eq!(changes().await.unwrap(), initial_changes + 1);
+        let checked = history.cache_usage(&root, true).await.unwrap();
+        assert!(!checked.busy);
+        assert_eq!(checked.journal_bytes, 0);
+        assert_eq!(checked.candles, 2);
+        let corrected = history
+            .disk
+            .task(&root, |db| {
+                db.query_row(
+                    "SELECT row FROM candle_cache WHERE time=600000",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&corrected).unwrap()["close"],
+            "201"
+        );
     }
 
     #[tokio::test]
@@ -1223,12 +1695,12 @@ mod tests {
 
         let mut frame = json!({"stream":"btcusdt@kline_5m","data":{"e":"kline","E":300001,"s":"BTCUSDT",
             "k":{"t":100,"T":299999,"s":"ETHUSDT","i":"5m","o":"10","c":"11","h":"12","l":"9","v":"15","x":true}}});
-        stream.record(&frame, 3, 300001);
+        stream.record_data(frame["stream"].as_str().unwrap(), &frame["data"], 3, 300001);
         assert_eq!(call("window-b", false, 3)["rows"], json!([]));
         frame["data"]["k"]["s"] = json!("BTCUSDT");
-        stream.record(&frame, 3, 300001);
+        stream.record_data(frame["stream"].as_str().unwrap(), &frame["data"], 3, 300001);
         frame["data"]["k"]["x"] = json!(false);
-        stream.record(&frame, 3, 300001);
+        stream.record_data(frame["stream"].as_str().unwrap(), &frame["data"], 3, 300001);
         assert_eq!(call("window-b", false, 3)["rows"][0]["closed"], true);
         assert_eq!(call("window-b", false, 4)["rows"], json!([]));
         call("window-b", true, 4);

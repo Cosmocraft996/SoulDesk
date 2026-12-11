@@ -10,6 +10,59 @@ interface MonitorGap {
 interface Connection { status: string; error: string | null; generation: number; subscriptions: number; received: number; interruptions: number; queueOverflows: number }
 type Markets = Record<'spot' | 'usd_m', Connection>;
 interface Data { config: Network; markets: Markets; separateAlertWorker: boolean; alertMarkets: Markets | null; monitorGaps: MonitorGap[] }
+interface CacheUsage {
+  candles: { databaseBytes: number; journalBytes: number; reusableBytes: number; candles: number; busy: boolean };
+  browserBytes: number | null;
+}
+const byteNumber = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
+function storageSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  return bytes < 1048576 ? `${byteNumber.format(bytes / 1024)} KiB` : `${byteNumber.format(bytes / 1048576)} MiB`;
+}
+
+function MarketCacheSettings() {
+  const [usage, setUsage] = useState<CacheUsage>();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ text: string; error: boolean }>();
+  useEffect(() => {
+    let alive = true;
+    void invoke<CacheUsage>('business_settings', { action: 'cache-usage' })
+      .then(value => { if (alive) setUsage(value); })
+      .catch(error => { if (alive) setMessage({ text: String(error), error: true }); });
+    return () => { alive = false; };
+  }, []);
+
+  const refresh = async (checkpoint: boolean) => {
+    setBusy(true);
+    setMessage(undefined);
+    try {
+      const next = await invoke<CacheUsage>('business_settings', { action: checkpoint ? 'checkpoint-cache' : 'cache-usage' });
+      setUsage(next);
+      if (checkpoint) setMessage(next.candles.busy
+        ? { text: '行情缓存正在使用，稍后可再回收。', error: true }
+        : { text: '已回收可截断的写入日志，保留原有 K 线。', error: false });
+    } catch (error) {
+      setMessage({ text: String(error), error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <section className="settings-panel" id="market-cache" tabIndex={-1}>
+    <h2>行情缓存</h2>
+    {usage && <>
+      <p>K 线数据库 {storageSize(usage.candles.databaseBytes)} · {usage.candles.candles.toLocaleString('zh-CN')} 根已收盘 K 线</p>
+      <p>数据库可复用空间 {storageSize(usage.candles.reusableBytes)} · 写入日志 {storageSize(usage.candles.journalBytes)}</p>
+      <p>桌面行情与详情的浏览器目录 {usage.browserBytes === null ? '暂无法读取' : storageSize(usage.browserBytes)}</p>
+    </>}
+    {!usage && !message && <p role="status">正在读取缓存用量</p>}
+    <div className="actions">
+      <button type="button" disabled={busy} onClick={() => void refresh(false)}>刷新用量</button>
+      <button type="button" disabled={busy || !usage?.candles.journalBytes} onClick={() => void refresh(true)}>回收写入日志</button>
+    </div>
+    {message && <p role={message.error ? 'alert' : 'status'}>{message.text}</p>}
+  </section>;
+}
 const gapDate = (time: number | null) => time === null ? '起点无法确认' : new Date(time).toLocaleString();
 function gapText(gap: MonitorGap) {
   const { market, priceKind, symbol } = gap.key;
@@ -35,7 +88,7 @@ export function NetworkSettings() {
   useEffect(() => { let alive = true; void refresh().then(v => { if (alive) setConfig(v.config); }).catch(e => { if (alive) setMessage(String(e)); }); const timer = setInterval(() => void refresh().catch(e => { if (alive) setMessage(String(e)); }), 3000); return () => { alive = false; clearInterval(timer); }; }, []);
   const run = async (action: 'set' | 'reconnect') => { setBusy(true); setMessage(''); try { await invoke('business_settings', { action, config }); setMessage(action === 'set' ? '网络设置已保存，正在重新连接行情。' : '已安排受控重连'); await refresh(); } catch (e) { setMessage(`操作失败：${String(e)}`); } finally { setBusy(false); } };
   const gaps = data?.monitorGaps ?? [];
-  return <section className="settings-panel" id="market-network" tabIndex={-1}>
+  return <><section className="settings-panel" id="market-network" tabIndex={-1}>
     <h2>公开行情网络</h2>
     <p>公开行情请求与实时行情流共用连接设置。系统模式支持静态代理。</p>
     <form onSubmit={event => { event.preventDefault(); void run('set'); }}>
@@ -67,5 +120,5 @@ export function NetworkSettings() {
         <ul>{gaps.map(gap => <li key={`${gap.key.market}/${gap.key.symbol}/${gap.key.priceKind}/${gap.toUtcMs}`}>{gapText(gap)}</li>)}</ul>
       </details>
     </>}
-  </section>;
+  </section><MarketCacheSettings /></>;
 }

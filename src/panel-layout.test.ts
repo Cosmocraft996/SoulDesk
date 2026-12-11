@@ -1,7 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { changeLayout, fitLayout, initialLayouts, type SnapMatch } from './panel-layout.ts';
+import { changeLayout, fitLayout, initialLayouts, initialPanelCards, type SnapMatch } from './panel-layout.ts';
 const min = { width: 180, height: 100 };
+
+test('面板首批组件按恢复后的滚动位置与视口余量选取', () => {
+  const layouts = {
+    top: { x: 0, y: 0, width: 250, height: 150 },
+    near: { x: 0, y: 424, width: 250, height: 150 },
+    visible: { x: 21, y: 650, width: 250, height: 150 },
+    right: { x: 800, y: 650, width: 250, height: 150 },
+    below: { x: 0, y: 1300, width: 250, height: 150 },
+  };
+  const viewport = { x: 20, y: 600, width: 420, height: 340 };
+  assert.deepEqual(initialPanelCards(layouts, viewport), ['near', 'visible']);
+  assert.deepEqual(initialPanelCards(layouts, { ...viewport, height: 0 }), []);
+});
 
 test('吸附反馈标识双方实际参与的边，脱离和原地点击清空反馈', () => {
   const start = { x: 20, y: 20, width: 200, height: 180 };

@@ -59,8 +59,10 @@ test('挂件原生拖动仅授予展开和收起的面板窗口', () => {
 });
 test('组件本地表单可触发提交事件，同时保持CSP禁止表单导航', () => {
   const frame = readFileSync(new URL('../src/WidgetFrame.tsx', import.meta.url), 'utf8');
+  const detail = readFileSync(new URL('../src/mount-detail.ts', import.meta.url), 'utf8');
   assert.ok(framePermissions().sandbox.split(' ').includes('allow-forms'));
   assert.match(frame, /sandbox=\{permissions\.sandbox\}/);
+  assert.match(detail, /setAttribute\('sandbox', permissions\.sandbox\)/);
   assert.match(readFileSync(new URL('src/widgets.rs', root), 'utf8'), /form-action 'none'/);
 });
 
@@ -109,7 +111,7 @@ test('AI直聘仅向三种本机壳授予固定桥接，BOSS和真实详情页�
   assert.deepEqual([...cap.permissions].sort(),['core:event:default','allow-job-open-session','allow-job-close-session','allow-job-widget-request','allow-job-surface-failed'].sort());
   const build=readFileSync(new URL('build.rs',root),'utf8');
   for(const command of ['job_open_session','job_close_session','job_widget_request','job_surface_failed'])assert.ok(build.includes(`"${command}"`));
-  const frame=readFileSync(new URL('../src/WidgetFrame.tsx',import.meta.url),'utf8');
+  const frame=readFileSync(new URL('../src/widget-frame-session.ts',import.meta.url),'utf8');
   assert.match(frame,/jobShell \? `job_\$\{name\}`/);
   assert.match(readFileSync(new URL('../src/main.tsx',import.meta.url),'utf8'),/jobPanel \? <WidgetFrame instance=\{jobPanel\} page="job-panel" jobShell/);
   assert.doesNotMatch(readFileSync(new URL('src/job_webviews.rs',root),'utf8'),/initialization_script/);

@@ -4,7 +4,7 @@ import { invoke } from './host';
 import { panelGroupDropAt, scrollGroupTabs } from './PanelGroups';
 import { WidgetFrame } from './WidgetFrame';
 import { WidgetSurface, type SurfaceAction } from './WidgetSurface';
-import { changeLayout, initialLayouts, type PanelLayout, type PanelWidget, type PanelPackage, type SnapEdge, type SnapMatch } from './panel-layout';
+import { changeLayout, initialLayouts, initialPanelCards, panelLoadMargin, panelPadding, type PanelLayout, type PanelWidget, type PanelPackage, type SnapEdge, type SnapMatch } from './panel-layout';
 
 export interface PanelScroll { left: number; top: number }
 
@@ -46,6 +46,7 @@ export function PanelCanvas({ group, instances, packages, saved, version, items,
   const available = measuredWidth ?? 400;
   const [loaded, setLoaded] = useState(() => new Set<string>());
   const lastScroll = useRef<PanelScroll | undefined>(undefined);
+  const seededViewport = useRef(false);
   const [draft, setDraft] = useState<Record<string, PanelLayout>>({});
   const [active, setActive] = useState<string>();
   const [saving, setSaving] = useState<string>();
@@ -57,7 +58,7 @@ export function PanelCanvas({ group, instances, packages, saved, version, items,
     const node = viewport.current;
     if (!node) return;
     const measure = () => {
-      setMeasuredWidth(Math.max(0, node.clientWidth - 24));
+      setMeasuredWidth(Math.max(0, node.clientWidth - panelPadding * 2));
       setViewportHeight(node.clientHeight);
     };
     const observer = new ResizeObserver(measure);
@@ -72,6 +73,15 @@ export function PanelCanvas({ group, instances, packages, saved, version, items,
     node.scrollTop = position?.top ?? 0;
     lastScroll.current = { left: node.scrollLeft, top: node.scrollTop };
   }, [measuredWidth, position]);
+  useLayoutEffect(() => {
+    const node = viewport.current;
+    if (seededViewport.current || !enabled || !node || !lastScroll.current || !node.clientWidth || !node.clientHeight) return;
+    seededViewport.current = true;
+    const visible = initialPanelCards(layouts, {
+      x: node.scrollLeft, y: node.scrollTop, width: node.clientWidth, height: node.clientHeight,
+    });
+    if (visible.length) setLoaded(current => new Set([...current, ...visible]));
+  }, [enabled, layouts, viewportHeight]);
   useEffect(() => {
     const node = viewport.current;
     if (!enabled || !node || measuredWidth === undefined) return;
@@ -85,7 +95,7 @@ export function PanelCanvas({ group, instances, packages, saved, version, items,
         }
       }
       if (visible.length) setLoaded(current => new Set([...current, ...visible]));
-    }, { root: node, rootMargin: '180px' });
+    }, { root: node, rootMargin: `${panelLoadMargin}px` });
     for (const card of node.querySelectorAll<HTMLElement>('[data-panel-instance]')) {
       observer.observe(card);
     }

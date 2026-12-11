@@ -1,6 +1,7 @@
 //! 正式应用与隔离探针共用的 Windows 桌面适配。材质来源及许可见 docs/09、docs/licenses/。
 use crate::store::err;
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 use tauri::WebviewWindow;
 fn attachment_valid(
     alive: bool,
@@ -266,6 +267,39 @@ pub fn attach(w: &WebviewWindow, x: i32, y: i32) -> Result<(), String> {
     place(w, x, y, size.width, size.height, true)?;
     check_attachment(w, false)
 }
+pub(crate) fn place_market_frame(h: HWND, rect: RECT, desktop_child: bool) -> Result<(), String> {
+    let mut point = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    if desktop_child {
+        let parent = desktop()?;
+        bind_child(h, parent)?;
+        if unsafe { ScreenToClient(parent, &mut point) } == 0 {
+            return Err(winerr("转换行情首帧桌面坐标失败"));
+        }
+    }
+    let order = if desktop_child {
+        HWND_TOP
+    } else {
+        HWND_TOPMOST
+    };
+    if unsafe {
+        SetWindowPos(
+            h,
+            order,
+            point.x,
+            point.y,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    } == 0
+    {
+        return Err(winerr("显示行情首帧失败"));
+    }
+    Ok(())
+}
 pub fn place(
     w: &WebviewWindow,
     x: i32,
@@ -357,7 +391,7 @@ pub fn pointer_inside(w: &WebviewWindow) -> Result<bool, String> {
     pointer_inside_window(handle(w)? as HWND)
 }
 
-fn pointer_inside_window(window: HWND) -> Result<bool, String> {
+pub(crate) fn pointer_inside_window(window: HWND) -> Result<bool, String> {
     let mut point = POINT::default();
     let mut rect = RECT::default();
     unsafe {
@@ -384,11 +418,10 @@ pub(crate) fn panel_presence(raw: usize) -> Result<(bool, bool), String> {
     Ok((pointer_inside_window(panel)?, active == panel))
 }
 
-pub fn hover_hits(w: &WebviewWindow) -> Result<bool, String> {
+pub(crate) fn hover_hits(h: HWND) -> Result<bool, String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
     };
-    let h = handle(w)? as HWND;
     let mut point = POINT::default();
     unsafe {
         if IsWindowVisible(h) == 0
@@ -405,68 +438,321 @@ pub fn hover_hits(w: &WebviewWindow) -> Result<bool, String> {
     }
 }
 
-/// 在协调工作线程逐帧移动真实窗口，按停靠边缘裁剪，避免滑到相邻显示器。
-/// 不使用要求窗口所属线程同步执行的 AnimateWindow，也不改变窗口焦点。
-pub fn slide_panel(
-    w: &WebviewWindow,
-    showing: bool,
-    duration: u32,
-    side: crate::desktop_geometry::EdgeSide,
-) -> Result<(), String> {
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PanelSlideTiming {
+    pub(crate) frames: u32,
+    pub(crate) start_utc_ms: u64,
+    clip_needed_by_display: bool,
+    clipped_frames: u32,
+    clip_max_us: u128,
+    move_max_us: u128,
+    sleep_max_us: u128,
+    restore_us: u128,
+    geometry_baseline: bool,
+    first_move_us: u128,
+    position_api_max_us: u128,
+    final_geometry_reused: bool,
+}
+
+fn slide_overhang(rect: RECT, side: crate::desktop_geometry::EdgeSide) -> RECT {
+    let width = rect.right.saturating_sub(rect.left).max(1);
+    let (left, right) = match side {
+        crate::desktop_geometry::EdgeSide::Left => (rect.left.saturating_sub(width), rect.left),
+        crate::desktop_geometry::EdgeSide::Right => (rect.right, rect.right.saturating_add(width)),
+    };
+    RECT {
+        left,
+        right,
+        ..rect
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn slide_overhang_covers_only_the_outward_path() {
     use crate::desktop_geometry::EdgeSide;
-    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
-    if duration == 0 {
-        return if showing { show(w) } else { hide(w) };
-    }
-    let h = handle(w)? as HWND;
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(h, &mut rect) } == 0 {
-        return Err(winerr("读取滑动面板位置失败"));
-    }
-    let width = (rect.right - rect.left).max(1) as u32;
-    let height = (rect.bottom - rect.top).max(1) as u32;
-    let result = (|| {
-        let start = std::time::Instant::now();
-        loop {
-            let progress =
-                (start.elapsed().as_secs_f64() * 1000.0 / duration.min(1000) as f64).min(1.0);
-            let eased = 1.0 - (1.0 - progress).powi(3);
-            let offset = (width as f64 * if showing { 1.0 - eased } else { eased }).round() as i32;
-            let (clip_left, clip_right, x) = match side {
-                EdgeSide::Left => (offset, width as i32, rect.left - offset),
-                EdgeSide::Right => (0, width as i32 - offset, rect.left + offset),
-            };
-            let region = unsafe { CreateRectRgn(clip_left, 0, clip_right, height as i32) };
+    let rect = RECT {
+        left: -400,
+        top: -96,
+        right: 0,
+        bottom: 800,
+    };
+    let edges = |r: RECT| (r.left, r.top, r.right, r.bottom);
+    assert_eq!(
+        edges(slide_overhang(rect, EdgeSide::Left)),
+        (-800, -96, -400, 800)
+    );
+    assert_eq!(
+        edges(slide_overhang(rect, EdgeSide::Right)),
+        (0, -96, 400, 800)
+    );
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PanelSlideOptions {
+    pub(crate) legacy_frames: bool,
+    pub(crate) force_clip: bool,
+    pub(crate) geometry_baseline: bool,
+    pub(crate) trace: bool,
+}
+
+struct PanelSlideAnimation {
+    window: WebviewWindow,
+    raw: usize,
+    rect: RECT,
+    side: crate::desktop_geometry::EdgeSide,
+    showing: bool,
+    clip: bool,
+    has_clip: bool,
+    started: Instant,
+    duration: Duration,
+    options: PanelSlideOptions,
+    previous_offset: Option<i32>,
+    timing: PanelSlideTiming,
+}
+
+fn slide_offset(width: i32, elapsed: Duration, duration: Duration, showing: bool) -> i32 {
+    let progress = (elapsed.as_secs_f64() / duration.as_secs_f64()).min(1.0);
+    let eased = 1.0 - (1.0 - progress).powi(3);
+    let fraction = if showing { 1.0 - eased } else { eased };
+    (f64::from(width) * fraction).round() as i32
+}
+
+#[cfg(test)]
+#[test]
+fn late_slide_frame_goes_directly_to_its_final_offset() {
+    let duration = Duration::from_millis(100);
+    let late = Duration::from_millis(337);
+    assert_eq!(slide_offset(400, Duration::ZERO, duration, true), 400);
+    assert_eq!(
+        slide_offset(400, Duration::from_millis(50), duration, true),
+        50
+    );
+    assert_eq!(slide_offset(400, late, duration, true), 0);
+    assert_eq!(slide_offset(400, late, duration, false), 400);
+}
+
+impl PanelSlideAnimation {
+    fn advance(&mut self, now: Instant) -> Result<bool, String> {
+        use crate::desktop_geometry::EdgeSide;
+        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+
+        let h = self.raw as HWND;
+        let rect = self.rect;
+        let width = (rect.right - rect.left).max(1);
+        let height = (rect.bottom - rect.top).max(1);
+        let elapsed = now.saturating_duration_since(self.started);
+        let offset = slide_offset(width, elapsed, self.duration, self.showing);
+        let done = elapsed >= self.duration;
+        if !self.options.legacy_frames && self.previous_offset == Some(offset) {
+            return Ok(done);
+        }
+
+        let (clip_left, clip_right, x) = match self.side {
+            EdgeSide::Left => (offset, width, rect.left - offset),
+            EdgeSide::Right => (0, width - offset, rect.left + offset),
+        };
+        if self.clip {
+            let clip_start = self.options.trace.then(Instant::now);
+            let region = unsafe { CreateRectRgn(clip_left, 0, clip_right, height) };
             if region.is_null() {
                 return Err(winerr("创建面板滑动裁剪失败"));
             }
             if unsafe { SetWindowRgn(h, region, 1) } == 0 {
-                unsafe {
-                    DeleteObject(region);
-                }
+                unsafe { DeleteObject(region) };
                 return Err(winerr("设置面板滑动裁剪失败"));
             }
-            // 成功后区域由系统拥有。
-            place_docked(w, x, rect.top, width, height, showing)?;
-            if progress >= 1.0 {
-                break;
+            self.has_clip = true;
+            self.timing.clipped_frames += 1;
+            if let Some(start) = clip_start {
+                self.timing.clip_max_us = self.timing.clip_max_us.max(start.elapsed().as_micros());
             }
-            std::thread::sleep(std::time::Duration::from_millis(8));
         }
-        Ok(())
-    })();
-    if !showing {
-        hide(w)?;
+        let move_start = self.options.trace.then(Instant::now);
+        // 同尺寸的动画帧无需强制重算边框。跨屏时仍按实际矩形纠正位置和尺寸。
+        if self.options.legacy_frames {
+            place_docked(
+                &self.window,
+                x,
+                rect.top,
+                width as u32,
+                height as u32,
+                self.showing,
+            )?;
+        } else {
+            let baseline = self.options.geometry_baseline;
+            let show = self.showing && (baseline || self.previous_offset.is_none());
+            let flags = SWP_NOACTIVATE | SWP_NOZORDER | if show { SWP_SHOWWINDOW } else { 0 };
+            let frame_flags = if baseline {
+                flags
+            } else {
+                flags | SWP_NOSIZE | SWP_NOSENDCHANGING
+            };
+            let mut longest_us = 0;
+            let mut place = |flags| unsafe {
+                let start = self.options.trace.then(Instant::now);
+                if SetWindowPos(h, std::ptr::null_mut(), x, rect.top, width, height, flags) == 0 {
+                    Err(winerr("移动面板滑动窗口失败"))
+                } else {
+                    if let Some(start) = start {
+                        longest_us = longest_us.max(start.elapsed().as_micros());
+                    }
+                    Ok(())
+                }
+            };
+            place(frame_flags)?;
+            let wanted = RECT {
+                left: x,
+                top: rect.top,
+                right: x + width,
+                bottom: rect.top + height,
+            };
+            if !slide_at_rect(h, wanted)? {
+                place(flags)?;
+            }
+            self.timing.position_api_max_us = self.timing.position_api_max_us.max(longest_us);
+        }
+        if let Some(start) = move_start {
+            let elapsed = start.elapsed().as_micros();
+            if self.previous_offset.is_none() {
+                self.timing.first_move_us = elapsed;
+            }
+            self.timing.move_max_us = self.timing.move_max_us.max(elapsed);
+        }
+        self.previous_offset = Some(offset);
+        self.timing.frames += 1;
+        Ok(done)
     }
-    let restored = place_docked(w, rect.left, rect.top, width, height, showing);
-    unsafe {
-        SetWindowRgn(h, std::ptr::null_mut(), 1);
+
+    fn restore(mut self, result: Result<(), String>) -> Result<PanelSlideTiming, String> {
+        use windows_sys::Win32::Graphics::Gdi::SetWindowRgn;
+        let begin = self.options.trace.then(Instant::now);
+        let rect = self.rect;
+        let h = self.raw as HWND;
+        // 无裁剪的滑入若已到达停靠位，末帧就是可用的最终窗口。
+        if self.showing
+            && !self.options.geometry_baseline
+            && !self.options.legacy_frames
+            && !self.has_clip
+            && result.is_ok()
+            && unsafe { IsWindowVisible(h) } != 0
+            && slide_at_rect(h, rect)?
+        {
+            self.timing.final_geometry_reused = true;
+            if let Some(start) = begin {
+                self.timing.restore_us = start.elapsed().as_micros();
+            }
+            return Ok(self.timing);
+        }
+        if !self.showing {
+            hide(&self.window)?;
+        }
+        let placed = place_docked(
+            &self.window,
+            rect.left,
+            rect.top,
+            (rect.right - rect.left).max(1) as u32,
+            (rect.bottom - rect.top).max(1) as u32,
+            self.showing,
+        );
+        let reset_clip = if self.has_clip
+            && unsafe { SetWindowRgn(self.raw as HWND, std::ptr::null_mut(), 1) } == 0
+        {
+            Err(winerr("恢复面板裁剪失败"))
+        } else {
+            Ok(())
+        };
+        if self.showing {
+            show(&self.window)?;
+        }
+        if let Some(start) = begin {
+            self.timing.restore_us = start.elapsed().as_micros();
+        }
+        placed?;
+        reset_clip?;
+        result.map(|()| self.timing)
     }
-    if showing {
-        show(w)?;
+}
+
+fn slide_at_rect(h: HWND, wanted: RECT) -> Result<bool, String> {
+    let mut actual = RECT::default();
+    if unsafe { GetWindowRect(h, &mut actual) } == 0 {
+        return Err(winerr("读取滑动面板位置失败"));
     }
-    restored?;
-    result
+    Ok((actual.left, actual.top, actual.right, actual.bottom)
+        == (wanted.left, wanted.top, wanted.right, wanted.bottom))
+}
+
+/// 在协调线程按停靠边滑动窗口，停止时核对最后一次实际几何。
+pub(crate) fn slide_panel(
+    w: &WebviewWindow,
+    showing: bool,
+    duration: u32,
+    side: crate::desktop_geometry::EdgeSide,
+    options: PanelSlideOptions,
+) -> Result<PanelSlideTiming, String> {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+    let timing = PanelSlideTiming {
+        start_utc_ms: if options.trace {
+            crate::store::now_ms()
+        } else {
+            0
+        },
+        geometry_baseline: options.geometry_baseline,
+        ..Default::default()
+    };
+    if duration == 0 {
+        if showing {
+            show(w)?;
+        } else {
+            hide(w)?;
+        }
+        return Ok(timing);
+    }
+    let raw = handle(w)?;
+    let h = raw as HWND;
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(h, &mut rect) } == 0 {
+        return Err(winerr("读取滑动面板位置失败"));
+    }
+    // 只检查可能露出停靠边的部分。侧边任务栏及相邻显示器也属于可见区域。
+    let overhang = slide_overhang(rect, side);
+    let clip_needed_by_display =
+        !unsafe { MonitorFromRect(&overhang, MONITOR_DEFAULTTONULL) }.is_null();
+    let mut animation = PanelSlideAnimation {
+        window: w.clone(),
+        raw,
+        rect,
+        side,
+        showing,
+        clip: options.legacy_frames || options.force_clip || clip_needed_by_display,
+        has_clip: false,
+        started: Instant::now(),
+        duration: Duration::from_millis(u64::from(duration.min(1000))),
+        options,
+        previous_offset: None,
+        timing: PanelSlideTiming {
+            clip_needed_by_display,
+            ..timing
+        },
+    };
+    let result = loop {
+        match animation.advance(Instant::now()) {
+            Ok(false) => {
+                let sleep_start = options.trace.then(Instant::now);
+                std::thread::sleep(Duration::from_millis(8));
+                if let Some(start) = sleep_start {
+                    animation.timing.sleep_max_us = animation
+                        .timing
+                        .sleep_max_us
+                        .max(start.elapsed().as_micros());
+                }
+            }
+            result => break result.map(|_| ()),
+        }
+    };
+    animation.restore(result)
 }
 pub fn check_attachment(w: &WebviewWindow, pinned: bool) -> Result<(), String> {
     let h = handle(w)? as HWND;
@@ -1130,13 +1416,13 @@ pub fn panel_edge_press() -> Result<Option<EdgePress>, String> {
 }
 
 pub fn drag_panel_edge(
-    w: &WebviewWindow,
+    handle: usize,
     press: EdgePress,
     scale_factor: f64,
     mut preview: impl FnMut((i32, i32), (i32, i32)) -> Result<(), String>,
 ) -> Result<EdgeDrag, String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
-    let h = handle(w)? as HWND;
+    let h = handle as HWND;
     let EdgePress { point: start, key } = press;
     if unsafe { IsWindowVisible(h) == 0 || GetAsyncKeyState(key) >= 0 } {
         return Ok(EdgeDrag::Click);

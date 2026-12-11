@@ -116,9 +116,11 @@ API Host仅接受用户专属`*.qweatherapi.com`的HTTPS默认端口，不含路
 
 | 清单能力 | 接口 |
 |---|---|
-| `market.read` | `market.catalog`、`market.instruments`、`watchlist.get/set`、`watchlist.getItems/setItems`、`market.subscribe/unsubscribe/poll`、`market.preferences` |
-| `market.chart` | `market.candles/openInterest/candleLive`、行情详情页、`view.resizeMarket` |
+| `market.read` | `market.catalog`、`market.instruments`、`market.searchInstruments`、`watchlist.get/set`、`watchlist.getItems/setItems`、`market.subscribe/unsubscribe/poll`、`market.preferences` |
+| `market.chart` | `market.viewCandles/nextCandles/cancelCandles/candles/openInterest/candleLive`、行情详情页、`view.resizeMarket` |
 | `alerts.manage` | `alerts.list/save/delete/history/historySettings/historyClear/retry` |
+
+官方行情的宿主容器负责交付 `market:update`。订阅建立后，容器一次只等待一份最新快照。宿主在所订标的、连接状态或新鲜度改变时结束等待，活跃行情最多每 250 毫秒交付一次。连续 5 秒无变化时同步一次状态和交易所时钟。组件继续使用 `host.subscribe`，关闭窗口、切换会话或取消订阅会结束等待。
 
 行情键为 `{exchange:'binance',market:'usd_m',symbol:'BTCUSDT',priceKind:'last'|'mark'}`。价格、阈值和步长均为字符串。`watchlist.set` 替换本实例有序列表，最多20项，后台持续保留Last/Mark消费者；规则是独立宿主对象，不随实例删除。
 
@@ -126,11 +128,33 @@ API Host仅接受用户专属`*.qweatherapi.com`的HTTPS默认端口，不含路
 
 `market.instruments({knownVersion:null})` 可读取带版本的目录 `{version,items}`。同一宿主进程内传回该版本，目录未变化时只返回 `{version}`，继续使用已缓存的 `items`。旧宿主和省略 `knownVersion` 的调用沿用数组响应。
 
+`market.instruments({keys,knownVersion?})` 可指定至多 20 个完整行情键，只返回已在目录找到的指定标的资料。查询键变化时应将 `knownVersion` 重置为 `null`。`market.searchInstruments({query,market?,exclude?})` 在宿主搜索交易对和基础资产，返回 `{ready,items}`。`market` 可省略，或指定 `spot`、`usd_m`，`exclude` 可指定至多 20 个完整行情键。只返回可交易标的，最多 100 项，精确交易对及 USDT 标的优先。`ready` 表示所选市场目录均已可用，目录仍在加载时可使用已有结果。
+
+宿主启动时先加载有订阅需求的市场目录。首次查询无订阅市场时异步加载所选目录，查询阶段可收到 `ready:false` 或部分标的资料。目录加载完成后可按原参数再次查询。
+
 `market.candles/openInterest` 接收 `{key,interval,limit,endTime?}`，最多500项，返回 `{key,interval,rows}`。K 线提供开高低收、开收时间、成交量，标记价的成交量为 `null`。未平仓量仅用于 USDT 永续，最短5分钟，按交易所提供的时间点返回 `{time,value}`。历史数据用于展示，警报仍由实时新鲜报价驱动。
 
 `watchlist.setItems` 支持 `{expectedItems,items}`。将打开编辑时读到的有序列表作为 `expectedItems`，宿主在同一事务内检查列表并保存。收到 `WATCHLIST_CONFLICT` 后重新读取，保留编辑输入，请用户确认最新列表后重试。旧数组请求仍兼容。
 
 `market.candles` 可指定 `startTime` 缩小补齐区间，或指定 `cachedOnly:true` 立即读取本机已收盘 K 线。每项 `closed:true` 表示宿主在原始采样时确认该根已收盘。宿主用独立 SQLite 缓存已收盘数据并跨组件复用。网络请求失败且有对应缓存时，响应额外返回 `stale:true` 和 `warning`。小图可传 `background:true` 使用后台并发额度。宿主按网络出口和限流类别共享退避状态。
+
+宿主在同一进程中复用当前网络配置的币安公开 HTTP 连接。校时、目录、历史和补报可共用连接。每个远端最多保留两条空闲连接，空闲 15 秒后释放。更换网络配置时切换连接池。
+
+`market.viewCandles` 需要 `market.chart`。传入至多 20 个 `{key,interval,limit,knownRevision?}`，支持 1m、5m、15m、30m、1h、4h、1d，每组最多 500 根。返回按请求顺序排列的 `{key,interval,revision,rows,backfilling,connected,warning,sourceNow}`。首个响应可包含本机缓存，宿主随后从成交价 K 线推送及区间历史补齐窗口。同市场、标的、价格来源和周期的窗口跨组件实例共享。当前视图继续请求时会续订推送，停止请求后自动释放。数据版本和所需根数均未改变时，传入上次 `revision` 可收到 `rows:null`，页面复用原序列。标记价沿用独立历史来源，旧图表分页仍用 `market.candles`。
+
+`market.nextCandles({id,views})` 使用相同的视图参数和结果。`id` 为当前组件会话内递增的非负整数。首次取图可以立即返回。已有数据时等待所选 K 线更新，历史合并、实时收盘及连接状态变化会唤醒等待，连续的实时周期内变更按约一秒合并。五秒内无变更时同步一次状态。新请求替代本会话的旧等待，组件也可调用 `market.cancelCandles(id)`。取消后的等待返回 `null`，单独取消不会影响其他组件或实时警报。
+
+同一视图窗口可传 `tailUpdates:true` 接收增量。保留上一份结果并传入它的 `revision`。收到数字 `windowStart` 时，`rows` 为从第一根变化的 K 线开始的有序尾段，可为空数组。组件按开盘时间用该尾段覆盖旧窗口中的对应后缀，并可移除 `windowStart` 之前的行。详情图可继续保留自己通过分页取得的历史。没有有效的已知版本、切换周期或根数、宿主重建窗口时，完整响应的 `windowStart` 为 `null`，按完整窗口处理。未变化时仍为 `rows:null`。版本只适用于同一市场、价格来源、交易对、周期和根数的内存窗口。
+
+最近一个已越过收盘时间的周期若仍缺少可确认数据，宿主在既有收盘确认时间到达后重新请求一次。REST 样本按实际发起请求时的交易所时钟标记，收盘确认窗口内缓存的暂定数据仍保留原状态。可由后继周期或实时收盘推送确认的 K 线随正常更新交付。已建立的新连接优先补齐仍缺失的区间，旧连接上的传输失败不会覆盖这次调度。交易所限频等待仍按原规则执行。
+
+`market.openWatchlist` 需要 `market.chart`。无参数，返回当前实例的 `{settings,items,quotes,series,directory}`。`quotes` 与行情订阅快照格式相同，`series` 包含宿主内存中已有的自选成交价 K 线，`directory` 为仅包含自选标的资料的 `{version,items}`。此请求立即读取已有数据，后续更新使用行情订阅和 `market.viewCandles`。宿主最多维持 24 个去重的常用自选序列，优先按自选顺序维护桌面和当前侧栏分组。宿主在首次连接时订阅已配置的常用走势，历史请求可在交易目录和源时钟就绪后与实时连接握手并行。
+
+`market.openChart(key)` 需要当前实例的行情详情会话以及 `market.chart`。返回 `{period,limit,template,maPeriods,quotes,series}`。`quotes` 为行情订阅快照中的报价数组。`series` 使用 `market.viewCandles` 的单组结果格式，宿主内存中无对应序列时为 `null`。调用立即读取现有数据。图表渲染后可将同一周期和根数的 `series.revision` 传给 `market.nextCandles` 继续接收变化。报价新鲜度及缺口状态沿用订阅和 K 线视图规则。
+
+报价连接处于重连状态时，同一市场、同一网络配置下的图表 REST 请求若从失败恢复到成功，宿主可以提前唤醒一次 WebSocket 重连。只有实际完成并通过解析的 REST 响应可以发出恢复信号。同一路由要等到收到有效实时报价后，才重新允许下一次断线使用这个信号。图表视图继续接收旧报价状态与可用的历史走势，宿主只依据新连接的有效报价更新实时状态。
+
+`market.surfacePainted` 需要 `market.chart`，无参数。行情主展示在可见走势图完成首帧绘制后调用一次。宿主根据当前窗口和实例结束原生行情首帧，正式组件继续接收实时数据。
 
 `market.candleLive({key,interval})` 为已有成交价报价订阅的行情键刷新本会话的 K 线推送租约，返回 `{generation,connected,rows}`。每行额外提供 `closed` 收盘标志。连接代次变化时用历史接口补缺，关闭、隐藏或切换周期时发送同一参数加 `release:true`。租约 12 秒未续期会自动回收。现货和永续成交价推送使用各自行情连接的剩余容量，容量不足时可继续通过历史接口刷新图表。
 

@@ -7,7 +7,8 @@ import './app-theme.css';
 import './official-gallery.css';
 import './settings.css';
 
-const probeKind = new URLSearchParams(location.search).get('desktopProbe');
+const query = new URLSearchParams(location.search);
+const probeKind = query.get('desktopProbe');
 const probe = probeKind !== null && ['clock', 'card', 'panel', 'trial'].includes(probeKind);
 const keyboardOverlay = new URLSearchParams(location.search).get('keyboardOverlay');
 const breakOverlay = new URLSearchParams(location.search).get('breakOverlay');
@@ -22,4 +23,16 @@ if (clipboardPopup) document.documentElement.dataset.surface = 'clipboard';
 if (breakOverlay) document.documentElement.dataset.surface = 'reminder';
 if (keyboardOverlay) document.documentElement.dataset.surface = 'keyboard';
 if (probe) document.documentElement.dataset.desktopProbe = probeKind;
-createRoot(document.getElementById('root')!).render(pomodoroWindow ? <WidgetFrame instance={pomodoroWindow} page="clock" /> : jobPanel ? <WidgetFrame instance={jobPanel} page="job-panel" jobShell /> : assistantPanel ? <WidgetFrame instance={assistantPanel} page="assistant-panel" assistantShell /> : clipboardPopup ? <WidgetFrame instance={clipboardPopup} page={new URLSearchParams(location.search).get('page') ?? 'clipboard-history'} /> : breakOverlay ? <WidgetFrame instance={breakOverlay} page="break-overlay" /> : keyboardOverlay ? <WidgetFrame instance={keyboardOverlay} page="keyboard-overlay"/> : probeKind === 'trial' ? <WidgetFrame probe instance={new URLSearchParams(location.search).get('instance') ?? ''} /> : probe ? <DesktopProbe kind={probeKind} /> : <App />);
+const root = createRoot(document.getElementById('root')!);
+const special = pomodoroWindow ? <WidgetFrame instance={pomodoroWindow} page="clock" />
+  : jobPanel ? <WidgetFrame instance={jobPanel} page="job-panel" jobShell />
+  : assistantPanel ? <WidgetFrame instance={assistantPanel} page="assistant-panel" assistantShell />
+  : clipboardPopup ? <WidgetFrame instance={clipboardPopup} page={query.get('page') ?? 'clipboard-history'} />
+  : breakOverlay ? <WidgetFrame instance={breakOverlay} page="break-overlay" />
+  : keyboardOverlay ? <WidgetFrame instance={keyboardOverlay} page="keyboard-overlay" />
+  : probeKind === 'trial' ? <WidgetFrame probe instance={query.get('instance') ?? ''} />
+  : probe ? <DesktopProbe kind={probeKind} /> : null;
+if (special) root.render(special);
+else if (['panel', 'edge', 'instance', 'detail', 'trial'].some(key => query.has(key))) {
+  void import('./PresentationApp').then(({ PresentationApp }) => root.render(<PresentationApp />));
+} else root.render(<App />);

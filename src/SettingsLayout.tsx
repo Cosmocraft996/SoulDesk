@@ -77,6 +77,7 @@ const destinations: Destination[] = [
   { tab: 'library', label: '组件库', terms: '安装 导入 ZIP 本地 组件包' },
   { tab: 'gallery', label: '官方广场', terms: '安装 下载 目录' },
   { tab: 'data', label: '公开行情网络', id: 'market-network', terms: '代理 系统 直连 HTTP SOCKS5 重连 监控缺口' },
+  { tab: 'data', label: '行情缓存', id: 'market-cache', terms: 'K线 数据库 占用 磁盘 回收 写入日志' },
   { tab: 'data', label: '本地数据备份', id: 'backup', terms: '数据库' },
   { tab: 'data', label: '本地数据与诊断', id: 'local-data', terms: '目录 路径 窗口 会话 测试声音' },
   { tab: 'about', label: '应用更新', id: 'app-updates', terms: '检查 自动更新 升级 版本' },

@@ -1,6 +1,6 @@
 [package]
 name = "souldesk"
-version = "0.5.19"
+version = "0.5.20"
 description = "SoulDesk 通用桌面组件"
 edition = "2021"
 rust-version = "1.92"
@@ -34,6 +34,7 @@ sha2 = "=0.10.9"
 ring = "=0.17.14"
 uuid = { version = "=1.29.2", features = ["v4", "serde"] }
 mime_guess = "=2.0.5"
+png = "=0.18.1"
 flate2 = "=1.1.11"
 percent-encoding = "2"
 base64 = "=0.22.1"

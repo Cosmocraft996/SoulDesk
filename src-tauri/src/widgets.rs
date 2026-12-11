@@ -329,7 +329,7 @@ pub struct StagedPackage {
     pub instances: Vec<(String, String, String)>,
 }
 
-fn version(value: &str) -> AppResult<Vec<u64>> {
+pub(crate) fn version(value: &str) -> AppResult<Vec<u64>> {
     value
         .split('.')
         .map(|s| s.parse::<u64>().map_err(err))
@@ -1332,34 +1332,22 @@ pub fn gateway(
 pub const COMPONENT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 pub fn resource_csp(store: &Store, path: &str) -> String {
-    let capabilities = (|| -> AppResult<Vec<String>> {
+    (|| {
         let path = percent_encoding::percent_decode_str(path.trim_start_matches('/'))
             .decode_utf8()
             .map_err(err)?;
-        if !safe_path(&path) {
-            return Ok(Vec::new());
-        }
-        let (id, remaining) = path.split_once('/').ok_or("缺少组件标识")?;
-        let db = store.db.lock().map_err(err)?;
-        let definition: String = if remaining.starts_with("dist/") {
-            db.query_row(
-                "SELECT manifest FROM widget_packages WHERE id=?1",
-                [id],
-                |row| row.get(0),
-            )
-        } else {
-            let (digest, _) = remaining.split_once('/').ok_or("缺少组件版本")?;
-            db.query_row(
-                "SELECT manifest FROM widget_versions WHERE package_id=?1 AND digest=?2",
-                params![id, digest],
-                |row| row.get(0),
-            )
-        }
-        .map_err(err)?;
-        let manifest: Manifest = serde_json::from_str(&definition).map_err(err)?;
-        Ok(manifest.capabilities)
+        let (package, digest, _) = resource_parts(&path)?;
+        let (_, manifest) = resource_version(store, package, digest)?;
+        Ok::<_, String>(manifest_resource_csp(&manifest))
     })()
-    .unwrap_or_default();
+    .unwrap_or_else(|_| COMPONENT_CSP.to_owned())
+}
+
+fn manifest_resource_csp(manifest: &str) -> String {
+    let Ok(manifest) = serde_json::from_str::<Manifest>(manifest) else {
+        return COMPONENT_CSP.to_owned();
+    };
+    let capabilities = manifest.capabilities;
     let mut policy = COMPONENT_CSP.to_owned();
     if capabilities
         .iter()
@@ -1388,10 +1376,12 @@ pub fn resource_csp(store: &Store, path: &str) -> String {
 }
 
 pub fn resource(store: &Store, path: &str) -> AppResult<(Vec<u8>, String)> {
-    let path = percent_encoding::percent_decode_str(path.trim_start_matches('/'))
-        .decode_utf8()
-        .map_err(err)?;
-    if !safe_path(&path) {
+    let (bytes, mime, _) = resource_with_policy(store, path)?;
+    Ok((bytes, mime))
+}
+
+fn resource_parts(path: &str) -> AppResult<(&str, Option<&str>, &str)> {
+    if !safe_path(path) {
         return Err("无效资源路径".into());
     }
     let (id, remaining) = path.split_once('/').ok_or("缺少组件标识")?;
@@ -1404,29 +1394,50 @@ pub fn resource(store: &Store, path: &str) -> AppResult<(Vec<u8>, String)> {
         }
         (Some(digest), relative)
     };
-    if !relative.starts_with("dist/") || !static_resource(relative) {
-        return Err("只允许页面资源".into());
-    }
+    Ok((id, digest, relative))
+}
+
+fn resource_version(
+    store: &Store,
+    package: &str,
+    digest: Option<&str>,
+) -> AppResult<(String, String)> {
     let db = store.db.lock().map_err(err)?;
-    let directory: String = if let Some(digest) = digest {
+    if let Some(digest) = digest {
         db.query_row(
-            "SELECT directory FROM widget_versions WHERE package_id=?1 AND digest=?2",
-            params![id, digest],
-            |r| r.get(0),
+            "SELECT directory, manifest FROM widget_versions WHERE package_id=?1 AND digest=?2",
+            params![package, digest],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
     } else {
         db.query_row(
-            "SELECT directory FROM widget_packages WHERE id=?1",
-            [id],
-            |r| r.get(0),
+            "SELECT directory, manifest FROM widget_packages WHERE id=?1",
+            [package],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
     }
-    .map_err(err)?;
-    drop(db);
+    .map_err(err)
+}
+
+pub(crate) fn resource_with_policy(
+    store: &Store,
+    path: &str,
+) -> AppResult<(Vec<u8>, String, String)> {
+    let path = percent_encoding::percent_decode_str(path.trim_start_matches('/'))
+        .decode_utf8()
+        .map_err(err)?;
+    let (id, digest, relative) = resource_parts(&path)?;
+    if !relative.starts_with("dist/") || !static_resource(relative) {
+        return Err("只允许页面资源".into());
+    }
+    // 文件目录和权限清单来自同一条版本记录，升级时也不会错配。
+    let (directory, manifest) = resource_version(store, id, digest)?;
+    let policy = manifest_resource_csp(&manifest);
     if relative == "dist/__souldesk_runtime.js" {
         return Ok((
             include_bytes!("../../sdk/runtime.js").to_vec(),
             "text/javascript".into(),
+            policy,
         ));
     }
     let root = PathBuf::from(directory).canonicalize().map_err(err)?;
@@ -1451,6 +1462,7 @@ pub fn resource(store: &Store, path: &str) -> AppResult<(Vec<u8>, String)> {
         mime_guess::from_path(file)
             .first_or_octet_stream()
             .to_string(),
+        policy,
     ))
 }
 
@@ -2018,7 +2030,7 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/surface/manifest.json"))
                 .unwrap();
         manifest["capabilities"] = json!(["storage.instance", "assets.local"]);
-        let old = stage(&store, &fixture(&root, &manifest, None)).unwrap();
+        let old = stage(&store, &fixture(&root, &manifest, Some("dist/old.css"))).unwrap();
         activate(&store, &old).unwrap();
         let old_policy = resource_csp(
             &store,
@@ -2026,7 +2038,7 @@ mod tests {
         );
         manifest["version"] = json!("2.0.0");
         manifest["capabilities"] = json!(["storage.instance", "assets.scoped", "styles.inline"]);
-        let new = stage(&store, &fixture(&root, &manifest, None)).unwrap();
+        let new = stage(&store, &fixture(&root, &manifest, Some("dist/new.css"))).unwrap();
         activate(&store, &new).unwrap();
         let current = resource_csp(&store, "local.fixture.surface/dist/index.html");
         assert!(current.contains("style-src 'self' 'unsafe-inline'"));
@@ -2048,6 +2060,21 @@ mod tests {
         );
         assert!(
             old_policy.contains("worker-src 'self' blob:") && old_policy.contains("'unsafe-eval'")
+        );
+        let (bytes, mime, policy) = resource_with_policy(
+            &store,
+            &format!("local.fixture.surface/{}/dist/old.css", old.digest),
+        )
+        .unwrap();
+        assert_eq!(bytes, b"bad");
+        assert_eq!(mime, "text/css");
+        assert_eq!(policy, old_policy);
+        assert!(resource_with_policy(&store, "local.fixture.surface/dist/old.css").is_err());
+        assert_eq!(
+            resource_with_policy(&store, "local.fixture.surface/dist/new.css")
+                .unwrap()
+                .2,
+            current
         );
         manifest["version"] = json!("3.0.0");
         for capabilities in [
