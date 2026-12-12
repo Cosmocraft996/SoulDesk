@@ -304,6 +304,8 @@ LangString confirmCloseApp ${LANG_SIMPCHINESE} "${PRODUCTNAME} 正在运行。�
 LangString confirmCloseApp ${LANG_ENGLISH} "${PRODUCTNAME} is running. Click OK to close it and continue, or Cancel to stop this installation attempt."
 LangString closeAppFailed ${LANG_SIMPCHINESE} "无法确认 ${PRODUCTNAME} 已退出。请从系统托盘退出 ${PRODUCTNAME} 后重试。"
 LangString closeAppFailed ${LANG_ENGLISH} "Could not verify that ${PRODUCTNAME} closed. Exit it from the system tray and try again."
+LangString gridBusy ${LANG_SIMPCHINESE} "桌面格子仍在退出或文件不可写。请确认 Windows 桌面图标已恢复，再重试安装。"
+LangString gridBusy ${LANG_ENGLISH} "Desktop Grid is still closing or its files are locked. Check that desktop icons have returned before retrying."
 LangString resetUserDataFailed ${LANG_SIMPCHINESE} "程序文件已写入，但无法移动旧数据。请确认 ${PRODUCTNAME} 已退出，且数据目录可写，再重试完全覆盖安装。"
 LangString resetUserDataFailed ${LANG_ENGLISH} "Program files were installed, but the old data could not be moved. Close ${PRODUCTNAME}, check that its data directory is writable, and try again."
 LangString userDataBackedUp ${LANG_SIMPCHINESE} "旧数据已备份到"
@@ -542,7 +544,28 @@ Section WebView2
   ${EndIf}
 SectionEnd
 
+; 宿主退出后，引擎还需要交还图标并关闭 WinUI。只检查本安装路径，禁止按进程名强杀。
+Function WaitForGridRelease
+  StrCpy $0 75
+  retry_grid:
+  IfFileExists "$INSTDIR\desktop-grid-winui\SoulDeskGridWinUI.exe" 0 grid_done
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\desktop-grid-winui\SoulDeskGridWinUI.exe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r1'
+  ${If} $1 != -1
+    System::Call 'kernel32::CloseHandle(p r1)'
+    Goto grid_done
+  ${EndIf}
+  Sleep 200
+  IntOp $0 $0 - 1
+  IntCmp $0 0 grid_busy grid_busy retry_grid
+  grid_busy:
+  MessageBox MB_ICONSTOP "$(gridBusy)" /SD IDOK
+  SetErrorLevel 2
+  Quit
+  grid_done:
+FunctionEnd
+
 Section Install
+  Call WaitForGridRelease
   SetOutPath $INSTDIR
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL

@@ -32,6 +32,7 @@ internal static partial class GridAcceptance
                 VerifyModel(Path.GetFullPath(args[1]));
                 VerifyRendererModel(Path.Combine(Path.GetFullPath(args[1]), "renderer"));
                 VerifyDesktopLabel();
+                VerifyShellIdentity(Path.Combine(Path.GetFullPath(args[1]), "shell-identity"));
                 VerifyOrganization(Path.Combine(Path.GetFullPath(args[1]), "organization"));
                 Console.WriteLine("PASS model, grouped references, backup, undo, topology, search, renderer ownership");
                 return 0;
@@ -1488,12 +1489,17 @@ internal static partial class GridAcceptance
         store.Change(state =>
         {
             var a = state.Add("文档", null);
+            a.UseCustomOpacity = true;
+            a.Opacity = 65;
             a.Current().Rules = "*.pdf";
             first = a.Id; tab = a.Current().Id;
             second = state.Add("快捷方式", fixtures).Id;
             state.Attach(tab, new[] { document, shortcut });
             GridPreferences.Set(state, "ShowFileExtensions", "true");
             GridPreferences.Set(state, "WidgetCapsuleBarPlacement", "Bottom");
+            GridPreferences.Set(state, "WidgetMaterialType", "Acrylic");
+            GridPreferences.Set(state, "WidgetOpacity", "0.75");
+            GridPreferences.Set(state, "WidgetMaterialIntensity", "0.55");
             state.NewWidgetMonitor = "@cursor";
             state.Place("双屏", first, new GridPosition { Monitor = "副屏", X = .5, Y = .3 });
             state.Place("单屏", first, new GridPosition { Monitor = "主屏", X = .2, Y = .8 });
@@ -1503,12 +1509,22 @@ internal static partial class GridAcceptance
         string backup = Path.Combine(root, "export.json");
         store.Export(backup);
         var imported = GridStore.ReadLayout(backup);
+        foreach (var saved in new[] { imported, new GridStore(root).State })
+        {
+            var custom = saved.Boxes.Single(box => box.Id == first);
+            Require(saved.Preferences["WidgetMaterialType"] == "Acrylic" &&
+                saved.Preferences["WidgetOpacity"] == "0.75" && saved.Preferences["WidgetMaterialIntensity"] == "0.55" &&
+                custom.UseCustomOpacity && custom.Opacity == 65 &&
+                !saved.Boxes.Single(box => box.Id == second).UseCustomOpacity, "重开或导出后格子材质、强度或透明度覆盖丢失");
+        }
         Require(imported.Tabs().First().Items.Count == 2, "备份丢失引用");
         Require(imported.Preferences["ShowFileExtensions"] == "true" &&
             imported.Preferences["WidgetCapsuleBarPlacement"] == "Bottom" &&
             imported.NewWidgetMonitor == "@cursor", "备份丢失格子全局设置");
         Require(!GridPreferences.Accepts("WidgetCapsuleBarPlacement", "Invalid") &&
             !GridPreferences.Accepts("WidgetOpacity", "101") &&
+            !GridPreferences.Accepts("WidgetMaterialType", "Unknown") &&
+            !GridPreferences.Accepts("WidgetMaterialIntensity", "1.01") &&
             !GridPreferences.Accepts("WidgetBackgroundUnifiedImage", @"..\background.png"), "错误设置值通过了校验");
         Require(imported.Position("双屏", first, new[] { "主屏", "副屏" }).Monitor == "副屏", "双屏布局丢失");
         Require(imported.Position("单屏", first, new[] { "主屏" }).Monitor == "主屏", "单屏布局丢失");
@@ -1943,6 +1959,55 @@ internal static partial class GridAcceptance
         Require(org.Restore(folderMove[0].Id).Status == "restored" && Directory.Exists(folder), "文件夹未能恢复");
     }
 
+    private static ShellIcons.IconPosition IconAt(string id, int x)
+    {
+        return new ShellIcons.IconPosition { Id = id, Label = "同名", Anchor = new Point(x + 12, 4), Center = new Point(x + 28, 20) };
+    }
+
+    private static void VerifyShellIdentity(string root)
+    {
+        var user = Directory.CreateDirectory(Path.Combine(root, "个人")).FullName;
+        var shared = Directory.CreateDirectory(Path.Combine(root, "公共")).FullName;
+        string first = Path.Combine(user, "同名.txt"), second = Path.Combine(shared, "同名.txt");
+        File.WriteAllText(first, "个人样本");
+        File.WriteAllText(second, "公共样本");
+        var known = new[] { DesktopItem.FromPath(first), DesktopItem.FromPath(second) }.ToDictionary(
+            x => x.Id, StringComparer.OrdinalIgnoreCase);
+        known[second].Shared = true;
+        var left = IconAt(first, -96); var right = IconAt(second, 0);
+        var start = new[] { left, right }; var end = new[] { right, left };
+        var a = new DesktopItem { Name = "同名", NativeBounds = new Rectangle(-96, 7, 72, 68) };
+        var b = new DesktopItem { Name = "同名", NativeBounds = new Rectangle(0, 7, 72, 68) };
+        var bounds = new[] { b, a };
+        var result = ShellIcons.Bind(start, bounds, end, known);
+        if (result.Count != 2 || result[0].Id != first || result[0].NativeBounds != a.NativeBounds || result[0].Shared ||
+            result[1].Id != second || result[1].NativeBounds != b.NativeBounds || !result[1].Shared)
+            throw new Exception("同名项目未独立绑定。");
+
+        ExpectIconRefusal(() => ShellIcons.Bind(start, bounds.Take(1).ToArray(), end, known));
+        ExpectIconRefusal(() => ShellIcons.Bind(start, bounds, new[] { left, left }, known));
+        ExpectIconRefusal(() => ShellIcons.Bind(new[] { left, left }, bounds, end, known));
+        ExpectIconRefusal(() => ShellIcons.Bind(start, bounds, new[] { IconAt(first, 0), IconAt(second, -96) }, known));
+        var unknown = IconAt(Path.Combine(root, "其他.txt"), -96);
+        ExpectIconRefusal(() => ShellIcons.Bind(new[] { unknown, right }, bounds, new[] { unknown, right }, known));
+        var overlap = new DesktopItem { Name = "同名", NativeBounds = Rectangle.Union(a.NativeBounds, b.NativeBounds) };
+        ExpectIconRefusal(() => ShellIcons.Bind(start, new[] { a, overlap }, end, known));
+        ExpectIconRefusal(() => ShellIcons.Bind(start, new[] { a, a }, end, known));
+        var different = new DesktopItem { Name = "已变化", NativeBounds = b.NativeBounds };
+        ExpectIconRefusal(() => ShellIcons.Bind(start, new[] { a, different }, end, known));
+        var unmapped = IconAt(second, 300);
+        ExpectIconRefusal(() => ShellIcons.Bind(new[] { left, unmapped }, bounds, new[] { left, unmapped }, known));
+        if (File.ReadAllText(first) != "个人样本" || File.ReadAllText(second) != "公共样本")
+            throw new Exception("同名文件内容变化。");
+    }
+
+    private static void ExpectIconRefusal(Action action)
+    {
+        try { action(); }
+        catch (InvalidOperationException) { return; }
+        throw new Exception("不一致的桌面快照被误接受。");
+    }
+
     private static void VerifyDesktopLabel()
     {
         using (var bitmap = new Bitmap(110, 42))
@@ -1991,7 +2056,13 @@ internal static partial class GridAcceptance
                 new Dictionary<string, string[]> { { key, new[] { left, right } } });
             box.Current().StackSettings["FileStackNameOverrides"] = json.Serialize(
                 new Dictionary<string, string> { { key, "stack-probe" } });
-            state.Add("目录映射", mapped).Current().FolderOpen = "Embedded";
+            var mappedBox = state.Add("目录映射", mapped);
+            mappedBox.Current().FolderOpen = "Embedded";
+            mappedBox.UseCustomOpacity = true;
+            mappedBox.Opacity = 35;
+            GridPreferences.Set(state, "WidgetMaterialType", "Acrylic");
+            GridPreferences.Set(state, "WidgetOpacity", "0.75");
+            GridPreferences.Set(state, "WidgetMaterialIntensity", "0.55");
         });
         using (var app = new GridApplication(root, true, null, false, renderer))
         {
@@ -2013,6 +2084,7 @@ internal static partial class GridAcceptance
                 VerifyWinUISettings(app, root);
                 int owner;
                 var window = FindPreviewForm("隔离窗口 · 桌面格子", out owner);
+                VerifyWinUIOpacity(app, root, session, window);
                 WindowRect initial;
                 Require(GetWindowRect(window, out initial) && initial.Bottom - initial.Top > 100, "始终展开的格子未展开");
                 var moved = new Rectangle(initial.Left - 85, initial.Top + 90, initial.Right - initial.Left, initial.Bottom - initial.Top);
@@ -2081,6 +2153,23 @@ internal static partial class GridAcceptance
             }
             finally { app.Stop(true); }
         }
+    }
+
+    private static void VerifyWinUIOpacity(GridApplication app, string root, string session, IntPtr window)
+    {
+        app.Edit(state => GridPreferences.Set(state, "WidgetOpacity", "0.45"));
+        Wait(() =>
+        {
+            Application.DoEvents();
+            var state = LocalJson.TryRead<GridRenderState>(Path.Combine(session, "state.json"));
+            return state != null && state.Preferences["WidgetOpacity"] == "0.45";
+        }, 6500, "透明度变更未同步到原 WinUI 会话");
+        var saved = new GridStore(root).State;
+        Require(saved.Preferences["WidgetMaterialType"] == "Acrylic" &&
+            saved.Preferences["WidgetMaterialIntensity"] == "0.55" &&
+            saved.Preferences["WidgetOpacity"] == "0.45" &&
+            saved.Boxes[1].UseCustomOpacity && saved.Boxes[1].Opacity == 35 &&
+            Native.IsWindowVisible(window), "格子外观或单格覆盖未保留");
     }
 
     private static void VerifyWinUISettings(GridApplication app, string root)

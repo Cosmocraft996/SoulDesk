@@ -18,6 +18,12 @@ WinUI 从引擎读取名称、位置、折叠状态和成员。鼠标拖放、�
 
 引擎等待 WinUI 首帧及窗口归属校验通过，再交由独立守护进程接管 Explorer 图标。
 
+## 完整签名安装包
+
+在宿主根目录使用 PowerShell 7、.NET SDK 10.0.402、7-Zip 和宿主签名环境运行 `pnpm build`。首次构建下载下面指定的归档，按锁文件还原 NuGet 包。缓存位于 `artifacts/grid-inputs/`。发行工作流先独立执行 `./scripts/build-desktop-grid-winui.ps1 -Release`，再将生成的 `artifacts/souldesk-grid-release.json` 传给 Tauri。正式标识、通知图标、警报声音与更新签名沿用宿主配置。安装包校验会解包比对全部运行文件和对应源码。
+
+已备齐离线输入时，使用 `./scripts/build-desktop-grid-winui.ps1 -Release -BuildInstaller -UpstreamArchive $gridArchive -Dotnet $gridDotnet -PackageCache $gridPackages`。从干净检出复现补丁时，使用本目录的 `source/deskbox-upstream.zip` 或下方固定归档和同版宿主仓库的脚本。安装包内的 `source/deskbox.patch` 与宿主仓库的补丁应逐字节一致。源程序在解压的 DeskBox 根目录中执行 `git apply ../deskbox.patch` 即可还原修改。
+
 ## 从干净检出构建独立验收安装包
 
 1. 在仓库根目录完成[宿主依赖准备](../../docs/22-换机与维护指南.md#新电脑准备)。安装上游 `global.json` 要求的 .NET SDK 10.0.402 或同功能带较新的补丁版。
@@ -56,8 +62,10 @@ $gridConfig = & $gridScript -UpstreamArchive $gridArchive -TestBundleRuntime $gr
 node scripts/desktop.mjs build --config $gridConfig -- --locked
 ```
 
-验收包名为 SoulDesk Grid QA，使用独立应用标识 `local.souldesk.grid.qa`。同一 WinUI 运行目录可用 `-BundleRuntime` 生成常规 SoulDesk 的本地完整包配置。两个配置都关闭在线更新包生成并携带 DeskBox 源码及许可。默认 GitHub 发行工作流使用基础配置，需启用完整桌面格子时应使用上述资源配置。
+验收包名为 SoulDesk Grid QA，使用独立应用标识 `local.souldesk.grid.qa`，不登记正式通知协议，也不接收正式更新。同一运行目录用 `-BundleRuntime` 生成本地完整包配置。单独使用这两种配置均不生成更新签名。正式构建须使用 `-Release`。
 
 ## 运行与验收
+
+运行 `./scripts/verify-desktop-grid.ps1` 检查样本布局、材质、透明度、备份和文件引用。加上 `-Renderer <解包目录>/desktop-grid-winui/SoulDeskGridWinUI.exe` 可在隐藏桌面运行 WinUI 窗口检查。这些结果不能代替真实桌面的材质观感、物理输入或图标恢复验收。
 
 在隔离 Windows 11 的真实 Explorer 上安装验收包。记录实际版本、程序散列、缩放和显示器，检查启用、暂停、退出恢复以及普通文件和快捷方式的原路径、属性、内容和桌面坐标。物理鼠标的空白双击、原生与投影图标双击分别验证。显示器拔插、混合缩放和 Explorer 重启单独记录。历史测试范围见[桌面格子补齐清单](../../docs/桌面格子-DeskBox补齐清单.md)。

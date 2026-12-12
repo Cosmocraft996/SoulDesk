@@ -371,7 +371,7 @@ impl Service {
                         self.book
                             .lock()
                             .map_err(err)?
-                            .hover(&s.owner, false, input.inside, now)?;
+                            .hover(&s.owner, input.inside, now)?;
                     }
                     "pomodoro.window.ready" => {
                         empty(&args)?;

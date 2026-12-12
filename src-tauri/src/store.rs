@@ -696,6 +696,64 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "需要 SOULDESK_PREVIOUS_INTEGRATION 指向已退出的上一版隔离行情目录"]
+    fn previous_desktop_data_survives_open_and_backup() {
+        let source = PathBuf::from(std::env::var_os("SOULDESK_PREVIOUS_INTEGRATION").unwrap());
+        assert!(
+            source.is_absolute()
+                && source
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("desktop-integration-")
+        );
+        assert!(source.join("isolated-test-data.marker").is_file());
+        let original = Connection::open_with_flags(
+            source.join("workbench.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let root = std::env::temp_dir().join(format!("souldesk-reopen-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        // 读取含 WAL 的一致快照，候选宿主只打开副本。这里核对同一数据库结构的跨版本升级。
+        let copy = root.join("workbench.sqlite");
+        original
+            .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+            .unwrap();
+        let store = Store::open_desktop(root, true).unwrap();
+        let backup = store.backup().unwrap();
+        drop(store);
+        original
+            .execute("ATTACH DATABASE ?1 AS saved", [backup.to_str().unwrap()])
+            .unwrap();
+        for table in [
+            "app_settings",
+            "widget_packages",
+            "widget_instances",
+            "widget_versions",
+            "window_layouts",
+            "watchlist",
+            "alert_rules",
+            "alert_events",
+        ] {
+            let count = |from: &str| {
+                original
+                    .query_row(&format!("SELECT count(*) FROM {from}.{table}"), [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap()
+            };
+            let rows = count("main");
+            assert!(rows > 0, "旧库样本缺少 {table}");
+            assert_eq!(count("saved"), rows, "{table} 行数变化");
+            let sql = format!("SELECT count(*) FROM (SELECT * FROM main.{table} EXCEPT SELECT * FROM saved.{table})");
+            let missing: i64 = original.query_row(&sql, [], |row| row.get(0)).unwrap();
+            assert_eq!(missing, 0, "{table} 存在缺失或变化");
+            println!("{table}: {rows}");
+        }
+    }
+
+    #[test]
     fn detail_snapshot_returns_only_its_package_digest() {
         let root = std::env::temp_dir().join(format!("souldesk-detail-{}", uuid::Uuid::new_v4()));
         let store = Store::open(root).unwrap();

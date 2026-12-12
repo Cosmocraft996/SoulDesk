@@ -660,8 +660,22 @@ fn job_surface_failed(
     Ok(())
 }
 #[tauri::command]
-fn open_session(
+async fn open_session(
     window: tauri::WebviewWindow,
+    instance: String,
+    expected_digest: Option<String>,
+) -> AppResult<Value> {
+    // 番茄专用窗绑定会话时可能等候正由界面线程协助建窗的后台任务。
+    tauri::async_runtime::spawn_blocking(move || {
+        let core = window.state::<Core>();
+        open_window_session(&window, core, instance, expected_digest)
+    })
+    .await
+    .map_err(err)?
+}
+
+fn open_window_session(
+    window: &tauri::WebviewWindow,
     core: State<'_, Core>,
     instance: String,
     expected_digest: Option<String>,
@@ -1881,6 +1895,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         ],
     )?;
     let tray_pixels: &[u8; 32 * 32 * 4] = include_bytes!("../icons/tray.rgba");
+    // 专用窗只增减自己的子菜单，主图标与左键面板入口始终由宿主持有。
+    app.manage(menu.clone());
     let skip_tray_release = AtomicBool::new(false);
     TrayIconBuilder::with_id(MAIN_TRAY)
         .icon(tauri::image::Image::new(tray_pixels, 32, 32))

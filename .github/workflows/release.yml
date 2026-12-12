@@ -42,6 +42,15 @@ jobs:
       - run: pnpm check
       - run: pnpm test:web
       - run: node scripts/desktop.mjs test --locked --lib
+      - name: 核对格子设置、布局和文件引用
+        shell: pwsh
+        run: ./scripts/verify-desktop-grid.ps1
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.402'
+      - name: 从固定源码和锁文件构建 WinUI 格子
+        shell: pwsh
+        run: ./scripts/build-desktop-grid-winui.ps1 -Release
       - name: 构建签名安装包及发布草稿
         id: bundle
         uses: tauri-apps/tauri-action@v1
@@ -55,7 +64,7 @@ jobs:
           releaseCommitish: ${{ github.sha }}
           tagName: v__VERSION__
           releaseName: SoulDesk v__VERSION__
-          releaseBody: 'Windows x64 安装包。更新前会备份本地数据；安装期间价格警报暂停。'
+          releaseBody: 'Windows x64 完整安装包，包含 WinUI 桌面格子。可从 SoulDesk 主托盘管理格子和番茄钟专用窗。升级请保留现有数据，安装期间价格警报会暂停。'
           releaseDraft: true
           prerelease: false
           generateReleaseNotes: false
@@ -63,7 +72,7 @@ jobs:
           uploadUpdaterJson: false
           uploadUpdaterSignatures: true
           tauriScript: node scripts/desktop.mjs
-          args: --ci --bundles nsis -- --locked
+          args: --ci --bundles nsis --config artifacts/souldesk-grid-release.json -- --locked
       - name: 上传公开下载清单并核验草稿附件
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

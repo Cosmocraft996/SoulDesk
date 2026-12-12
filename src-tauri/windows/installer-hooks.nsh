@@ -2,9 +2,11 @@
 !macro NSIS_HOOK_POSTINSTALL
   WriteRegStr HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "DisplayName" "${PRODUCTNAME}"
   WriteRegStr HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "IconUri" "$INSTDIR\notification-icon.png"
+  !if "${BUNDLEID}" == "local.souldesk.desktop"
   WriteRegStr HKCU "Software\Classes\souldesk-market-alert" "" "URL:SoulDesk 行情警报"
   WriteRegStr HKCU "Software\Classes\souldesk-market-alert" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\souldesk-market-alert\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+  !endif
 !macroend
 
 ; 清理当前安装的通知身份和点击入口。

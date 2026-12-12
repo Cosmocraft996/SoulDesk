@@ -140,61 +140,32 @@ namespace SoulDesk.DesktopGrid
         {
             if (!Native.IsWindowVisible(View.Hwnd) || !Matches(View))
                 throw new InvalidOperationException("请在 Windows 桌面图标可见时启用格子。");
-            var files = Files();
-            var items = new Dictionary<string, List<DesktopItem>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var file in files)
-            {
-                foreach (string label in new[] { file.Name, Path.GetFileNameWithoutExtension(file.Name),
-                    Native.DisplayName(file.Id) }.Where(value => !string.IsNullOrEmpty(value)).Distinct(StringComparer.OrdinalIgnoreCase))
-                    Index(items, label, file);
-            }
+            var allowed = Files().ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
             foreach (string id in SystemItems)
-            {
-                string label = Native.DisplayName(id);
-                if (!string.IsNullOrEmpty(label))
-                    Index(items, label, new DesktopItem { Id = id, Name = label });
-            }
+                allowed.Add(id, new DesktopItem { Id = id });
 
+            var before = ShellIcons.Read(View, allowed.Count);
             var root = AutomationElement.FromHandle(View.Hwnd);
-            var icons = root.FindAll(TreeScope.Children,
-                new PropertyCondition(AutomationElement.ControlTypeProperty,
-                    System.Windows.Automation.ControlType.ListItem));
-            var result = new List<DesktopItem>();
-            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (AutomationElement item in icons)
+            var icons = root.FindAll(TreeScope.Children, new PropertyCondition(
+                AutomationElement.ControlTypeProperty, System.Windows.Automation.ControlType.ListItem));
+            var visible = new List<DesktopItem>(icons.Count);
+            foreach (AutomationElement icon in icons)
             {
-                var current = item.Current;
+                var current = icon.Current;
                 var bounds = current.BoundingRectangle;
                 if (current.IsOffscreen || bounds.IsEmpty || bounds.Width < 5 || bounds.Height < 5)
                     throw new InvalidOperationException("存在无法读取位置的 Windows 桌面图标。");
-                List<DesktopItem> choices;
-                if (!items.TryGetValue(current.Name, out choices))
-                    throw new InvalidOperationException("无法识别 Windows 桌面图标「" + current.Name + "」。");
-                var available = choices.Where(candidate => !used.Contains(candidate.Id)).ToList();
-                var exact = available.Where(candidate => References.Equal(candidate.Name, current.Name)).ToList();
-                if (exact.Count == 1)
-                    available = exact;
-                if (available.Count != 1)
-                    throw new InvalidOperationException("Windows 桌面存在同名图标「" + current.Name + "」，暂不能接管。");
-                var entry = available[0];
-                used.Add(entry.Id);
-                result.Add(new DesktopItem
+                visible.Add(new DesktopItem
                 {
-                    Id = entry.Id, Name = current.Name, Shared = entry.Shared,
+                    Name = current.Name,
                     NativeBounds = new Rectangle((int)bounds.X, (int)bounds.Y, (int)bounds.Width, (int)bounds.Height)
                 });
             }
+            var after = ShellIcons.Read(View, allowed.Count);
+            var result = ShellIcons.Bind(before, visible, after, allowed);
             if (!Matches(View) || !Native.IsWindowVisible(View.Hwnd))
                 throw new InvalidOperationException("Explorer 桌面已重建，请重试。");
             return result;
-        }
-
-        private static void Index(Dictionary<string, List<DesktopItem>> items, string key, DesktopItem item)
-        {
-            List<DesktopItem> rows;
-            if (!items.TryGetValue(key, out rows))
-                items[key] = rows = new List<DesktopItem>();
-            rows.Add(item);
         }
 
         internal static bool Matches(WindowIdentity expected)
@@ -315,12 +286,6 @@ namespace SoulDesk.DesktopGrid
         internal static int Unscale(Screen screen, int pixels)
         {
             return (int)Math.Round(pixels * 96.0 / Scale(screen, 96));
-        }
-
-        internal static string DisplayName(string id)
-        {
-            FileInfo info;
-            return FileInformation(id, 0x200, out info) ? info.Display : null;
         }
 
         internal static Bitmap ItemIcon(string id)

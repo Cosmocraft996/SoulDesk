@@ -307,7 +307,6 @@ pub(crate) struct Surface {
     motion: Option<Motion>,
     hide_at: Option<u64>,
     window_hover: bool,
-    tray_hover: bool,
     pub dragging: bool,
     phase: String,
     token: Option<String>,
@@ -337,7 +336,6 @@ impl Surface {
         self.hide_at = if !self.ready
             || self.phase == "waiting"
             || self.window_hover
-            || self.tray_hover
             || self.dragging
             || self.manual_hidden
             || self.suspended
@@ -450,7 +448,6 @@ impl Book {
             motion: None,
             hide_at: None,
             window_hover: false,
-            tray_hover: false,
             dragging: false,
             phase: "stop".into(),
             token: None,
@@ -537,13 +534,7 @@ impl Book {
         s.delay(now);
         Ok(())
     }
-    pub(crate) fn hover(
-        &mut self,
-        owner: &Owner,
-        tray: bool,
-        entered: bool,
-        now: u64,
-    ) -> AppResult<()> {
+    pub(crate) fn hover(&mut self, owner: &Owner, entered: bool, now: u64) -> AppResult<()> {
         if !self.current(owner) {
             return Err(EXPIRED.into());
         }
@@ -552,11 +543,7 @@ impl Book {
         if s.suspended {
             return Err(EXPIRED.into());
         }
-        if tray {
-            s.tray_hover = entered;
-        } else {
-            s.window_hover = entered;
-        }
+        s.window_hover = entered;
         s.serial = serial;
         if entered && !s.manual_hidden {
             s.expand(true, now)?;
@@ -576,7 +563,6 @@ impl Book {
         s.motion = None;
         s.position = s.full;
         s.window_hover = false;
-        s.tray_hover = false;
         s.dragging = false;
         s.serial = serial;
         Ok(())
@@ -593,7 +579,6 @@ impl Book {
         s.suspended = value;
         s.focus = false;
         s.window_hover = false;
-        s.tray_hover = false;
         s.dragging = false;
         s.serial = serial;
         if value {
@@ -746,7 +731,6 @@ impl Book {
                 let s = self.entries.get_mut(&id).unwrap();
                 s.hide_at = None;
                 if !s.window_hover
-                    && !s.tray_hover
                     && !s.dragging
                     && !s.suspended
                     && !s.manual_hidden
@@ -1041,7 +1025,7 @@ mod tests {
         b.tick(2000).unwrap();
         let mid = b.get(&s.owner.instance).unwrap().frame(2120);
         assert!(mid.y > s.frame(0).y && mid.y < 934);
-        b.hover(&s.owner, false, true, 2120).unwrap();
+        b.hover(&s.owner, true, 2120).unwrap();
         assert_eq!(b.get(&s.owner.instance).unwrap().frame(2120), mid);
         b.tick(2360).unwrap();
         assert_eq!(b.get(&s.owner.instance).unwrap().frame(2360).y, 790);
@@ -1049,15 +1033,13 @@ mod tests {
         assert!(b.get(&s.owner.instance).unwrap().expanded);
     }
     #[test]
-    fn crossing_between_tray_and_window_does_not_hide_while_either_is_hovered() {
+    fn hovering_window_postpones_collapse_until_two_seconds_after_leaving() {
         let (mut b, s) = open();
         ready(&mut b, &s);
-        b.hover(&s.owner, true, true, 1000).unwrap();
-        b.hover(&s.owner, false, true, 1100).unwrap();
-        b.hover(&s.owner, true, false, 1200).unwrap();
+        b.hover(&s.owner, true, 1000).unwrap();
         b.tick(5000).unwrap();
         assert!(b.get(&s.owner.instance).unwrap().expanded);
-        b.hover(&s.owner, false, false, 5001).unwrap();
+        b.hover(&s.owner, false, 5001).unwrap();
         b.tick(7000).unwrap();
         assert!(b.get(&s.owner.instance).unwrap().expanded);
         b.tick(7001).unwrap();
@@ -1081,7 +1063,7 @@ mod tests {
         ready(&mut b, &s);
         b.tick(2000).unwrap();
         b.suspend(&s.owner.instance, true, 2050).unwrap();
-        assert!(b.hover(&s.owner, true, true, 2100).is_err());
+        assert!(b.hover(&s.owner, true, 2100).is_err());
         b.phase(&s.owner.instance, "waiting", 2100).unwrap();
         assert!(!b.get(&s.owner.instance).unwrap().target_visible());
         b.suspend(&s.owner.instance, false, 2200).unwrap();
@@ -1129,7 +1111,7 @@ mod tests {
             .open(&s.owner.instance, &"b".repeat(64), area(), false, 2)
             .unwrap();
         assert_ne!(fresh.owner.presentation, s.owner.presentation);
-        assert!(b.hover(&s.owner, false, true, 3).is_err());
+        assert!(b.hover(&s.owner, true, 3).is_err());
         assert!(b.current(&fresh.owner));
     }
     #[test]
@@ -1185,7 +1167,7 @@ mod tests {
         let requested = b
             .open(&s.owner.instance, &s.owner.digest, area(), true, 10)
             .unwrap();
-        b.hover(&s.owner, false, true, 20).unwrap();
+        b.hover(&s.owner, true, 20).unwrap();
         b.focused(&s.owner, requested.focus_request);
         assert!(!b.get(&s.owner.instance).unwrap().focus);
         b.open(&s.owner.instance, &s.owner.digest, area(), true, 30)

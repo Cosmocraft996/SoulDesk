@@ -50,6 +50,9 @@ fn matching<'a>(candidate: &'a Option<Update>, expected: Option<&str>) -> AppRes
         .ok_or("更新版本已变化，请重新检查并确认".into())
 }
 async fn check(app: &AppHandle) -> AppResult<()> {
+    if app.config().identifier == "local.souldesk.grid.qa" {
+        return Err("格子验收版不接收正式版更新，请使用独立验收安装包。".into());
+    }
     change(app, |s| {
         s.phase = "checking".into();
         s.error = None;
@@ -209,6 +212,9 @@ pub async fn command(
     snapshot(&app)
 }
 pub fn start(app: &AppHandle) {
+    if app.config().identifier == "local.souldesk.grid.qa" {
+        return;
+    }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;

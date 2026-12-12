@@ -1470,6 +1470,73 @@ pub(crate) fn resource_with_policy(
 mod tests {
     use super::*;
 
+    // 直接使用广场 ZIP 检查存储契约。此处不启动网页，隐藏试加载另由 verify-widgetjs 验收。
+    #[test]
+    #[ignore = "需要 SOULDESK_INTEGRATION_PACKAGES 指向本轮广场 ZIP 目录"]
+    fn external_zips_reimport_preserves_instances_after_reopen() {
+        let packages = crate::presets::catalog().expect("需要包含组件 ZIP 的有效绝对目录");
+        let package_count = packages.len();
+        let root = std::env::temp_dir().join(format!("souldesk-external-{}", Uuid::new_v4()));
+        let store = Store::open(root.clone()).unwrap();
+        let sessions = Sessions::default();
+        let mut expected = Vec::new();
+        for (_, path) in packages {
+            let package = import(&store, &path).unwrap();
+            let writable = package
+                .capabilities
+                .iter()
+                .any(|cap| cap == "storage.instance");
+            for location in ["desktop", "panel"] {
+                let id = create_instance_at(&store, &package.id, location).unwrap();
+                let session = open_session(&store, &sessions, "main", &id).unwrap();
+                let payload = json!({"probe": id});
+                let saved = gateway(
+                    &store,
+                    &sessions,
+                    "main",
+                    session["token"].as_str().unwrap(),
+                    "storage.set",
+                    payload.clone(),
+                );
+                assert_eq!(saved.is_ok(), writable);
+                expected.push((
+                    id,
+                    package.id.clone(),
+                    location,
+                    writable.then_some(payload),
+                ));
+            }
+            import(&store, &path).unwrap();
+            println!("{} {}", package.id, package.version);
+        }
+        drop(sessions);
+        drop(store);
+        let store = Store::open(root).unwrap();
+        let sessions = Sessions::default();
+        let snapshot = store.snapshot().unwrap();
+        let instances = snapshot["instances"].as_array().unwrap();
+        assert_eq!(instances.len(), package_count * 2);
+        for (id, package, location, payload) in expected {
+            let item = instances.iter().find(|item| item["id"] == id).unwrap();
+            assert_eq!(item["packageId"], package);
+            assert_eq!(item["location"], location);
+            let session = open_session(&store, &sessions, "main", &id).unwrap();
+            let saved = gateway(
+                &store,
+                &sessions,
+                "main",
+                session["token"].as_str().unwrap(),
+                "storage.get",
+                Value::Null,
+            );
+            assert_eq!(saved.ok(), payload);
+        }
+        println!(
+            "验收通过，{package_count} 个外部 ZIP，重开后 {} 个实例",
+            instances.len()
+        );
+    }
+
     #[test]
     fn panel_addition_joins_current_group_and_preserves_existing_instances_after_restart() {
         let root = std::env::temp_dir().join(format!("souldesk-panel-add-{}", Uuid::new_v4()));

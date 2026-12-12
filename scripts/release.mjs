@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -7,6 +7,52 @@ import { pathToFileURL } from 'node:url';
 export const releaseRepository = 'Cosmocraft996/SoulDesk';
 const windowsPlatforms = ['windows-x86_64', 'windows-x86_64-nsis'];
 const installerDownloadUrl = (version, name) => `https://github.com/${releaseRepository}/releases/download/v${version}/${encodeURIComponent(name)}`;
+
+const grid = 'desktop-grid-winui/';
+export function verifyFullBundle(files) {
+  const required = ['souldesk.exe', 'notification-icon.png', 'souldesk-float-blue.ico', 'market-alert-sounds/aicoin-default.mp3',
+    ...['SoulDeskGridWinUI.exe', 'SoulDeskGridWinUI.dll', 'SoulDeskGridWinUI.deps.json', 'SoulDeskGridWinUI.runtimeconfig.json',
+      'SoulDeskGridWinUI.pri', 'Microsoft.ui.xaml.dll', 'Microsoft.WindowsAppRuntime.dll', 'coreclr.dll', 'hostfxr.dll',
+      'source/deskbox-upstream.zip', 'source/deskbox.patch', 'source/LICENSE', 'source/README.md'].map(name => grid + name)];
+  for (const path of required) {
+    if (!files.has(path)) throw new Error(`完整安装包缺少资源：${path}`);
+  }
+}
+
+// 核验最终 NSIS 的文件内容，防止配置合并时漏掉基础资源或误用旧格子目录。
+async function verifyPackagedResources(installer, base) {
+  const overlay = JSON.parse(readFileSync('artifacts/souldesk-grid-release.json', 'utf8'));
+  if (overlay.bundle?.createUpdaterArtifacts !== true || overlay.identifier || overlay.productName) {
+    throw new Error('完整包须沿用正式应用标识及更新签名');
+  }
+  const output = mkdtempSync(resolve('artifacts/verified-installer-'));
+  const sevenZip = join(process.env.ProgramFiles ?? '', '7-Zip', '7z.exe');
+  execFileSync(existsSync(sevenZip) ? sevenZip : '7z', ['x', '-y', '-bd', '-o' + output, installer], { stdio: 'pipe' });
+  const files = new Set();
+  const compare = (source, name) => {
+    const actual = join(output, name);
+    if (!existsSync(actual) || !readFileSync(source).equals(readFileSync(actual))) {
+      throw new Error(`安装资源缺失或与构建输入不一致：${name}`);
+    }
+    files.add(name);
+  };
+  for (const [source, target] of Object.entries({ ...base, ...overlay.bundle.resources })) {
+    const input = resolve('src-tauri', source);
+    if (target.endsWith('/')) {
+      for (const file of readdirSync(input, { recursive: true })) {
+        if (statSync(join(input, file)).isFile()) compare(join(input, file), target + file.replaceAll('\\', '/'));
+      }
+    } else compare(input, target);
+  }
+  const { bundleMarkerEquivalent } = await import('./verify-upgrade.mjs');
+  if (!bundleMarkerEquivalent(readFileSync('src-tauri/target/release/souldesk.exe'), readFileSync(join(output, 'souldesk.exe')))) {
+    throw new Error('安装包内宿主与本轮构建不一致');
+  }
+  files.add('souldesk.exe');
+  verifyFullBundle(files);
+  compare('src-tauri/desktop-grid-winui/deskbox.patch', grid + 'source/deskbox.patch');
+  console.log(`完整包已核对 ${files.size} 项，解包目录 ${output}`);
+}
 
 export function createUpdateManifest({ version, installerName, signature, notes, createdAt }) {
   const entry = {
@@ -94,11 +140,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const verifyDraft = process.argv.includes('--verify-draft');
   if (verifyDraft || process.argv.includes('--verify-installer')) {
     const dir = resolve('src-tauri/target/release/bundle/nsis');
-    const files = readdirSync(dir).filter(name => name.endsWith(`_${pkg.version}_x64-setup.exe`));
+    const files = readdirSync(dir).filter(name => name === `SoulDesk_${pkg.version}_x64-setup.exe`);
     if (files.length !== 1) throw new Error('未找到唯一的本版本Windows安装包');
     const file = join(dir, files[0]);
     const signature = readFileSync(`${file}.sig`);
     const digest = verifySignedArtifact(readFileSync(file), config.plugins.updater.pubkey, signature.toString('utf8'), pkg.version);
+    await verifyPackagedResources(file, config.bundle.resources);
     console.log(`安装包与签名通过：${file}\nSHA-256：${digest}`);
     if (verifyDraft) {
       const releaseId = Number(process.env.RELEASE_ID);

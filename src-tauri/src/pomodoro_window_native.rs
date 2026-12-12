@@ -16,15 +16,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
-    menu::{CheckMenuItem, Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
+    menu::{CheckMenuItem, Menu, MenuItem, Submenu},
     webview::NewWindowResponse,
     AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use uuid::Uuid;
 
 struct Tray {
-    _icon: TrayIcon,
+    submenu: Submenu<tauri::Wry>,
     hidden: CheckMenuItem<tauri::Wry>,
 }
 struct Ticket {
@@ -278,9 +277,6 @@ fn id(owner: &Owner, action: &str) -> String {
         owner.instance, owner.presentation, action
     )
 }
-fn tray_id(owner: &Owner) -> String {
-    id(owner, "tray")
-}
 struct Native<'a> {
     app: &'a AppHandle,
     coordinator: &'a Coordinator,
@@ -299,6 +295,8 @@ impl Native<'_> {
             return Ok(());
         }
         let app = self.app;
+        let open = MenuItem::with_id(app, id(&s.owner, "open"), "打开专用窗", true, None::<&str>)
+            .map_err(err)?;
         let home = MenuItem::with_id(app, id(&s.owner, "home"), "主页", true, None::<&str>)
             .map_err(err)?;
         let hidden = CheckMenuItem::with_id(
@@ -316,47 +314,26 @@ impl Native<'_> {
             .map_err(err)?;
         let close = MenuItem::with_id(app, id(&s.owner, "close"), "关闭专用窗", true, None::<&str>)
             .map_err(err)?;
-        let menu = Menu::with_items(app, &[&home, &hidden, &add, &reset, &close]).map_err(err)?;
-        let owner = s.owner.clone();
-        let icon = TrayIconBuilder::with_id(tray_id(&owner))
-            .icon(tauri::image::Image::new_owned(
-                include_bytes!("../component-assets/pomodoro-tray.rgba").to_vec(),
-                32,
-                32,
-            ))
-            .tooltip("SoulDesk · 番茄钟")
-            .menu(&menu)
-            .show_menu_on_left_click(false)
-            .on_tray_icon_event(move |tray, event| {
-                let app = tray.app_handle();
-                let c = &app.state::<Core>().pomodoro_windows;
-                match event {
-                    TrayIconEvent::Enter { .. } | TrayIconEvent::Leave { .. } => {
-                        let inside = matches!(event, TrayIconEvent::Enter { .. });
-                        let _ = c
-                            .service
-                            .book
-                            .lock()
-                            .map(|mut b| b.hover(&owner, true, inside, c.now()));
-                        c.kick(app);
-                    }
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } => c.queue_action(app, owner.clone(), "open".into()),
-                    _ => {}
-                }
-            })
-            .build(app)
-            .map_err(|_| "NATIVE_ERROR: 番茄托盘创建失败")?;
-        self.coordinator.runtime.lock().map_err(err)?.trays.insert(
-            label,
-            Tray {
-                _icon: icon,
-                hidden,
-            },
-        );
+        let submenu = Submenu::with_id_and_items(
+            app,
+            id(&s.owner, "menu"),
+            format!(
+                "番茄钟 · {}",
+                s.owner.instance.chars().take(6).collect::<String>()
+            ),
+            true,
+            &[&open, &home, &hidden, &add, &reset, &close],
+        )
+        .map_err(err)?;
+        let main = app.state::<Menu<tauri::Wry>>();
+        let before_quit = main.items().map_err(err)?.len().saturating_sub(1);
+        main.insert(&submenu, before_quit).map_err(err)?;
+        self.coordinator
+            .runtime
+            .lock()
+            .map_err(err)?
+            .trays
+            .insert(label, Tray { submenu, hidden });
         Ok(())
     }
 }
@@ -459,14 +436,27 @@ impl Driver for Native<'_> {
     }
     fn destroy(&mut self, owner: &Owner) -> AppResult<bool> {
         let label = owner.label();
-        // manager仍持有托盘资源，必须显式remove，不能只drop本地clone。
-        self.app.remove_tray_by_id(&tray_id(owner));
-        self.coordinator
+        // 原生菜单调用可能调度到主线程，不能持有协调器锁等待。
+        let submenu = self
+            .coordinator
             .runtime
             .lock()
             .map_err(err)?
             .trays
-            .remove(&label);
+            .get(&label)
+            .map(|tray| tray.submenu.clone());
+        if let Some(submenu) = submenu {
+            self.app
+                .state::<Menu<tauri::Wry>>()
+                .remove(&submenu)
+                .map_err(err)?;
+            self.coordinator
+                .runtime
+                .lock()
+                .map_err(err)?
+                .trays
+                .remove(&label);
+        }
         self.app
             .state::<Core>()
             .sessions
@@ -489,8 +479,7 @@ impl Driver for Native<'_> {
             }
             hidden?;
         }
-        let done = self.app.get_webview_window(&label).is_none()
-            && self.app.tray_by_id(&tray_id(owner)).is_none();
+        let done = self.app.get_webview_window(&label).is_none();
         if done {
             let mut r = self.coordinator.runtime.lock().map_err(err)?;
             r.destroying.remove(&label);

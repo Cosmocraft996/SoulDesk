@@ -2,7 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { createUpdateManifest, verifyRelease, verifyReleaseDraft, verifySignedArtifact, releaseRepository } from './release.mjs';
+import { createUpdateManifest, verifyFullBundle, verifyRelease, verifyReleaseDraft, verifySignedArtifact, releaseRepository } from './release.mjs';
+
+test('签名包缺少格子、运行库、源码、许可或宿主资源时均不得发布', () => {
+  const base = ['souldesk.exe', 'notification-icon.png', 'souldesk-float-blue.ico', 'market-alert-sounds/aicoin-default.mp3'];
+  const files = new Set([...base, ...['SoulDeskGridWinUI.exe', 'SoulDeskGridWinUI.dll', 'SoulDeskGridWinUI.pri',
+    'SoulDeskGridWinUI.deps.json', 'SoulDeskGridWinUI.runtimeconfig.json', 'Microsoft.ui.xaml.dll',
+    'Microsoft.WindowsAppRuntime.dll', 'coreclr.dll', 'hostfxr.dll', 'source/deskbox-upstream.zip',
+    'source/deskbox.patch', 'source/LICENSE', 'source/README.md'].map(name => 'desktop-grid-winui/' + name)]);
+  verifyFullBundle(files);
+  assert.throws(() => verifyFullBundle(new Set(base)), /SoulDeskGridWinUI/);
+  for (const item of files) {
+    const partial = new Set(files);
+    partial.delete(item);
+    assert.throws(() => verifyFullBundle(partial), /缺少资源/);
+  }
+});
 const config = { version: '0.5.0', identifier: 'local.souldesk.desktop', bundle: { createUpdaterArtifacts: true, targets: ['nsis'] }, plugins: { updater: { pubkey: 'test-public-key', requireSignedVersion: true, endpoints: [`https://github.com/${releaseRepository}/releases/latest/download/latest.json`] } } };
 test('打包拒绝版本错配、错误标签、其他仓库更新源和未签名构建', () => {
   assert.equal(verifyRelease('0.5.0', '0.5.0', config, 'refs/tags/v0.5.0'), 'v0.5.0');
