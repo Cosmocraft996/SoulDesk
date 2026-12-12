@@ -70,7 +70,7 @@ namespace SoulDesk.DesktopGrid
             return new
             {
                 app.Active, app.CanEnable, app.Status, app.Hotkey, app.Isolated,
-                CanUndo = app.Store.CanUndo,
+                CanUndo = app.Store.CanUndo, SnapshotTime = app.Store.SnapshotTime,
                 state.AutoSort, state.IncludePublic, state.SearchIndexed, state.EverythingCli,
                 state.DefaultCollapseMode, state.CapsuleBar, state.CapsuleSpacing, state.CoordinatedMove,
                 state.NewWidgetMonitor, state.Preferences, StackRuleCount = state.StackRules.Count,
@@ -79,6 +79,7 @@ namespace SoulDesk.DesktopGrid
                 Boxes = state.Boxes.Select(box => new
                 {
                     box.Id, Name = box.Current().Name, box.Active, box.Hidden, box.DisplayMode,
+                    OpacityOverride = box.OpacityOverride,
                     box.BoundMonitor, box.LocksPosition, box.LocksSize, box.ExpansionDirection, box.CapsuleWidth,
                     box.GroupNavigation, box.GroupTitleDisplay, box.GroupWheel, GroupHover = box.GroupHoverOverride ??
                         (box.GroupHover ? (bool?)true : null),
@@ -133,7 +134,7 @@ namespace SoulDesk.DesktopGrid
                         box.SetCollapseMode(request.Value);
                     }, true);
                     return;
-                case "name": case "list": case "icon-size": case "stack": case "sort": case "folder-open":
+                case "name": case "list": case "icon-size": case "stack": case "sort": case "folder-open": case "opacity":
                 case "position-lock": case "size-lock": case "hidden": case "direction": case "reset-width":
                 case "group-navigation": case "group-title": case "group-wheel": case "group-hover": case "bind":
                     GridRendererSession.ApplySetting(app.Store,
@@ -219,7 +220,17 @@ namespace SoulDesk.DesktopGrid
                     if (!app.Isolated) return () => manager.OpenSettingsAction(request.Key);
                     break;
                 case "storage": return app.OpenOrganizationDirectory;
-                case "undo": app.Undo(); return null;
+                case "snapshot-save":
+                    app.Store.SaveSnapshot(request.Value);
+                    return null;
+                case "snapshot-restore":
+                    app.Store.RestoreSnapshot(request.Value);
+                    app.RefreshAfterSettings();
+                    return null;
+                case "undo":
+                    if (!app.Store.Undo()) throw new InvalidOperationException("没有可撤销的布局修改。");
+                    app.RefreshAfterSettings();
+                    return null;
                 case "background-pick": return () => PickBackground(manager);
             }
             throw new InvalidOperationException("桌面格子不支持该命令。");

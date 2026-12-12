@@ -1061,17 +1061,21 @@ pub(super) async fn execute_live_residency(
         .unwrap_or_else(|error| json!({"error":error}));
     if let Some((shared, _)) = settings_browser {
         report["settingsBrowser"]["profiles"] = verify_settings_profile(app, shared, panel).await?;
+    } else {
+        drop(panel);
     }
     let mut rounds = Vec::new();
     for index in 0..3 {
         let previous = app.get_webview_window("panel").ok_or("面板未打开")?;
         let previous_hwnd = crate::desktop_native::handle(&previous)?;
+        drop(previous);
         let opened_memory = memory()?;
         let closing_at = Instant::now();
         window(app, windows::collapse).await?;
         let hidden_at = Instant::now();
         tokio::time::sleep(Duration::from_millis(1200)).await;
         let hidden_memory = memory()?;
+        let sampled_ms = hidden_at.elapsed().as_millis();
         let closed = windows::open_panel_window(app).is_none() && sessions()? == 0;
         let detached = if retained {
             empty_shell(app).await?
@@ -1082,6 +1086,22 @@ pub(super) async fn execute_live_residency(
             return Err(format!(
                 "收起后会话或 iframe 未回收（逻辑关闭 {closed}，组件卸载 {detached}）"
             ));
+        }
+        // 先保留固定采样点，再单独跟踪异常进程。后续归零不覆盖原断言。
+        if c.market_hidden_panel_compare() == Some(true) && hidden_memory.webview_processes > 0 {
+            let mut tail = Vec::new();
+            while hidden_at.elapsed() < Duration::from_secs(5) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let sample = memory()?;
+                tail.push(json!({"afterCloseMs":hidden_at.elapsed().as_millis(),"memory":sample}));
+                if sample.webview_processes == 0 {
+                    break;
+                }
+            }
+            report["closeAnomaly"] = json!({"round":index+1,"sampledMs":sampled_ms,
+                "hiddenMemory":hidden_memory,"closedSessions":sessions()?,"followUp":tail});
+            super::save(c, report)?;
+            return Err("关栏 1.2 秒仍有 WebView2，已单独记录后续释放情况".into());
         }
         if low_memory && panel_memory_target(app).await? != 1 {
             return Err("关栏后 WebView2 未进入低内存目标".into());
@@ -1141,6 +1161,7 @@ pub(super) async fn execute_live_residency(
         reopened["hiddenPrivateBytes"] = json!(hidden_memory.total());
         reopened["memory"] = json!(memory()?);
         reopened["hiddenMemory"] = json!(hidden_memory);
+        reopened["hiddenSampleMs"] = json!(sampled_ms);
         reopened["closedSessions"] = json!(0);
         rounds.push(reopened);
         report["reopens"] = json!(rounds);
@@ -1889,10 +1910,24 @@ async fn verify_native_chart_click(
         return Err(format!("详情首次加载换发了会话：{}", chart["sessionOpens"]));
     }
     let native = &chart["nativeFrame"];
+    // 缺周期缓存须专门选用冷详情验收，默认仍要求首帧同时带报价和 K 线。
+    let cold_detail = std::env::args().any(|arg| arg == "--market-check-cold-detail");
+    let first_plot = ["nativeFrames", "nativeRefreshes"]
+        .into_iter()
+        .flat_map(|key| chart[key].as_array().into_iter().flatten())
+        .filter(|frame| frame["charts"] == 1 && frame["quotes"] == 1)
+        .filter_map(|frame| frame["paintedMs"].as_u64())
+        .min();
+    let quote_ms = native["paintedMs"].as_u64();
+    let component_ms = chart["componentPaintedMs"].as_u64();
     if native["quotes"] != 1
-        || native["charts"] != 1
-        || native["paintedMs"].as_u64() >= chart["firstSessionOpenedMs"].as_u64()
-        || native["paintedMs"].as_u64() >= chart["componentPaintedMs"].as_u64()
+        || native["charts"] != if cold_detail { 0 } else { 1 }
+        || quote_ms.is_none()
+        || quote_ms >= chart["firstSessionOpenedMs"].as_u64()
+        || quote_ms >= component_ms
+        || first_plot.is_none()
+        || first_plot >= component_ms
+        || (cold_detail && first_plot <= quote_ms)
     {
         return Err(format!(
             "详情原生首帧未先于网页显示实时报价和 K 线：{chart}"
@@ -2006,6 +2041,7 @@ async fn verify_native_chart_click(
         "detailCandlesAfterClickMs":chart["firstCandlesMs"],"detailSessionAfterClickMs":chart["firstSessionOpenedMs"],
         "detailWebviewReadyAfterClickMs":chart["detailWebviewReadyMs"],"detailSnapshot":chart["detailSnapshot"],
         "detailNativeFrame": native,"detailNativeFrameReleased":true,
+        "detailColdQuoteFirst":cold_detail,"detailFirstNativeCandlesMs":first_plot,
         "detailOwnedFrameAfterClickMs":owned_at.saturating_duration_since(sent_at).as_millis(),
         "detailFrameBounds":early_rect,"detailBeforePanelOpenFinished":early_before_panel,
         "detailBootstrap":chart["bootstrap"],"detailComponentPaintedAfterClickMs":chart["componentPaintedMs"],

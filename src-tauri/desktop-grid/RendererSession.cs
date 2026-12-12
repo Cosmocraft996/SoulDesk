@@ -414,6 +414,15 @@ namespace SoulDesk.DesktopGrid
                         tab.Name = name;
                         break;
                     case "list": tab.List = ReadSwitch(request.Value); break;
+                    case "opacity":
+                        int opacity = 90;
+                        if (request.Value != null && (!int.TryParse(request.Value,
+                            System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
+                            out opacity) || opacity < 35 || opacity > 100))
+                            throw new InvalidOperationException("单格不透明度必须为 35～100 的整数。");
+                        current.Opacity = opacity;
+                        current.UseCustomOpacity = request.Value != null;
+                        break;
                     case "icon-size":
                         double size;
                         if (request.Value == null)

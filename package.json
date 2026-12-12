@@ -1,7 +1,7 @@
 {
   "name": "souldesk",
   "private": true,
-  "version": "0.5.21",
+  "version": "0.5.22",
   "type": "module",
   "packageManager": "pnpm@11.25.0",
   "engines": {
@@ -12,6 +12,7 @@
     "dev:web": "vite --host 127.0.0.1",
     "check": "node scripts/repository-policy.mjs && tsc --noEmit && node scripts/desktop.mjs fmt -- --check",
     "test": "pnpm test:web && node scripts/desktop.mjs test --locked",
+    "verify:panel-regression": "node scripts/verify-panel-regression.mjs",
     "test:web": "node --test src/widget-url.test.ts src/widget-permissions.test.ts src/panel-layout.test.ts scripts/panel-groups-dom.test.mjs scripts/release.test.mjs scripts/verification-contract.test.mjs scripts/capabilities.test.mjs scripts/child-cleanup.test.mjs scripts/shorten-soak.test.mjs scripts/verify-upgrade.test.mjs scripts/repository-policy.test.mjs sdk/host.test.js sdk/runtime.test.js",
     "build:web": "tsc --noEmit && vite build",
     "build": "pwsh -NoProfile -File scripts/build-desktop-grid-winui.ps1 -Release -BuildInstaller",

@@ -14,12 +14,14 @@ type GridFileTab = {
   Sort: string; FolderOpen: string | null; AutoStack: boolean | null; Artwork: Record<string, string>;
 };
 type GridBox = {
+  OpacityOverride: number | null;
   Id: string; Name: string; Active: string | null; Hidden: boolean; DisplayMode: string;
   BoundMonitor: string | null; LocksPosition: boolean; LocksSize: boolean; ExpansionDirection: string | null;
   CapsuleWidth: number | null; GroupNavigation: string | null; GroupTitleDisplay: string | null;
   GroupWheel: boolean | null; GroupHover: boolean | null; Tabs: GridFileTab[];
 };
 type GridState = {
+  SnapshotTime: string | null;
   Active: boolean; CanEnable: boolean; Status: string; Hotkey: boolean; Isolated: boolean; CanUndo: boolean;
   AutoSort: boolean; IncludePublic: boolean; SearchIndexed: boolean; EverythingCli: string | null;
   DefaultCollapseMode: string; CapsuleBar: string | null; CapsuleSpacing: number; CoordinatedMove: boolean;
@@ -108,6 +110,8 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
   const [error, setError] = useState('');
   const [boxId, setBoxId] = useState('');
   const [fileTabId, setFileTabId] = useState('');
+  const [pending, setPending] = useState<{ action: 'save' | 'restore'; stamp: string } | null>(null);
+  const snapshotAction = pending && pending.stamp === state?.SnapshotTime ? pending.action : null;
   const queue = useRef(Promise.resolve());
   const reading = useRef(false);
   const changing = useRef(false);
@@ -141,6 +145,7 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
 
   useEffect(() => {
     mounted.current = true;
+    setPending(null);
     const read = () => { void run({ Action: 'read' }, true); };
     read();
     window.addEventListener('focus', read);
@@ -176,6 +181,7 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
   const numeric = (label: string, value: string, min: number, max: number, step: number, save: (value: string) => void) =>
     <NumberEditor label={label} value={value} min={min} max={max} step={step} disabled={disabled} save={save} />;
   const readPreference = (key: string) => preferenceValue(state?.Preferences ?? {}, key);
+  const globalOpacity = Math.round(Number(readPreference('WidgetOpacity')) * 100);
   const capsuleOverrides = state?.Boxes.filter(box =>
     box.DisplayMode !== 'System' || box.ExpansionDirection !== null || box.CapsuleWidth !== null).length ?? 0;
 
@@ -231,6 +237,23 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
       case 'Settings.Search.Everything.Title':
         return <>{button('选择 es.exe', 'everything-pick', disabled || !!state?.Isolated)}
           <button type="button" disabled={disabled || !state?.EverythingCli} onClick={() => setting('everything-clear', null)}>清除</button></>;
+      case 'Settings.DataBackup.Snapshots.Title': {
+        const stamp = state?.SnapshotTime ?? null;
+        const apply = (action: 'save' | 'restore') => {
+          setPending(null);
+          void run({ Action: 'command', Key: `snapshot-${action}`, Value: stamp });
+        };
+        return snapshotAction ? <>
+          <button type="button" disabled={disabled} onClick={() => setPending(null)}>取消</button>
+          <button type="button" disabled={disabled || !stamp} onClick={() => apply(snapshotAction)}>
+            {snapshotAction === 'restore' ? '确认恢复布局' : '确认替换快照'}
+          </button>
+        </> : <>
+          <button type="button" disabled={disabled} onClick={() => stamp ? setPending({ action: 'save', stamp }) : apply('save')}>保存快照</button>
+          <button type="button" disabled={disabled || !stamp} onClick={() => stamp && setPending({ action: 'restore', stamp })}>恢复快照</button>
+          {button('撤销上次布局', 'undo', disabled || !state?.CanUndo)}
+        </>;
+      }
       case 'Settings.DataBackup.Export': return <>{button('导入布局', 'backup-import')}{button('导出布局', 'backup-export')}</>;
       default: return null;
     }
@@ -243,7 +266,11 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
       if (integratedRows.has(item.Key)) return children;
       const editor = editorFor(item);
       const navigationOnly = item.Route || children.length > 0;
-      const description = item.Key === 'Settings.Search.Everything.Title' && state?.EverythingCli
+      const description = item.Key === 'Settings.DataBackup.Snapshots.Title'
+        ? snapshotAction === 'restore' ? '将恢复格子、位置、外观和文件引用。原文件、自动整理和搜索来源保持不变。'
+          : snapshotAction === 'save' ? '仅保留一份本机快照。确认后会替换旧快照。'
+          : `${state?.SnapshotTime ? '保存于 ' + new Date(state.SnapshotTime).toLocaleString() + '。' : ''}只保存布局、外观和文件引用，不复制原文件。`
+        : item.Key === 'Settings.Search.Everything.Title' && state?.EverythingCli
         ? state.EverythingCli : item.Description;
       const title = item.Key === 'Settings.Capsule.Overrides.Empty.Title' ? '单格覆盖' :
         item.Key === 'Settings.WidgetGroups.Existing.Empty.Title' ? '已有格子组' : item.Title;
@@ -298,6 +325,14 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
           {row('单格胶囊', <>{select('单格展开方向', box.ExpansionDirection ?? '',
             [['', '跟随全局'], ['Auto', '自动'], ['Down', '向下'], ['Up', '向上']], value => boxAction('box', 'direction', value || null))}
             <button type="button" disabled={disabled || box.CapsuleWidth === null} onClick={() => boxAction('box', 'reset-width')}>恢复默认宽度</button></>)}
+          {row('单格不透明度', <>
+            {select('不透明度来源', box.OpacityOverride == null ? 'global' : 'custom',
+              [['global', `跟随全局（${globalOpacity}%）`], ['custom', '独立设置']],
+              value => boxAction('box', 'opacity', value === 'global' ? null : String(Math.max(35, globalOpacity))))}
+            {box.OpacityOverride != null && <><NumberEditor key={box.Id} label="单格不透明度百分比"
+              value={String(box.OpacityOverride)} min={35} max={100} step={1} disabled={disabled}
+              save={value => boxAction('box', 'opacity', value)} />%</>}
+          </>, '独立设置范围为 35%～100%。恢复跟随全局会保留底色和材质。')}
           {row('底色与透明度', <button type="button" disabled={disabled} onClick={() => boxAction('command', 'appearance')}>调整</button>)}
         </>}
       </SettingsGroup>

@@ -156,6 +156,8 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
         const { Action, Key, Value } = args.request;
         if (Action === 'enabled') grid.Active = Value === 'true';
         if (Action === 'setting') grid.Preferences[Key] = Value;
+        if (Action === 'box' && Key === 'opacity') grid.Boxes[0].OpacityOverride = Value == null ? null : Number(Value);
+        if (Key === 'snapshot-save') grid.SnapshotTime = '2026-12-12T12:20:00.000Z';
         return structuredClone(grid);
       }
       if (command === 'notification_settings') {
@@ -282,6 +284,47 @@ test('桌面格子使用独立设置分类，暂停时可保存并从同一入�
     await click(textButton(document, '桌面与侧栏'));
     assert.equal(document.querySelector('#grid-status'), null);
     assert.equal(textButton(document, '恢复 Windows 桌面图标'), undefined);
+  } finally { await f.close(); }
+});
+
+test('格子主设置支持独立不透明度、恢复跟随和确认快照，刷新后不能沿用旧确认', async () => {
+  const f = await fixture({ query: '?tab=grid-general' });
+  const refresh = () => act(async () => window.dispatchEvent(new Event('focus')));
+  const choose = value => act(async () => {
+    const input = button('不透明度来源');
+    input.value = value;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const press = label => click(textButton(document, label));
+  const requests = () => f.calls.filter(([name, args]) => name === 'desktop_grid_settings' && args.request.Action !== 'read')
+    .map(([, args]) => args.request);
+  try {
+    f.grid.Boxes = [{ Id: 'a', Active: 'b', Name: '测试', DisplayMode: 'System',
+      Tabs: [{ Id: 'b', Name: '测试', Artwork: {}, Sort: 'manual', List: false }] }];
+    f.grid.Preferences.WidgetOpacity = '0.75';
+    await refresh();
+    assert.equal(button('不透明度来源').value, 'global');
+    await choose('custom');
+    assert.equal(button('单格不透明度百分比').value, '75');
+    await choose('global');
+    assert.deepEqual(requests().map(r => [r.Box, r.Tab, r.Value]), [['a', 'b', '75'], ['a', 'b', null]]);
+    assert.equal(f.grid.Preferences.WidgetOpacity, '0.75');
+    await press('搜索与维护');
+    assert.equal(textButton(document, '恢复快照').disabled, true);
+    await press('保存快照');
+    assert.equal(requests().at(-1).Key, 'snapshot-save');
+    await press('保存快照');
+    assert.ok(textButton(document, '确认替换快照'));
+    await press('取消');
+    await press('恢复快照');
+    assert.ok(textButton(document, '确认恢复布局'));
+    f.grid.SnapshotTime = '2026-12-12T12:21:00.000Z';
+    await refresh();
+    assert.equal(textButton(document, '确认恢复布局'), undefined);
+    assert.equal(requests().length, 3);
+    await press('恢复快照');
+    await press('确认恢复布局');
+    assert.deepEqual(requests().at(-1), { Action: 'command', Key: 'snapshot-restore', Value: f.grid.SnapshotTime });
   } finally { await f.close(); }
 });
 

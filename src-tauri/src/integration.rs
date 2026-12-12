@@ -199,8 +199,31 @@ impl Config {
             && std::env::args().any(|arg| arg == "--widgetjs-check-package=market")
     }
     pub fn panel_shortcut_enabled(&self) -> bool {
-        // 人工验收需要真实开关面板；自动专项仍不占用正常程序的快捷键。
-        !self.standalone_check() || self.mode == "widgetjs-manual"
+        !self.independent_launch() || self.mode == "widgetjs-manual"
+    }
+
+    // 并排体验沿用日常行情与原生绘制路径，不占用已安装版本的单实例入口和快捷键。
+    pub fn independent_launch(&self) -> bool {
+        self.standalone_check() || self.mode == "trial"
+    }
+
+    pub(crate) fn lock_trial(&self) -> AppResult<Option<std::fs::File>> {
+        if self.mode != "trial" {
+            return Ok(None);
+        }
+        // Windows 上仅追加的句柄不能加独占锁。和常驻核心一样使用可读写、非截断句柄。
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join("trial.lock"))
+            .map_err(err)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err("该隔离体验目录已被占用".into()),
+            Err(error) => Err(err(error)),
+        }
     }
 
     pub fn standalone_check(&self) -> bool {
@@ -276,6 +299,7 @@ pub fn parse(args: &[String]) -> AppResult<Option<Config>> {
         "--desktop-integration-widgetjs" => "widgetjs",
         "--desktop-integration-widgetjs-resume" => "widgetjs-resume",
         "--desktop-integration-widgetjs-manual" => "widgetjs-manual",
+        "--desktop-integration-trial" => "trial",
         "--desktop-integration-official-gallery" => "official-gallery",
         "--desktop-sandbox" => "manual",
         "--desktop-grid-preview" => "grid-preview",
@@ -290,7 +314,10 @@ pub fn parse(args: &[String]) -> AppResult<Option<Config>> {
     if !path.is_absolute() {
         return Err("隔离路径必须为绝对路径".into());
     }
-    let root = if matches!(mode, "manual" | "widgetjs-manual" | "grid-preview") {
+    let root = if matches!(
+        mode,
+        "manual" | "widgetjs-manual" | "grid-preview" | "trial"
+    ) {
         path.clone()
     } else {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -3970,7 +3997,7 @@ pub fn start(app: &AppHandle) {
     };
     if matches!(
         c.mode.as_str(),
-        "manual" | "widgetjs-manual" | "grid-preview"
+        "manual" | "widgetjs-manual" | "grid-preview" | "trial"
     ) {
         return;
     }
@@ -4015,6 +4042,30 @@ pub fn start(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trial_needs_a_marked_root_and_keeps_desktop_shortcuts_free() {
+        let root =
+            std::env::temp_dir().join(format!("desktop-integration-{}", uuid::Uuid::new_v4()));
+        let args = vec![
+            "souldesk".into(),
+            "--desktop-integration-trial".into(),
+            root.to_string_lossy().into_owned(),
+        ];
+        assert!(parse(&args).is_err());
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("isolated-test-data.marker"), b"trial").unwrap();
+        let config = parse(&args).unwrap().unwrap();
+        assert_eq!(config.root, root);
+        assert!(config.independent_launch());
+        assert!(!config.panel_shortcut_enabled());
+        assert!(!config.standalone_check());
+        assert!(!config.market_check());
+        let owner = config.lock_trial().unwrap().unwrap();
+        assert_eq!(config.lock_trial().unwrap_err(), "该隔离体验目录已被占用");
+        drop(owner);
+        assert!(config.lock_trial().unwrap().is_some());
+    }
+
     #[test]
     fn manual_panel_shortcut_is_enabled_without_enabling_automatic_checks() {
         for mode in ["manual", "widgetjs-manual", "first", "resume", "surface"] {

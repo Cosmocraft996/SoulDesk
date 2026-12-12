@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 // 只汇总同口径的展示进程。保留逐轮结果，不把网络等待计为原生绘制。
-export function summarizePanel(data) {
+export function summarizePanel(data, includePhases = false) {
   if (data.status !== 'passed' || data.normalDatabaseOpened !== false ||
       data.desktopRestore?.panel?.early !== true || data.retained !== false ||
       !Array.isArray(data.reopens) || !data.reopens.length) {
@@ -27,6 +27,16 @@ export function summarizePanel(data) {
       firstFreshQuoteMs: sample.firstFreshQuoteMs, closeMs: sample.closeActionMs,
       hostPrivateMiB: hidden.hostPrivateBytes / 1048576, openWebviewPrivateMiB: memory.webviewPrivateBytes / 1048576,
     };
+    if (includePhases) {
+      const phases = sample.openPhases;
+      if (!phases?.createdWebView || phases.reusedWebView !== false || !(phases.slideFrames > 0)) {
+        throw new Error('网页复用方式或滑动口径不同');
+      }
+      Object.assign(row, {
+        webviewCreateMs: phases.webviewCreateMs, webviewReadyMs: phases.webviewReadyMs,
+        firstCandlesMs: sample.firstCandlesMs, slideMs: phases.slideMs, slideFrames: phases.slideFrames,
+      });
+    }
     if (!Object.values(row).every(n => Number.isFinite(n) && n >= 0) || row.nativeMs >= row.componentMs) {
       throw new Error('首帧交接或资源采样不完整');
     }
@@ -41,6 +51,32 @@ export function summarizePanel(data) {
     metrics[key] = { samples: samples.map(n => +n.toFixed(2)), median: +median.toFixed(2) };
   }
   return { version: data.version, source: data.source, alert, metrics };
+}
+
+// 严格配对用于新采集；历史单份报告仍可单独汇总。
+export function comparePanels(first, second) {
+  const [before, after] = [first, second].map(data => {
+    const summary = summarizePanel(data, true);
+    const detail = data.multipleCards?.nativeChart;
+    const expiry = data.afterExpiry;
+    if (data.reopens.length !== 3 || !data.source || !data.version ||
+        data.desktopRestore.batch !== true || expiry?.panelDestroyed !== true || expiry.panelSessions !== 0 ||
+        data.closeAnomaly || detail?.detailNativeFrame?.quotes !== 1 || detail.detailNativeFrame.charts !== 1 ||
+        detail.detailNativeFrameReleased !== true || !(detail.detailNativeFrame.paintedMs < detail.detailComponentPaintedAfterClickMs) ||
+        !Array.isArray(data.memoryAfterExpiry) || data.memoryAfterExpiry.length < 2 ||
+        ![expiry, ...data.memoryAfterExpiry].every(row => Number.isFinite(row.observedMs) && row.observedMs > 0 &&
+          Number.isSafeInteger(row.privateBytes) && row.privateBytes > 0)) {
+      throw new Error('热重开、行情详情或关栏回收证据不完整');
+    }
+    return { ...summary, detailNativeMs: detail.detailNativeFrame.paintedMs,
+      afterClose: [expiry, ...data.memoryAfterExpiry].map(row => ({
+        observedMs: row.observedMs, hostPrivateMiB: +(row.privateBytes / 1048576).toFixed(2),
+      })) };
+  });
+  if (before.source !== after.source) throw new Error('两轮行情来源不同');
+  const medianDelta = Object.fromEntries(Object.keys(before.metrics).map(key =>
+    [key, +(after.metrics[key].median - before.metrics[key].median).toFixed(2)]));
+  return { before, after, medianDelta };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -922,42 +922,6 @@ unsafe fn draw_detail(dc: HDC, bounds: RECT, dpi: u32, chart: &DetailContent) ->
         right: bounds.right - px(104),
         bottom: bounds.bottom - px(28),
     };
-    let Some((first, _)) = chart.candles.first() else {
-        return (0, 0);
-    };
-    let Some((last, _)) = chart.candles.last().filter(|(last, _)| last > first) else {
-        return (0, 0);
-    };
-    if plot.right <= plot.left || plot.bottom <= plot.top {
-        return (0, 0);
-    }
-    let low = chart
-        .candles
-        .iter()
-        .map(|(_, values)| values[2])
-        .fold(f64::INFINITY, f64::min);
-    let high = chart
-        .candles
-        .iter()
-        .map(|(_, values)| values[1])
-        .fold(f64::NEG_INFINITY, f64::max);
-    let spread = (high - low).max(high.abs() * 0.001);
-    let (low, high) = (low - spread * 0.08, high + spread * 0.08);
-    if !(high > low && low.is_finite() && high.is_finite()) {
-        return (0, 0);
-    }
-    let y = |price: f64| {
-        plot.bottom
-            - ((price - low) / (high - low) * f64::from(plot.bottom - plot.top)).round() as i32
-    };
-    let x = |at: u64| {
-        plot.left
-            + px(8)
-            + ((at - first) as f64 / (last - first) as f64
-                * f64::from((plot.right - plot.left - px(16)).max(1)))
-            .round() as i32
-    };
-    let width = ((plot.right - plot.left) / (chart.candles.len() as i32 * 2)).clamp(1, px(14));
     unsafe {
         let fg = rgb(231, 240, 251);
         let dim = rgb(144, 166, 192);
@@ -1008,6 +972,69 @@ unsafe fn draw_detail(dc: HDC, bounds: RECT, dpi: u32, chart: &DetailContent) ->
             if chart.fresh { fg } else { dim },
             true,
         );
+        let charts = if chart.candles.len() >= 2 {
+            draw_detail_plot(dc, bounds, plot, dpi, chart, dim)
+        } else {
+            // 缺少当前周期的历史时只显示报价，不把其他周期或占位图算作 K 线。
+            label(dc, plot, "正在加载 K 线…", dim, false);
+            0
+        };
+        if !old_font.is_null() {
+            SelectObject(dc, old_font);
+        }
+        if !font.is_null() {
+            DeleteObject(font);
+        }
+        (usize::from(chart.fresh), charts)
+    }
+}
+
+unsafe fn draw_detail_plot(
+    dc: HDC,
+    bounds: RECT,
+    plot: RECT,
+    dpi: u32,
+    chart: &DetailContent,
+    dim: u32,
+) -> usize {
+    let px = |value: i32| (f64::from(value) * f64::from(dpi.max(96)) / 96.).round() as i32;
+    let Some((first, _)) = chart.candles.first() else {
+        return 0;
+    };
+    let Some((last, _)) = chart.candles.last().filter(|(last, _)| last > first) else {
+        return 0;
+    };
+    if plot.right <= plot.left || plot.bottom <= plot.top {
+        return 0;
+    }
+    let low = chart
+        .candles
+        .iter()
+        .map(|(_, values)| values[2])
+        .fold(f64::INFINITY, f64::min);
+    let high = chart
+        .candles
+        .iter()
+        .map(|(_, values)| values[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let spread = (high - low).max(high.abs() * 0.001);
+    let (low, high) = (low - spread * 0.08, high + spread * 0.08);
+    if !(high > low && low.is_finite() && high.is_finite()) {
+        return 0;
+    }
+    let y = |price: f64| {
+        plot.bottom
+            - ((price - low) / (high - low) * f64::from(plot.bottom - plot.top)).round() as i32
+    };
+    let x = |at: u64| {
+        plot.left
+            + px(8)
+            + ((at - first) as f64 / (last - first) as f64
+                * f64::from((plot.right - plot.left - px(16)).max(1)))
+            .round() as i32
+    };
+    let width = ((plot.right - plot.left) / (chart.candles.len() as i32 * 2)).clamp(1, px(14));
+    unsafe {
         if chart.cached {
             label(
                 dc,
@@ -1082,14 +1109,8 @@ unsafe fn draw_detail(dc: HDC, bounds: RECT, dpi: u32, chart: &DetailContent) ->
                 color,
             );
         }
-        if !old_font.is_null() {
-            SelectObject(dc, old_font);
-        }
-        if !font.is_null() {
-            DeleteObject(font);
-        }
     }
-    (usize::from(chart.fresh), 1)
+    1
 }
 
 fn submit_frame(
@@ -1117,13 +1138,15 @@ fn submit_frame(
                 right: width,
                 bottom: height,
             };
-            let require_trend = regions.is_some();
+            let first_frame = regions.is_some();
             let dpi = GetDpiForWindow(hwnd);
             let shown = match content {
                 Content::Watch(content) => draw_watch(dc, bounds, dpi, content, regions),
                 Content::Detail(content) => draw_detail(dc, bounds, dpi, content),
             };
-            let result = if require_trend && shown.1 == 0 {
+            let detail_quote = matches!(content, Content::Detail(detail) if detail.candles.len() < 2)
+                && shown.0 == 1;
+            let result = if first_frame && shown.1 == 0 && !detail_quote {
                 Err(format!("行情首帧可见区域 {width}×{height} 无可绘制走势"))
             } else if UpdateLayeredWindow(
                 hwnd,
@@ -1375,7 +1398,7 @@ impl Preview {
         let Content::Detail(content) = plan.sample(&core).ok()? else {
             return None;
         };
-        if content.candles.len() < 2 {
+        if content.candles.len() < 2 && !content.fresh {
             return None;
         }
         match create(Card {

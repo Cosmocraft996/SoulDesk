@@ -119,6 +119,8 @@ namespace SoulDesk.DesktopGrid
         public string Color = "#283635";
         public int Opacity = 90;
         public bool UseCustomOpacity;
+        // 旧布局只有数值。与 WinUI 的兼容读取保持一致，不向布局增加新字段。
+        internal int? OpacityOverride { get { return UseCustomOpacity || Opacity != 90 ? (int?)Opacity : null; } }
         public List<GridTab> Tabs = new List<GridTab>();
 
         internal const string Smart = "Smart", Click = "Click", Expanded = "Expanded", SystemDefault = "System";
@@ -428,6 +430,7 @@ namespace SoulDesk.DesktopGrid
     internal sealed class GridStore
     {
         private readonly string path;
+        private readonly string snapshot;
         private GridState undo;
         internal GridState State { get; private set; }
         internal bool CanUndo { get { return undo != null; } }
@@ -436,6 +439,7 @@ namespace SoulDesk.DesktopGrid
         {
             Directory.CreateDirectory(root);
             path = Path.Combine(root, "layout.json");
+            snapshot = Path.Combine(root, "layout.snapshot.json");
             State = File.Exists(path) ? ReadLayout(path) :
                 File.Exists(path + ".bak") ? ReadLayout(path + ".bak") : GridState.Empty();
         }
@@ -477,6 +481,34 @@ namespace SoulDesk.DesktopGrid
         internal void Export(string destination)
         {
             LocalJson.Write(destination, State);
+        }
+
+        // 用户手动保留的一份快照与每次写入轮换的 .bak 分开，不接收外部路径。
+        internal string SnapshotTime
+        {
+            get { return File.Exists(snapshot) ? File.GetLastWriteTimeUtc(snapshot).ToString("o") : null; }
+        }
+
+        internal void SaveSnapshot(string expected)
+        {
+            if (SnapshotTime != expected) throw new InvalidOperationException("快照已变化，请刷新后再保存。");
+            State.Validate();
+            Export(snapshot);
+        }
+
+        internal void RestoreSnapshot(string expected)
+        {
+            if (expected == null || SnapshotTime != expected)
+                throw new InvalidOperationException("快照不存在或已经变化，请刷新后重新确认。");
+            var next = LocalJson.TryRead<GridState>(snapshot);
+            if (next == null) throw new InvalidDataException("无法读取本机快照，原布局已保留。");
+            next.Validate();
+            // 不能通过恢复历史布局重新启用自动整理、扩大扫描范围或替换检索程序。
+            next.AutoSort = State.AutoSort;
+            next.IncludePublic = State.IncludePublic;
+            next.SearchIndexed = State.SearchIndexed;
+            next.EverythingCli = State.EverythingCli;
+            Save(next, true);
         }
     }
 

@@ -5,7 +5,11 @@ import { resolve } from 'node:path';
 import { once } from 'node:events';
 import { stopOwnedChild } from './child-cleanup.mjs';
 
-const [hostPath, packagesPath, mode, savedCache, savedCatalog] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const coldDetail = args.at(-1) === '--cold-detail';
+if (coldDetail) args.pop();
+const [hostPath, packagesPath, mode, savedCache, savedCatalog] = args;
+if (coldDetail && mode !== 'hidden-panel-early') throw new Error('冷详情检查需要 hidden-panel-early');
 const shared = mode === 'native-shared';
 const settingsBrowser = mode === 'settings-shared' ? 'shared' : mode === 'settings-separate' ? 'separate' : undefined;
 const cacheSweep = mode === 'cache-sweep' ? 'sweep' : mode === 'cache-retain' ? 'retain' : undefined;
@@ -48,6 +52,7 @@ async function run(policy) {
     ...(startupCatalog ? [`--market-startup-catalog=${startupCatalog}`] : []),
     ...(desktopRestore ? [`--market-desktop-restore=${desktopRestore}`] : []),
     ...(hiddenPanel ? [`--market-hidden-panel=${hiddenPanel}`] : []),
+    ...(coldDetail ? ['--market-check-cold-detail'] : []),
   ], {
     env,
     windowsHide: true,
@@ -86,6 +91,15 @@ async function run(policy) {
     }
     if (hiddenPanel && (data.desktopRestore?.batch !== true || data.desktopRestore.panel?.early !== (hiddenPanel === 'early'))) {
       throw new Error(`宿主未完成从隐藏全部按快捷键开栏的对照（${report}）`);
+    }
+    if (coldDetail) {
+      const chart = data.multipleCards?.nativeChart;
+      if (chart?.detailColdQuoteFirst !== true || chart.detailNativeFrame?.quotes !== 1 ||
+          chart.detailNativeFrame.charts !== 0 || !chart.detailNativeFrameReleased ||
+          !(chart.detailNativeFrame.paintedMs < chart.detailFirstNativeCandlesMs &&
+            chart.detailFirstNativeCandlesMs < chart.detailComponentPaintedAfterClickMs)) {
+        throw new Error(`冷详情未依次完成实时报价、原生 K 线和网页交接（${report}）`);
+      }
     }
     if (savedCache) {
       const cold = data.coldPanel;

@@ -314,6 +314,22 @@ pub(crate) fn worker_health(root: &Path) -> Option<Value> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn supervisor_detects_a_finished_feed_even_with_another_running() {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(std::future::pending::<()>());
+        check_feed_tasks(&mut tasks).unwrap();
+        tasks.spawn(async {});
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while check_feed_tasks(&mut tasks).is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tasks.len(), 1);
+    }
+
     #[test]
     fn worker_health_reports_each_market_and_expires_after_worker_stops() {
         let root =
@@ -370,14 +386,25 @@ pub(crate) fn run_worker(args: &[String]) -> Option<AppResult<()>> {
     })
 }
 
+// 行情读取和规则消费都应贯穿核心的整个生命周期。异常退出时不写正常停止标记，
+// 由桌面的既有进程守护重新启动，通过检查点恢复，避免核心仍在发布失真的健康状态。
+fn check_feed_tasks(tasks: &mut tokio::task::JoinSet<()>) -> AppResult<()> {
+    match tasks.try_join_next() {
+        None => Ok(()),
+        Some(Ok(())) => Err("常驻行情任务意外结束".into()),
+        Some(Err(error)) => Err(format!("常驻行情任务异常：{error}")),
+    }
+}
+
 async fn run_core(store: Arc<Store>, check: bool) -> AppResult<()> {
     let recovery = Arc::new(crate::market_replay::Session::begin(&store, check)?);
+    let mut tasks = tokio::task::JoinSet::new();
     let mut feeds = Vec::new();
     let mut fixture = None;
     let mut recovery_fixture_sent = false;
     for name in ["usd_m", "spot"] {
         let (feed, desired, tx, input) = market::Feed::for_alerts(NetworkConfig::Direct, name);
-        tokio::spawn(business::consume_feed(
+        tasks.spawn(business::consume_feed(
             store.clone(),
             feed.clone(),
             input,
@@ -403,6 +430,10 @@ async fn run_core(store: Arc<Store>, check: bool) -> AppResult<()> {
         timer.tick().await;
         if check_stopped(&store, check)? {
             break;
+        }
+        if let Err(error) = check_feed_tasks(&mut tasks) {
+            let _ = store.log("error", &error);
+            return Err(error);
         }
         if child_check.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(2)) {
             child_check = Some(Instant::now());
@@ -480,7 +511,7 @@ async fn run_core(store: Arc<Store>, check: bool) -> AppResult<()> {
                 });
                 if config.is_ok() {
                     if let Some((desired, tx)) = channels.take() {
-                        tokio::spawn(market::run_shared(
+                        tasks.spawn(market::run_shared(
                             feed.clone(),
                             desired,
                             Some(tx),

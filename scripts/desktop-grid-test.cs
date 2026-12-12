@@ -1518,6 +1518,28 @@ internal static partial class GridAcceptance
                 !saved.Boxes.Single(box => box.Id == second).UseCustomOpacity, "重开或导出后格子材质、强度或透明度覆盖丢失");
         }
         Require(imported.Tabs().First().Items.Count == 2, "备份丢失引用");
+        var legacy = new GridBox { Opacity = 60 };
+        Require(legacy.OpacityOverride == 60 && new GridBox().OpacityOverride == null, "旧版单格不透明度兼容读取失败");
+        var opacity = new GridRenderRequest { Box = first, Tab = tab, Setting = "opacity" };
+        foreach (var value in new[] { "35", "100", "90", null, "65" })
+        {
+            opacity.Value = value;
+            GridRendererSession.ApplySetting(store, opacity, new GridDisplayInfo[0], allowHidden: true);
+            var saved = new GridStore(root).State;
+            Require(saved.Boxes.Single(box => box.Id == first).OpacityOverride == (value == null ? (int?)null : int.Parse(value)) &&
+                saved.Boxes.Single(box => box.Id == second).OpacityOverride == null &&
+                saved.Preferences["WidgetMaterialType"] == "Acrylic" && saved.Preferences["WidgetOpacity"] == "0.75" &&
+                saved.Preferences["WidgetMaterialIntensity"] == "0.55", "单格跟随与独立设置串改了材质或其他格子");
+        }
+        foreach (var value in new[] { "34", "101", "50.5", "" })
+        {
+            opacity.Value = value;
+            bool refused = false;
+            try { GridRendererSession.ApplySetting(store, opacity, new GridDisplayInfo[0]); }
+            catch (InvalidOperationException) { refused = true; }
+            Require(refused && new GridStore(root).State.Boxes.Single(box => box.Id == first).OpacityOverride == 65,
+                "单格不透明度越界后不应更新布局");
+        }
         Require(imported.Preferences["ShowFileExtensions"] == "true" &&
             imported.Preferences["WidgetCapsuleBarPlacement"] == "Bottom" &&
             imported.NewWidgetMonitor == "@cursor", "备份丢失格子全局设置");
@@ -1538,6 +1560,47 @@ internal static partial class GridAcceptance
         var matches = SearchIndex.Find("测试文件", new[] { document, shortcut }, true, false, null);
         Require(matches.Items.Count == 1 && matches.Items[0].Path == document, "检索测试文件失败");
         Require(Fingerprint(document, shortcut) == old, "仅更新分组时文件路径或内容变化");
+        VerifyLayoutSnapshot(Path.Combine(root, "snapshots"), document);
+    }
+
+    private static void VerifyLayoutSnapshot(string root, string document)
+    {
+        var store = new GridStore(root);
+        var original = Fingerprint(document);
+        store.Change(state => {
+            var box = state.Add("工作", null);
+            state.Attach(box.Current().Id, new[] { document });
+            box.UseCustomOpacity = true;
+            box.Opacity = 45;
+            GridPreferences.Set(state, "WidgetMaterialType", "Acrylic");
+            GridPreferences.Set(state, "WidgetMaterialIntensity", "0.55");
+            state.AutoSort = true;
+            state.IncludePublic = true;
+        });
+        store.SaveSnapshot(null);
+        string stamp = store.SnapshotTime;
+        Require(stamp != null, "未写入快照");
+        store.Change(state => {
+            state.Boxes[0].Opacity = 90;
+            state.IncludePublic = state.AutoSort = state.SearchIndexed = false;
+            GridPreferences.Set(state, "WidgetMaterialType", "Solid");
+        });
+        store = new GridStore(root);
+        bool rejected = false;
+        try { store.SaveSnapshot(null); } catch (InvalidOperationException) { rejected = true; }
+        Require(rejected, "未确认即覆盖已有快照");
+        store.RestoreSnapshot(stamp);
+        var saved = new GridStore(root).State;
+        Require(saved.Boxes[0].OpacityOverride == 45 && saved.Preferences["WidgetMaterialType"] == "Acrylic" &&
+            saved.Preferences["WidgetMaterialIntensity"] == "0.55" && !saved.AutoSort && !saved.IncludePublic &&
+            !saved.SearchIndexed && saved.Tabs().Single().Items.Single() == document, "快照恢复后外观、权限或文件引用不一致");
+        Require(store.Undo() && store.State.Boxes[0].OpacityOverride == 90, "恢复快照未能撤销");
+        store.SaveSnapshot(stamp);
+        File.WriteAllText(Path.Combine(root, "layout.snapshot.json"), "{");
+        rejected = false;
+        try { store.RestoreSnapshot(store.SnapshotTime); } catch (InvalidDataException) { rejected = true; }
+        Require(rejected && new GridStore(root).State.Boxes[0].OpacityOverride == 90 &&
+            Fingerprint(document) == original, "损坏快照影响现有布局或文件");
     }
 
     private static void VerifyRendererModel(string root)

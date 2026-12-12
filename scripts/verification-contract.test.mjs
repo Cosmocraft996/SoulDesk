@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateReportContract } from './verification-contract.mjs';
-import { summarizePanel } from './compare-panel-residency.mjs';
+import { comparePanels, summarizePanel } from './compare-panel-residency.mjs';
 
 test('侧栏基线分别统计预览、网页、报价和资源，拒绝残留会话、重复警报与漏采样', () => {
   const report = {
@@ -11,6 +11,8 @@ test('侧栏基线分别统计预览、网页、报价和资源，拒绝残留�
     reopens: [42, 15, 39].map(paintedMs => ({
       nativeFrame: { charts: 4, quotes: 4, paintedMs }, closedSessions: 0, widgetReadyMs: 900,
       componentPaintedMs: 1200, firstFreshQuoteMs: 950, closeActionMs: 100,
+      firstCandlesMs: 980, openPhases: { createdWebView: true, reusedWebView: false,
+        webviewCreateMs: 640, webviewReadyMs: 665, slideFrames: 9, slideMs: 102 },
       hiddenMemory: { hostPrivateBytes: 18 * 1048576, webviewProcesses: 0 },
       memory: { webviewPrivateBytes: 200 * 1048576 },
     })),
@@ -30,6 +32,31 @@ test('侧栏基线分别统计预览、网页、报价和资源，拒绝残留�
     const bad = structuredClone(report);
     change(bad);
     assert.throws(() => summarizePanel(bad));
+  }
+  const paired = { ...report, source: '同一数据源', version: '0.5.21', desktopRestore: { batch: true, panel: { early: true } },
+    afterExpiry: { panelDestroyed: true, panelSessions: 0, privateBytes: 10485760, observedMs: 5300 },
+    memoryAfterExpiry: [8000, 12000].map(observedMs => ({ observedMs, privateBytes: 10485760 })),
+    multipleCards: { nativeChart: { detailNativeFrameReleased: true, detailComponentPaintedAfterClickMs: 1200,
+      detailNativeFrame: { quotes: 1, charts: 1, paintedMs: 25 } } } };
+  const next = structuredClone(paired);
+  next.reopens[2].nativeFrame.paintedMs += 1;
+  assert.equal(comparePanels(paired, next).medianDelta.nativeMs, 1);
+  assert.equal(comparePanels(paired, next).after.metrics.webviewCreateMs.median, 640);
+  for (const change of [
+    r => r.source = '另一个数据源',
+    r => r.reopens.pop(),
+    r => r.reopens[1].openPhases.reusedWebView = true,
+    r => r.reopens[0].openPhases.slideFrames = 0,
+    r => r.reopens[2].firstCandlesMs = null,
+    r => r.afterExpiry.panelDestroyed = false,
+    r => r.memoryAfterExpiry.pop(),
+    r => r.closeAnomaly = {},
+    r => r.multipleCards.nativeChart.detailNativeFrame.charts = 0,
+    r => r.multipleCards.nativeChart.detailNativeFrameReleased = false,
+  ]) {
+    const bad = structuredClone(next);
+    change(bad);
+    assert.throws(() => comparePanels(paired, bad));
   }
 });
 test('G3入口拒绝缺失资源阶段或快捷键冲突检查的完成报告', () => {

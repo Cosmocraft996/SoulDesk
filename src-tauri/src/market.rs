@@ -27,6 +27,8 @@ const COLD_STREAM_QUERY_BYTES: usize = 2048;
 const COLD_PRICE_GRACE: Duration = Duration::from_millis(200);
 const RECOVERY_PRICE_GRACE: Duration = Duration::from_millis(400);
 const RECOVERY_PRICE_TIMEOUT: Duration = Duration::from_secs(2);
+// 标记价订阅按秒推送。连续三个报价有效期都没有有效样本时走已有断线恢复。
+const MARK_SILENCE_LIMIT: Duration = Duration::from_secs(30);
 const STARTUP_CATALOG_ROWS: usize = 32;
 const STARTUP_CATALOG_BYTES: usize = 16 * 1024;
 const STARTUP_CATALOG_AGE: Duration = Duration::from_secs(300);
@@ -1566,6 +1568,41 @@ pub async fn run(feed: Arc<Feed>, desired: watch::Receiver<Desired>, tx: mpsc::S
     run_shared(feed, desired, Some(tx), None).await;
 }
 
+// 心跳、其他合约和过时报价都不能证明本规则的数据还在更新。
+// 成交价可能长期没有成交，不对它作周期性推送假设。
+#[derive(Default)]
+struct MarkWatch {
+    last_valid: HashMap<MarketKey, Instant>,
+}
+
+impl MarkWatch {
+    fn sync(&mut self, keys: &HashSet<MarketKey>, now: Instant) {
+        self.last_valid.retain(|key, _| keys.contains(key));
+        for key in keys {
+            if key.market == "usd_m" && key.price_kind == PriceKind::Mark {
+                self.last_valid.entry(key.clone()).or_insert(now);
+            }
+        }
+    }
+
+    fn received(&mut self, key: &MarketKey, now: Instant) {
+        if let Some(last) = self.last_valid.get_mut(key) {
+            *last = now;
+        }
+    }
+
+    fn check(&self, now: Instant) -> AppResult<()> {
+        if self
+            .last_valid
+            .values()
+            .any(|last| now.saturating_duration_since(*last) >= MARK_SILENCE_LIMIT)
+        {
+            return Err("MARK_PRICE_TIMEOUT: 标记价流连续 30 秒无有效报价，重新连接".into());
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn run_shared(
     feed: Arc<Feed>,
     desired: watch::Receiver<Desired>,
@@ -2119,9 +2156,15 @@ async fn connection(
     let mut last = HashMap::<MarketKey, LastQuote>::new();
     let mut skipped_stale = HashMap::<MarketKey, u64>::new();
     let mut last_frame = Instant::now();
+    let mut marks = MarkWatch::default();
+    if feed.alerts_only {
+        marks.sync(&keys, last_frame);
+    }
     let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat.tick().await;
     let mut controls = tokio::time::interval(Duration::from_secs(1));
+    controls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     controls.tick().await;
     let trace_recovery_prices = feed.trace_recovery_prices.load(Ordering::Relaxed);
     let mut recovering_prices = generation > 1
@@ -2163,6 +2206,7 @@ async fn connection(
                     last.retain(|key, _| next_keys.contains(key));
                     feed.view_changed();
                     keys=next_keys;
+                    if feed.alerts_only { marks.sync(&keys, Instant::now()); }
                     skipped_stale.retain(|key,_|keys.contains(key));
                 }
                 if next.keys.is_empty(){return Ok(());}
@@ -2172,6 +2216,7 @@ async fn connection(
                 pending_catalog = false;
                 save_catalog(source, anchor, &catalog);
                 keys = supported(&catalog, &desired.borrow().keys);
+                if feed.alerts_only { marks.sync(&keys, Instant::now()); }
                 feed.state.lock().map_err(err)?.retain_quotes(&keys);
                 last.retain(|key, _| keys.contains(key));
                 feed.view_changed();
@@ -2199,6 +2244,7 @@ async fn connection(
                 }
             },
             _=controls.tick()=>{
+                marks.check(Instant::now())?;
                 let target=feed.connection_streams(&keys)?;
                 if ack.as_ref().is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(10)){return Err("SUBSCRIBE_TIMEOUT: 订阅确认超时".into());}
                 if ack.is_none()&&target!=active {let removed=active.difference(&target).cloned().collect::<Vec<_>>();let added=target.difference(&active).cloned().collect::<Vec<_>>();let(method,params)=if !removed.is_empty(){("UNSUBSCRIBE",removed)}else{("SUBSCRIBE",added)};request+=1;ws.send(Message::Text(json!({"method":method,"params":params,"id":request}).to_string().into())).await.map_err(err)?;ack=Some((request,Instant::now()));if method=="UNSUBSCRIBE"{for p in params{active.remove(&p);}}else{active.extend(params);}feed.state.lock().map_err(err)?.subscriptions=active.len();}
@@ -2277,6 +2323,9 @@ async fn connection(
                                 }
                                 continue;
                             }
+                            if feed.alerts_only && key.price_kind == PriceKind::Mark {
+                                marks.received(&key,last_frame);
+                            }
                             let recent=previous.filter(|p|mono.saturating_sub(p.received)<=10_000);
                             let first_for_key=previous.is_none();
                             let recovered=recent.is_none();
@@ -2312,6 +2361,58 @@ async fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_mark_silence_is_per_contract_even_when_other_streams_are_active() {
+        let btc = MarketKey::binance("BTCUSDT", PriceKind::Mark);
+        let eth = MarketKey::binance("ETHUSDT", PriceKind::Mark);
+        let trade = MarketKey::binance("SOLUSDT", PriceKind::Last);
+        let mut keys = HashSet::from([btc.clone(), trade.clone()]);
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut watch = MarkWatch::default();
+        watch.sync(&keys, start);
+        keys.insert(eth.clone());
+        watch.sync(&keys, at(25));
+        watch.received(&eth, at(29));
+        watch.received(&trade, at(29));
+        assert!(watch.check(at(30) - Duration::from_millis(1)).is_ok());
+        assert!(watch
+            .check(at(30))
+            .unwrap_err()
+            .starts_with("MARK_PRICE_TIMEOUT:"));
+        keys.remove(&btc);
+        watch.sync(&keys, at(30));
+        assert!(watch.check(at(30)).is_ok());
+        assert!(watch.check(at(59)).is_err());
+        keys.remove(&eth);
+        watch.sync(&keys, at(60));
+        assert!(watch.last_valid.is_empty());
+        assert!(watch.check(at(86_400)).is_ok());
+    }
+
+    #[test]
+    fn mark_watch_is_bounded_and_rearms_after_unsubscribe_and_resume() {
+        let key = MarketKey::binance("BTCUSDT", PriceKind::Mark);
+        let keys = HashSet::from([key.clone()]);
+        let mut watch = MarkWatch::default();
+        let start = Instant::now();
+        for second in 0..86_400 {
+            let now = start + Duration::from_secs(second);
+            if second % 600 == 0 {
+                watch.sync(&HashSet::new(), now);
+                watch.sync(&keys, now);
+            }
+            watch.check(now).unwrap();
+            watch.received(&key, now);
+        }
+        assert_eq!(watch.last_valid.len(), 1);
+        let awake = start + Duration::from_secs(90_000);
+        assert!(watch.check(awake).is_err());
+        let mut new_generation = MarkWatch::default();
+        new_generation.sync(&keys, awake);
+        assert!(new_generation.check(awake).is_ok());
+    }
 
     #[test]
     fn recovery_prices_seed_only_missing_current_display_keys() {
@@ -3075,6 +3176,45 @@ mod tests {
         for task in servers {
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn alert_mark_stream_reconnects_when_websocket_only_replies_to_pings() {
+        // 既有本地服务在初始两笔报价后只应答订阅与心跳，连接本身保持存活。
+        let (endpoints, servers, _) = local_endpoints(false, true).await;
+        let (feed, desired, tx, mut inputs) = Feed::for_alerts(NetworkConfig::Direct, "usd_m");
+        let key = MarketKey::binance("BTCUSDT", PriceKind::Mark);
+        feed.desired.send_modify(|d| d.keys = HashSet::from([key]));
+        let runner = tokio::spawn(run_endpoints(
+            feed.clone(),
+            desired,
+            Some(tx),
+            endpoints,
+            None,
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), inputs.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let next =
+            tokio::time::timeout(MARK_SILENCE_LIMIT + Duration::from_secs(10), inputs.recv()).await;
+        feed.cancel.cancel();
+        runner.await.unwrap();
+        for server in servers {
+            server.abort();
+        }
+        let resumed = next.unwrap().unwrap();
+        assert!(resumed.observation.generation > first.observation.generation);
+        assert!(resumed.observation.recovered);
+        assert_eq!(resumed.observation.price, "100");
+        assert!(resumed.skipped_stale.is_some());
+        assert!(
+            resumed
+                .observation
+                .received_mono_ms
+                .saturating_sub(first.observation.received_mono_ms)
+                >= 30_000
+        );
     }
 
     #[tokio::test]

@@ -1821,6 +1821,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     };
     let args = std::env::args().collect::<Vec<_>>();
     let integration = integration::parse(&args)?;
+    let trial = integration.as_ref().is_some_and(|c| c.mode == "trial");
     if let Some(config) = &integration {
         integration::prepare(config)?;
     }
@@ -1877,7 +1878,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         cfg!(windows),
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(app, "quit", "退出 SoulDesk", true, None::<&str>)?;
+    let quit = MenuItem::with_id(
+        app,
+        "quit",
+        if trial {
+            "退出 SoulDesk 隔离体验版"
+        } else {
+            "退出 SoulDesk"
+        },
+        true,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(
         app,
         &[
@@ -1895,12 +1906,35 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         ],
     )?;
     let tray_pixels: &[u8; 32 * 32 * 4] = include_bytes!("../icons/tray.rgba");
+    let tray_icon = if trial {
+        // 并排运行时给体验版加橙色圆点，避免误操作日常托盘。
+        let mut pixels = tray_pixels.to_vec();
+        for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let x = (index % 32) as i32 - 24;
+            let y = (index / 32) as i32 - 7;
+            let distance = x * x + y * y;
+            if distance <= 49 {
+                pixel.copy_from_slice(if distance <= 30 {
+                    &[255, 149, 30, 255]
+                } else {
+                    &[45, 32, 22, 255]
+                });
+            }
+        }
+        tauri::image::Image::new_owned(pixels, 32, 32)
+    } else {
+        tauri::image::Image::new(tray_pixels, 32, 32)
+    };
     // 专用窗只增减自己的子菜单，主图标与左键面板入口始终由宿主持有。
     app.manage(menu.clone());
     let skip_tray_release = AtomicBool::new(false);
     TrayIconBuilder::with_id(MAIN_TRAY)
-        .icon(tauri::image::Image::new(tray_pixels, 32, 32))
-        .tooltip("SoulDesk")
+        .icon(tray_icon)
+        .tooltip(if trial {
+            concat!("SoulDesk 隔离体验版 ", env!("CARGO_PKG_VERSION"))
+        } else {
+            "SoulDesk"
+        })
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(move |tray, event| {
@@ -1996,7 +2030,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if !core
         .integration
         .as_ref()
-        .is_some_and(|c| c.mode == "grid-preview")
+        .is_some_and(|c| matches!(c.mode.as_str(), "grid-preview" | "trial"))
     {
         core.keyboard.start(app.handle())?;
         core.clipboard.start(app.handle())?;
@@ -2168,6 +2202,20 @@ pub fn run() {
         return;
     }
     let integration = integration::parse(&args);
+    // 失效的体验路径不能回落到日常单实例的 --show 路径。
+    if integration.is_err() && args.iter().any(|a| a == "--desktop-integration-trial") {
+        std::process::exit(2);
+    }
+    let _trial_lock = match &integration {
+        Ok(Some(config)) => match config.lock_trial() {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("SoulDesk：{error}");
+                std::process::exit(2);
+            }
+        },
+        _ => None,
+    };
     // 体验版直接启动同一份格子引擎，且只接受带标记的测试目录。
     if cfg!(feature = "desktop-grid-preview") {
         let Ok(Some(config)) = integration.as_ref() else {
@@ -2183,7 +2231,7 @@ pub fn run() {
         std::process::exit(0);
     }
     verification::capture_start();
-    let panel_check = integration.is_ok_and(|c| c.is_some_and(|c| c.standalone_check()));
+    let panel_check = integration.is_ok_and(|c| c.is_some_and(|c| c.independent_launch()));
     let mut builder = tauri::Builder::default();
     // 专项检查必须先通过独立路径校验，且不注册全局快捷键、桌面监听或更新定时器。
     if !panel_check {

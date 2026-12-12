@@ -64,7 +64,15 @@ jobs:
           releaseCommitish: ${{ github.sha }}
           tagName: v__VERSION__
           releaseName: SoulDesk v__VERSION__
-          releaseBody: 'Windows x64 完整安装包，包含 WinUI 桌面格子。可从 SoulDesk 主托盘管理格子和番茄钟专用窗。升级请保留现有数据，安装期间价格警报会暂停。'
+          releaseBody: |
+            Windows x64 完整安装包，包含 WinUI 桌面格子。
+
+            - 桌面格子可独立调整不透明度，也可跟随全局设置。支持保存、恢复布局快照和撤销恢复。快照只保存布局、外观和文件引用，不备份桌面文件。
+            - 行情详情缺少当前周期的 K 线时，先显示新鲜报价，历史数据到达后再补图。
+            - 常驻价格警报按合约检测标记价断流，行情读取或规则处理任务异常退出时自动恢复。
+            - 修复远控点击侧边面板外部时无法收起或置底的问题。
+
+            升级请选择保留现有数据。安装期间价格警报会暂停。
           releaseDraft: true
           prerelease: false
           generateReleaseNotes: false
