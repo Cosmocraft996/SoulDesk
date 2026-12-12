@@ -38,6 +38,7 @@ struct Click {
     time: u32,
     window: usize,
     scene: u64,
+    injected: bool,
     unmodified: bool,
 }
 
@@ -53,6 +54,13 @@ impl Drop for Listener {
         }
     }
 }
+
+// 远控可能注入主键点击。只在面板处于前台时观察这类点击，不用于唤起面板。
+fn observe_click(flags: u32, foreground: bool, desktop_double_click: bool) -> bool {
+    flags & LLMHF_LOWER_IL_INJECTED == 0
+        && (foreground || (flags & LLMHF_INJECTED == 0 && desktop_double_click))
+}
+
 unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
     if code >= 0 {
         let primary = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
@@ -63,9 +71,11 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
         if message as u32 == primary {
             let e = &*(data as *const MSLLHOOKSTRUCT);
             let scene = coordinator::panel_scene();
-            if e.flags & LLMHF_INJECTED == 0
-                && (coordinator::scene_is_foreground(scene) || ENABLED.load(Ordering::Acquire))
-            {
+            if observe_click(
+                e.flags,
+                coordinator::scene_is_foreground(scene),
+                ENABLED.load(Ordering::Acquire),
+            ) {
                 if let Some(tx) = CLICKS.get() {
                     let _ = tx.try_send(Click {
                         x: e.pt.x,
@@ -73,6 +83,7 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
                         time: e.time,
                         window: WindowFromPhysicalPoint(e.pt) as usize,
                         scene,
+                        injected: e.flags & LLMHF_INJECTED != 0,
                         unmodified: [VK_CONTROL, VK_MENU, VK_SHIFT]
                             .iter()
                             .all(|key| GetAsyncKeyState(*key as i32) >= 0),
@@ -183,6 +194,9 @@ fn desktop_hit(click: Click) -> DesktopHit {
 
 fn outside_panel(app: &AppHandle, click: Click) -> bool {
     let hit = click.window as HWND;
+    if click.injected && unsafe { IsWindow(hit) == 0 } {
+        return false;
+    }
     if let Some(panel) = coordinator::open_panel_window(app) {
         if let Ok(raw) = desktop_native::handle(&panel) {
             let panel = raw as HWND;
@@ -248,7 +262,8 @@ fn same_pair(
 }
 
 fn same_system_pair(first: Click, second: Click) -> bool {
-    first.window == second.window
+    first.injected == second.injected
+        && first.window == second.window
         && unsafe {
             same_pair(
                 (first.x, first.y, first.time),
@@ -258,6 +273,24 @@ fn same_system_pair(first: Click, second: Click) -> bool {
                 GetSystemMetrics(SM_CYDOUBLECLK),
             )
         }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClickAction {
+    Ignore,
+    Dismiss,
+    WaitForIcon,
+    TrackBlank,
+}
+
+fn click_action(hit: DesktopHit, outside: bool, injected: bool, double_click: bool) -> ClickAction {
+    match hit {
+        // 图标双击照常交给桌面。注入的空白点击只按外部单击处理。
+        DesktopHit::Icon if outside => ClickAction::WaitForIcon,
+        DesktopHit::Blank if !injected && double_click => ClickAction::TrackBlank,
+        _ if outside => ClickAction::Dismiss,
+        _ => ClickAction::Ignore,
+    }
 }
 
 fn finish_icon_single_click(app: &AppHandle, click: Click) {
@@ -328,7 +361,13 @@ pub fn start(app: &AppHandle, enabled: bool) -> Result<Listener, String> {
                 }
                 let foreground = coordinator::scene_is_foreground(click.scene);
                 let outside = foreground && outside_panel(&app, click);
-                if hit == DesktopHit::Icon && outside {
+                let action = click_action(
+                    hit,
+                    outside,
+                    click.injected,
+                    ENABLED.load(Ordering::Acquire),
+                );
+                if action == ClickAction::WaitForIcon {
                     // 保留单击的外部处理，确认第二击后将双击完整留给图标。
                     previous = None;
                     pending_icon = Some((
@@ -338,11 +377,11 @@ pub fn start(app: &AppHandle, enabled: bool) -> Result<Listener, String> {
                     ));
                     continue;
                 }
-                let blank = hit == DesktopHit::Blank && ENABLED.load(Ordering::Acquire);
+                let blank = action == ClickAction::TrackBlank;
                 let first = previous
                     .take()
                     .filter(|last| blank && same_system_pair(last.click, click));
-                if !blank && !outside {
+                if action == ClickAction::Ignore {
                     continue;
                 }
                 let result = coordinator::serialized(&app, |app| {
@@ -417,6 +456,64 @@ pub fn start(app: &AppHandle, enabled: bool) -> Result<Listener, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn click(injected: bool) -> Click {
+        Click {
+            x: 0,
+            y: 0,
+            time: 0,
+            window: 1,
+            scene: 3,
+            injected,
+            unmodified: true,
+        }
+    }
+
+    #[test]
+    fn injected_clicks_are_observed_only_for_a_foreground_panel() {
+        assert!(observe_click(LLMHF_INJECTED, true, false));
+        assert!(observe_click(LLMHF_INJECTED, true, true));
+        assert!(!observe_click(LLMHF_INJECTED, false, true));
+        assert!(!observe_click(
+            LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
+            true,
+            true
+        ));
+        assert!(observe_click(0, false, true));
+        assert!(observe_click(0, true, false));
+        assert!(!observe_click(0, false, false));
+    }
+
+    #[test]
+    fn injected_outside_click_dismisses_without_enabling_blank_double_click() {
+        for enabled in [false, true] {
+            for hit in [DesktopHit::Other, DesktopHit::Blank] {
+                assert_eq!(click_action(hit, true, true, enabled), ClickAction::Dismiss);
+                assert_eq!(click_action(hit, false, true, enabled), ClickAction::Ignore);
+            }
+        }
+        assert_eq!(
+            click_action(DesktopHit::Blank, false, false, true),
+            ClickAction::TrackBlank
+        );
+        assert_eq!(
+            click_action(DesktopHit::Blank, true, false, false),
+            ClickAction::Dismiss
+        );
+    }
+
+    #[test]
+    fn icon_click_waits_for_a_double_click_from_the_same_source() {
+        for injected in [false, true] {
+            assert_eq!(
+                click_action(DesktopHit::Icon, true, injected, false),
+                ClickAction::WaitForIcon
+            );
+            assert!(same_system_pair(click(injected), click(injected)));
+            assert!(!same_system_pair(click(injected), click(!injected)));
+        }
+    }
+
     #[test]
     fn double_click_uses_system_bounds_and_handles_tick_wraparound() {
         assert!(same_pair((10, 10, u32::MAX - 5), (11, 11, 4), 500, 4, 4));
@@ -427,14 +524,7 @@ mod tests {
     #[test]
     fn desktop_double_click_accepts_its_own_layer_change_but_rejects_other_scenes() {
         let mut first = BlankClick {
-            click: Click {
-                x: 0,
-                y: 0,
-                time: 0,
-                window: 1,
-                scene: 3,
-                unmodified: true,
-            },
+            click: click(false),
             scene_after: 4,
             collapsed: false,
         };
