@@ -110,8 +110,6 @@ namespace SoulDesk.DesktopGrid
         private readonly GridRenderState state = new GridRenderState();
         private Process renderer;
         private string publishedSettingsReply;
-        private DateTime lastRequestWrite;
-        private readonly Stopwatch lastRequestCheck = Stopwatch.StartNew();
 
         internal GridRendererSession(string root, WindowIdentity desktopLayer = null, bool settingsOnly = false)
         {
@@ -248,18 +246,13 @@ namespace SoulDesk.DesktopGrid
         internal bool ApplyRequest(GridStore store, string topology = null,
             Func<GridBox, Rectangle, GridPosition> locate = null, Action<string, string> show = null)
         {
-            // 会话未发生交互时没有请求文件。已应答文件保留给调用方核对，不反复解析。
+            // 连续替换可能具有相同的写入时间。操作请求只按会话和唯一编号去重。
             if (!File.Exists(requestFile)) return false;
-            DateTime stamp = File.GetLastWriteTimeUtc(requestFile);
-            if (stamp == lastRequestWrite && lastRequestCheck.ElapsedMilliseconds < 1000) return false;
             var request = LocalJson.TryRead<GridRenderRequest>(requestFile);
             Guid requestId;
             if (request == null || request.Version != state.Version || request.Session != state.Session ||
-                !Guid.TryParseExact(request.Id, "N", out requestId))
+                !Guid.TryParseExact(request.Id, "N", out requestId) || request.Id == state.Completed)
                 return false;
-            lastRequestWrite = stamp;
-            lastRequestCheck.Restart();
-            if (request.Id == state.Completed) return false;
 
             state.Completed = request.Id;
             state.Accepted = new string[0];

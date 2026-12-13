@@ -1795,16 +1795,23 @@ internal static partial class GridAcceptance
             request.Revision = accepted.Revision;
             request.Paths = new[] { unrelated };
             LocalJson.Write(requestFile, request);
+            var rejectedWrite = File.GetLastWriteTimeUtc(requestFile);
             Require(!renderer.ApplyRequest(store) && LocalJson.Read<GridRenderState>(stateFile).Error != null,
                 "外部界面加入了没有授权的路径");
+            Require(LocalJson.Read<GridRenderState>(stateFile).Completed == request.Id,
+                "拒绝未授权路径后没有确认对应的请求");
 
             request.Id = Guid.NewGuid().ToString("N");
             request.Tab = destination;
             request.Action = "release";
             request.Paths = new[] { document };
             LocalJson.Write(requestFile, request);
-            Require(renderer.ApplyRequest(store), "外部界面移出分组未更新宿主布局");
+            // 短时间内两次替换可能得到同一写入时间，处理必须以请求 ID 为准。
+            File.SetLastWriteTimeUtc(requestFile, rejectedWrite);
+            Require(renderer.ApplyRequest(store), "与前一请求写入时间相同的移出分组操作未立即生效");
             publish();
+            Require(LocalJson.Read<GridRenderState>(stateFile).Completed == request.Id && !renderer.ApplyRequest(store),
+                "移出分组没有按请求 ID 确认，或重复执行了同一请求");
             Require(new GridStore(root).State.Tabs().Single(tab => tab.Id == destination)
                 .Items.SequenceEqual(new[] { shortcut }) && Fingerprint(document, shortcut, unrelated) == originals,
                 "外部界面移出分组修改了原文件或快捷方式");
