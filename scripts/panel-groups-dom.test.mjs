@@ -53,7 +53,7 @@ function moduleUrl(name) {
           : createElement('div',{'data-instance':instance,'data-page':page});
       }`
     : name === 'ActualWidgetFrame' ? readFileSync(new URL('../src/WidgetFrame.tsx', import.meta.url), 'utf8')
-    : name === 'NetworkSettings' ? 'export const NetworkSettings=()=>null;'
+    : name === 'NetworkSettings' ? "export const NetworkSettings=()=>null; export { RuntimeStatus } from './ActualNetworkSettings';"
     : name === 'ActualNetworkSettings' ? readFileSync(new URL('../src/NetworkSettings.tsx', import.meta.url), 'utf8')
     : name === 'UpdateSettings' ? 'export const UpdateSettings=()=>null;'
     : readFileSync(new URL(`../src/${name}${name.endsWith('.ts') ? '' : ['panel-layout', 'HostSnapshot', 'widget-url', 'widget-permissions', 'widget-frame-session', 'widget-version', 'mount-detail'].includes(name) ? '.ts' : '.tsx'}`, import.meta.url), 'utf8');
@@ -83,7 +83,7 @@ const { App } = await import(moduleUrl('App'));
 const { PresentationApp } = await import(moduleUrl('PresentationApp'));
 const { PanelCanvas } = await import(moduleUrl('PanelCanvas'));
 const { WidgetSurface } = await import(moduleUrl('WidgetSurface'));
-const { NetworkSettings } = await import(moduleUrl('ActualNetworkSettings'));
+const { NetworkSettings, RuntimeStatus } = await import(moduleUrl('ActualNetworkSettings'));
 const highlighted = node => [...node.querySelectorAll('.snap-highlight.active')].map(n => n.dataset.edge).sort();
 const click = async node => { assert.ok(node, '目标按钮存在'); await act(async () => node.click()); };
 const input = async (node, value) => { await act(async () => { Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(node, value); node.dispatchEvent(new dom.window.Event('input', { bubbles: true })); }); };
@@ -106,8 +106,64 @@ test('公开行情分别显示桌面两市和警报后台状态', async () => {
     assert.match(panel.querySelector('li:nth-child(2)').textContent, /币安永续.*连接正常/);
     assert.equal(panel.querySelector('[role="alert"]').textContent, '现货测试中断');
     assert.equal(panel.querySelector('[role="status"]').textContent, '警报后台状态暂不可用');
+    const select = panel.querySelector('select');
+    assert.equal(select.value, 'direct');
+    await act(async () => { select.value = 'http'; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+    assert.equal(select.value, 'http', '刷新连接状态不能覆盖未保存的网络设置');
   } finally {
     await act(async () => root.unmount());
+    delete globalThis.panelFixture;
+  }
+});
+
+test('运行状态区分展示、警报和通知，格子只读，离开页面停止刷新', async () => {
+  const sample = { status: 'idle', activeRules: 0, queueDepth: 0 };
+  const data = {
+    separateAlertWorker: true, notifierRunning: true, monitorGaps: [],
+    markets: { usd_m: { status: 'connected' }, spot: { status: 'idle' } },
+    alertMarkets: { usd_m: { ...sample, status: 'reconnecting', activeRules: 2, queueDepth: 4, lastQuoteUtcMs: Date.now() }, spot: sample },
+  };
+  const root = createRoot(document.getElementById('root'));
+  const calls = [];
+  const slowGrid = Promise.withResolvers();
+  let opened;
+  globalThis.panelFixture = { invoke: async (command, args) => {
+    calls.push([command, args]);
+    if (command === 'business_settings') return structuredClone(data);
+    return calls.length === 2 ? { Phase: 'stopped' } : slowGrid.promise;
+  } };
+  try {
+    await act(async () => root.render(h(RuntimeStatus, { onNavigate: value => { opened = value; } })));
+    assert.deepEqual(calls, [['business_settings', { action: 'get' }], ['desktop_grid_settings', { request: { Action: 'status' } }]]);
+    assert.match(document.body.textContent, /2 条生效规则.*最近报价.*4 笔等待处理.*正在恢复/);
+    assert.match(document.body.textContent, /无生效规则/);
+    assert.match(document.body.textContent, /桌面行情.*永续 连接正常/);
+    assert.match(document.body.textContent, /通知进程.*已启动/);
+    assert.match(document.body.textContent, /桌面格子未启动/);
+    await click(textButton(document, '管理格子'));
+    assert.equal(opened, 'grid-general');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+    assert.equal(calls.length, 2, '隐藏窗口仍在轮询');
+    delete document.visibilityState;
+    data.alertMarkets.usd_m.status = 'configuration_error';
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+    assert.match(document.body.textContent, /请检查网络设置/);
+    data.alertMarkets = null;
+    data.notifierRunning = null;
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+    assert.equal(calls.filter(([name]) => name === 'desktop_grid_settings').length, 2, '重复发出尚未完成的格子请求');
+    assert.match(document.body.textContent, /警报后台状态暂不可用/);
+    assert.doesNotMatch(document.body.textContent, /2 条生效规则|已启动/);
+    await act(async () => slowGrid.resolve({ Phase: 'recovery' }));
+    assert.match(document.body.textContent, /布局需要恢复/);
+  } finally {
+    delete document.visibilityState;
+    await act(async () => root.unmount());
+    const size = calls.length;
+    document.dispatchEvent(new Event('visibilitychange'));
+    assert.equal(calls.length, size);
     delete globalThis.panelFixture;
   }
 });
@@ -147,7 +203,12 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
           entry: 'dist/index.html', resourcePath: `clock/${pkg.digest ?? pkg.version}/dist/index.html`,
           version: pkg.version, digest: pkg.digest, verify: false };
       }
+      if (command === 'business_settings' && args.action === 'get') {
+        return { separateAlertWorker: true, notifierRunning: false, monitorGaps: [], alertMarkets: null,
+          markets: { spot: { status: 'idle' }, usd_m: { status: 'idle' } } };
+      }
       if (command === 'desktop_grid_settings') {
+        if (args.request.Action === 'status') return { Phase: 'stopped' };
         const grid = f.grid ??= {
           Active: false, CanEnable: true, Status: 'Windows 桌面图标正在显示', Isolated: false,
           Preferences: {}, Displays: [], Boxes: [], DefaultCollapseMode: 'Smart',
@@ -158,6 +219,10 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
         if (Action === 'setting') grid.Preferences[Key] = Value;
         if (Action === 'box' && Key === 'opacity') grid.Boxes[0].OpacityOverride = Value == null ? null : Number(Value);
         if (Key === 'snapshot-save') grid.SnapshotTime = '2026-12-12T12:20:00.000Z';
+        if (Key === 'layout-recover-snapshot' && Value === grid.RecoverySnapshotTime) {
+          if (f.fail) throw Error('备份已变化');
+          grid.NeedsRecovery = false;
+        }
         return structuredClone(grid);
       }
       if (command === 'notification_settings') {
@@ -325,6 +390,65 @@ test('格子主设置支持独立不透明度、恢复跟随和确认快照，�
     await press('恢复快照');
     await press('确认恢复布局');
     assert.deepEqual(requests().at(-1), { Action: 'command', Key: 'snapshot-restore', Value: f.grid.SnapshotTime });
+  } finally { await f.close(); }
+});
+
+test('受损布局只提供已验证来源，恢复需要再次确认，失败后仍然暂停', async () => {
+  const f = await fixture({ query: '?tab=grid-general' });
+  const refresh = () => act(async () => window.dispatchEvent(new Event('focus')));
+  const press = label => click(textButton(document, label));
+  const writes = () => f.calls.filter(([name, args]) => name === 'desktop_grid_settings' && args.request.Action !== 'read');
+  try {
+    f.grid.NeedsRecovery = true;
+    await refresh();
+    assert.match(document.body.textContent, /没有通过校验的备份/);
+    assert.equal(textButton(document, '启用格子'), undefined);
+    f.grid.RecoveryBlocked = '请解除文件占用后重新读取';
+    await refresh();
+    assert.match(document.body.textContent, /请解除文件占用/);
+    assert.doesNotMatch(document.body.textContent, /没有通过校验的备份/);
+    f.grid.RecoveryBlocked = null;
+    f.grid.RecoverySnapshotTime = '2026-12-12T05:12:52Z';
+    await refresh();
+    assert.equal(textButton(document, '使用自动备份'), undefined);
+    await press('使用本机快照');
+    await press('取消');
+    assert.equal(writes().length, 0);
+    await press('使用本机快照');
+    f.fail = true;
+    await press('确认恢复布局');
+    assert.match(document.querySelector('[role="alert"]').textContent, /备份已变化/);
+    assert.equal(textButton(document, '启用格子'), undefined);
+    f.fail = false;
+    await press('使用本机快照');
+    await press('确认恢复布局');
+    assert.deepEqual(writes().at(-1)[1].request, {
+      Action: 'command', Key: 'layout-recover-snapshot', Value: f.grid.RecoverySnapshotTime,
+    });
+    assert.ok(textButton(document, '启用格子'));
+    assert.equal(f.grid.Active, false);
+  } finally { await f.close(); }
+});
+
+test('格子搜索能定位单格、快照和撤销，不展示未接入的上游分组', async () => {
+  const f = await fixture({ query: '?tab=general' });
+  const search = async term => {
+    if (!document.querySelector('.settings-search[open]')) await click(document.querySelector('.settings-search-trigger'));
+    await input(button('搜索设置项'), term);
+    return [...document.querySelectorAll('.settings-result')];
+  };
+  try {
+    for (const term of ['云备份', '自动备份', '拖拽诊断', '天气', '性能与资源', '显示与隐藏动画']) {
+      assert.equal((await search(term)).length, 0, term);
+    }
+    await click((await search('独立不透明度'))[0]);
+    assert.equal(document.activeElement.id, 'grid-opacity');
+    await click((await search('保存快照'))[0]);
+    assert.ok(textButton(document, '保存快照'));
+    assert.doesNotMatch(document.body.textContent, /暂未接入|云备份/);
+    await click((await search('撤销上次布局'))[0]);
+    assert.ok(textButton(document, '撤销上次布局'));
+    assert.equal(document.activeElement.id, 'grid-organize-actions');
   } finally { await f.close(); }
 });
 
@@ -887,6 +1011,26 @@ test('管理页主键点击只把普通区域交给外部收起，面板按钮�
   } finally { await f.close(); }
 });
 
+test('隐藏管理页暂停读取全量快照，重新显示时更新一次', async () => {
+  const f = await fixture({ query: '' });
+  const reads = () => f.calls.filter(([command]) => command === 'snapshot').length;
+  try {
+    const before = reads();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      for (const notify of f.listeners.get('host:changed')) notify();
+    });
+    assert.equal(reads(), before);
+    delete document.visibilityState;
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+    assert.equal(reads(), before + 1);
+  } finally {
+    delete document.visibilityState;
+    await f.close();
+  }
+});
+
 test('设置入口、搜索和宿主通知跳转打开对应分类', async () => {
   const f = await fixture({ query: '' });
   const title = () => document.querySelector('#settings-page-title').textContent;
@@ -895,8 +1039,17 @@ test('设置入口、搜索和宿主通知跳转打开对应分类', async () =>
   });
   try {
     assert.equal(title(), '常规');
-    assert.equal(document.querySelectorAll('[aria-label="设置分类"] button').length, 14);
+    assert.equal(document.querySelectorAll('[aria-label="设置分类"] button').length, 15);
     assert.equal(document.querySelector('[aria-label="组件管理分类"]'), null);
+    await hostEvent('host:navigate', 'status');
+    assert.equal(title(), '运行状态');
+    assert.match(document.body.textContent, /桌面格子未启动/);
+    assert.equal(f.grid, undefined);
+    await click(textButton(document, '连接与历史'));
+    assert.equal(title(), '网络与数据');
+    assert.match(document.getElementById('backup').textContent, /桌面格子需另行保留/);
+    await click(textButton(document, '管理布局快照'));
+    assert.ok(textButton(document, '保存快照'));
     await click(textButton(document, '组件管理'));
     assert.equal(title(), '组件管理');
     assert.equal(document.querySelector('[aria-label="组件管理分类"] [aria-current]').textContent, '已添加');

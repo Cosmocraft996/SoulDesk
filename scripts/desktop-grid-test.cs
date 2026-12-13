@@ -1561,6 +1561,32 @@ internal static partial class GridAcceptance
         Require(matches.Items.Count == 1 && matches.Items[0].Path == document, "检索测试文件失败");
         Require(Fingerprint(document, shortcut) == old, "仅更新分组时文件路径或内容变化");
         VerifyLayoutSnapshot(Path.Combine(root, "snapshots"), document);
+        VerifyLayoutRecovery(Path.Combine(root, "broken-layout"), document);
+        VerifyDesktopChanges(Path.Combine(root, "file-watch"));
+    }
+
+    private static void VerifyDesktopChanges(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        var start = DateTime.UtcNow;
+        using (var changes = new DesktopFileChanges(new[] { folder }))
+        {
+            Require(changes.ScanDue(start, false) && !changes.ScanDue(start.AddSeconds(2), false),
+                "空闲时仍反复扫描桌面");
+            Require(changes.ScanDue(start.AddSeconds(4), true), "等待自动整理稳定时没有复查");
+            Require(!changes.ScanDue(start.AddSeconds(32), false) && changes.ScanDue(start.AddSeconds(34), false),
+                "低频兜底检查时间错误");
+            string path = Path.Combine(folder, "发现新文件.txt");
+            File.WriteAllText(path, "isolated file notification");
+            Require(System.Threading.SpinWait.SpinUntil(() => changes.ScanDue(start.AddSeconds(36), false), 3000),
+                "未收到新增文件通知");
+            File.Move(path, Path.Combine(folder, "重命名.txt"));
+            Require(System.Threading.SpinWait.SpinUntil(() => changes.ScanDue(start.AddSeconds(38), false), 3000),
+                "未收到更名通知");
+        }
+        using (var missing = new DesktopFileChanges(new[] { Path.Combine(folder, "missing") }))
+            Require(missing.ScanDue(start, false) && missing.ScanDue(start.AddSeconds(2), false),
+                "不可监听的目录没有按原频率回退");
     }
 
     private static void VerifyLayoutSnapshot(string root, string document)
@@ -1595,12 +1621,118 @@ internal static partial class GridAcceptance
             saved.Preferences["WidgetMaterialIntensity"] == "0.55" && !saved.AutoSort && !saved.IncludePublic &&
             !saved.SearchIndexed && saved.Tabs().Single().Items.Single() == document, "快照恢复后外观、权限或文件引用不一致");
         Require(store.Undo() && store.State.Boxes[0].OpacityOverride == 90, "恢复快照未能撤销");
+        store.Change(state => {
+            state.AutoSort = state.IncludePublic = state.SearchIndexed = true;
+            state.EverythingCli = Path.Combine(root, "es.exe");
+        });
+        store.RestoreSnapshot(stamp);
+        store.Change(state => {
+            state.AutoSort = state.IncludePublic = state.SearchIndexed = false;
+            state.EverythingCli = null;
+            GridPreferences.Set(state, "ShowFileExtensions", "true");
+        });
+        store = VerifyUndoPreservesSettings(store, root);
         store.SaveSnapshot(stamp);
         File.WriteAllText(Path.Combine(root, "layout.snapshot.json"), "{");
         rejected = false;
         try { store.RestoreSnapshot(store.SnapshotTime); } catch (InvalidDataException) { rejected = true; }
         Require(rejected && new GridStore(root).State.Boxes[0].OpacityOverride == 90 &&
             Fingerprint(document) == original, "损坏快照影响现有布局或文件");
+    }
+
+    private static GridStore VerifyUndoPreservesSettings(GridStore store, string root)
+    {
+        Require(store.Undo() && !store.CanUndo, "恢复快照后的撤销状态错误");
+        store = new GridStore(root);
+        Require(!store.State.AutoSort && !store.State.IncludePublic && !store.State.SearchIndexed &&
+            store.State.EverythingCli == null && store.State.Boxes[0].OpacityOverride == 90 &&
+            store.State.Preferences["WidgetMaterialType"] == "Solid" &&
+            store.State.Preferences["ShowFileExtensions"] == "true", "撤销覆盖了后来修改的独立选项");
+        return store;
+    }
+
+    private static void VerifyLayoutRecovery(string root, string document)
+    {
+        var store = new GridStore(root);
+        string layout = Path.Combine(root, "layout.json");
+        string backup = layout + ".bak";
+        string snapshot = Path.Combine(root, "layout.snapshot.json");
+        var file = Fingerprint(document);
+        store.Change(state => {
+            var box = state.Add("快照", null);
+            state.Attach(box.Current().Id, new[] { document });
+            state.AutoSort = state.SearchIndexed = state.IncludePublic = true;
+            state.EverythingCli = Path.Combine(root, "es.exe");
+        });
+        store.SaveSnapshot(null);
+        store.Change(state => state.Boxes[0].Current().Name = "自动备份");
+        store.Change(state => state.Boxes[0].Current().Name = "最后一次");
+        var savedBackup = Fingerprint(backup);
+        var savedSnapshot = Fingerprint(snapshot);
+        using (var held = File.Open(layout, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            store = new GridStore(root);
+            Require(store.NeedsRecovery && store.RecoveryBlocked != null &&
+                store.RecoveryBackupTime == null && store.RecoverySnapshotTime == null,
+                "临时占用的布局被误判成可覆盖的损坏文件");
+        }
+        store.Recover("layout-reload", null);
+        Require(!store.NeedsRecovery && store.State.Boxes.Single().Current().Name == "最后一次",
+            "占用解除后未恢复读取原布局");
+        File.WriteAllText(layout, "{\"Schema\":2,\"Boxes\":[]}");
+        store = new GridStore(root);
+        Require(store.NeedsRecovery && store.RecoveryBlocked != null && store.RecoveryBackupTime == null &&
+            store.RecoverySnapshotTime == null, "不支持的布局版本不应提供覆盖操作");
+        File.WriteAllText(layout, "{}");
+        store.Recover("layout-reload", null);
+        Require(store.NeedsRecovery && store.RecoveryBlocked == null && store.RecoveryBackupTime != null,
+            "缺少格子列表的文件被当作有效的空布局");
+        File.WriteAllText(layout, "{");
+        store = new GridStore(root);
+        Require(store.NeedsRecovery && store.RecoveryBackupTime != null && store.RecoverySnapshotTime != null,
+            "主布局损坏时缺少可验证的恢复来源");
+        bool rejected = false;
+        try { store.Change(state => state.Add("禁止覆盖", null)); } catch (InvalidOperationException) { rejected = true; }
+        Require(rejected && File.ReadAllText(layout) == "{", "空布局覆盖了损坏原件");
+        rejected = false;
+        try { store.Recover("layout-recover-backup", "旧版本"); } catch (InvalidOperationException) { rejected = true; }
+        Require(rejected && File.ReadAllText(layout) == "{", "恢复时没有复核备份版本");
+        store.Recover("layout-recover-backup", store.RecoveryBackupTime);
+        store = new GridStore(root);
+        Require(!store.NeedsRecovery && store.State.Boxes.Single().Current().Name == "自动备份" &&
+            !store.State.AutoSort && !store.State.IncludePublic && !store.State.SearchIndexed &&
+            store.State.EverythingCli == null && Fingerprint(backup) == savedBackup && Fingerprint(snapshot) == savedSnapshot &&
+            File.ReadAllText(Directory.GetFiles(root, "layout.json.damaged-*").Single()) == "{",
+            "自动备份恢复后来源或损坏原件保护失败");
+        File.WriteAllText(layout, "{\"Boxes\":null}");
+        File.WriteAllText(backup, "{");
+        store = new GridStore(root);
+        Require(store.NeedsRecovery && store.RecoveryBackupTime == null, "结构无效的布局或损坏备份未被过滤");
+        string stamp = store.RecoverySnapshotTime;
+        File.Copy(snapshot, layout, true);
+        var repaired = Fingerprint(layout);
+        rejected = false;
+        try { store.Recover("layout-recover-snapshot", stamp); } catch (InvalidOperationException) { rejected = true; }
+        Require(rejected && Fingerprint(layout) == repaired, "旧确认覆盖了其他途径修复的主布局");
+        store.Recover("layout-reload", null);
+        Require(!store.NeedsRecovery, "没有重新读取已修复的布局");
+        File.WriteAllText(layout, "{");
+        store = new GridStore(root);
+        store.Recover("layout-recover-snapshot", store.RecoverySnapshotTime);
+        store = new GridStore(root);
+        Require(store.State.Boxes.Single().Current().Name == "快照" &&
+            store.State.Tabs().Single().Items.Single() == document && Fingerprint(document) == file &&
+            Directory.GetFiles(root, "layout.json.damaged-*").Length == 2,
+            "恢复快照改变了原文件或没有保留损坏的布局");
+        store.ApplyLayout(GridStore.ReadLayout(snapshot));
+        Require(!store.State.AutoSort && !store.State.IncludePublic && !store.State.SearchIndexed &&
+            store.State.EverythingCli == null && store.Undo(), "导入布局重新启用了旧备份的整理或搜索来源");
+        File.WriteAllText(layout, "{");
+        File.WriteAllText(backup, "{}");
+        File.WriteAllText(snapshot, "{");
+        store = new GridStore(root);
+        Require(store.NeedsRecovery && store.RecoveryBackupTime == null && store.RecoverySnapshotTime == null,
+            "没有有效来源时不应提供恢复选项");
     }
 
     private static void VerifyRendererModel(string root)

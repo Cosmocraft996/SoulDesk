@@ -85,7 +85,12 @@ fn request_settings(app: &AppHandle, request: SettingsRequest) -> AppResult<serd
     let core = app.state::<Core>();
     let root = local_grid_path(&core.store.root.join("desktop-grid"))?;
     let isolated = core.integration.is_some() || core.verification.is_some();
-    let mut controller = CONTROLLER.lock().map_err(|_| "桌面格子连接状态不可用")?;
+    let status_only = request.action == "status";
+    let mut controller = if status_only {
+        CONTROLLER.try_lock().map_err(|_| "正在处理格子设置")?
+    } else {
+        CONTROLLER.lock().map_err(|_| "桌面格子连接状态不可用")?
+    };
     let running = if let Some(process) = controller.as_mut() {
         process
             .child
@@ -96,6 +101,10 @@ fn request_settings(app: &AppHandle, request: SettingsRequest) -> AppResult<serd
         false
     };
     if !running {
+        // 运行状态仅查询已有会话，不能因查看状态而启动格子或注册快捷键。
+        if status_only {
+            return Ok(serde_json::json!({"Phase":"stopped"}));
+        }
         let directory = app
             .path()
             .resource_dir()
@@ -142,7 +151,7 @@ fn request_settings(app: &AppHandle, request: SettingsRequest) -> AppResult<serd
     }
     fs::write(&pending, payload).map_err(|error| error.to_string())?;
     fs::rename(&pending, &request_path).map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(if status_only { 2 } else { 8 });
     loop {
         let reply = fs::read(&reply_path)
             .ok()

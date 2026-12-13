@@ -37,6 +37,11 @@ namespace SoulDesk.DesktopGrid
 
             try
             {
+                if (request.Action == "status")
+                {
+                    LocalJson.Write(replyPath, new { request.Id, State = new { app.Phase } });
+                    return;
+                }
                 var action = Handle(request, manager);
                 LocalJson.Write(replyPath, new { request.Id, State = Snapshot(), Error = (string)null });
                 if (action != null)
@@ -71,6 +76,7 @@ namespace SoulDesk.DesktopGrid
             {
                 app.Active, app.CanEnable, app.Status, app.Hotkey, app.Isolated,
                 CanUndo = app.Store.CanUndo, SnapshotTime = app.Store.SnapshotTime,
+                app.Store.NeedsRecovery, app.Store.RecoveryBlocked, app.Store.RecoveryBackupTime, app.Store.RecoverySnapshotTime,
                 state.AutoSort, state.IncludePublic, state.SearchIndexed, state.EverythingCli,
                 state.DefaultCollapseMode, state.CapsuleBar, state.CapsuleSpacing, state.CoordinatedMove,
                 state.NewWidgetMonitor, state.Preferences, StackRuleCount = state.StackRules.Count,
@@ -94,6 +100,13 @@ namespace SoulDesk.DesktopGrid
 
         private Action Handle(GridHostRequest request, GridManager manager)
         {
+            if (app.Store.NeedsRecovery && request.Action != "read")
+            {
+                if (request.Action != "command")
+                    throw new InvalidOperationException("请先恢复格子布局。");
+                app.RecoverLayout(request.Key, request.Value);
+                return null;
+            }
             switch (request.Action)
             {
                 case "read": return null;

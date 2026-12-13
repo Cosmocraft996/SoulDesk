@@ -182,6 +182,7 @@ pub(crate) struct Rest {
 }
 #[derive(Default)]
 pub(crate) struct Engine {
+    market_notifier: bool,
     configs: Vec<InstanceConfig>,
     notices: Vec<ActiveNotice>,
     queued: VecDeque<Notice>,
@@ -198,6 +199,17 @@ pub(crate) struct Engine {
     delivery: HashMap<String, String>,
 }
 impl Engine {
+    pub(crate) fn for_market_notifier() -> Self {
+        Self {
+            market_notifier: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn idle_market_notifier(&self) -> bool {
+        self.market_notifier && self.notices.is_empty() && self.queued.is_empty()
+    }
+
     #[cfg(test)]
     pub fn notification(&self) -> Option<&Notice> {
         self.notices.first().map(|entry| &entry.notice)
@@ -215,6 +227,9 @@ impl Engine {
         let mut queued = self.queued.iter().collect::<Vec<_>>();
         queued.sort_by_key(|notice| notice.kind.priority());
         queued
+    }
+    pub(crate) fn notice_generation(&self) -> u64 {
+        self.notice_generation
     }
     pub(crate) fn audible_call(&self) -> Option<&str> {
         self.visible()
@@ -357,7 +372,10 @@ impl Engine {
         let (scan, island_enabled, preferences) = {
             let db = store.db.lock().map_err(err)?;
             (
-                reminder_store::configurations(&db)?,
+                // 独立行情通知进程只接收宿主事件，普通组件的配置和计时由桌面进程维护。
+                (!self.market_notifier)
+                    .then(|| reminder_store::configurations(&db))
+                    .transpose()?,
                 Channel::Island.enabled(&db)?,
                 IslandPreferences::read(&db)?,
             )
@@ -382,8 +400,10 @@ impl Engine {
             }
             self.stack_changed();
         }
-        self.configs = scan.valid;
-        self.configuration_errors = scan.failures;
+        if let Some(scan) = scan {
+            self.configs = scan.valid;
+            self.configuration_errors = scan.failures;
+        }
         let valid = |id: &str, revision: u64, preview: bool| {
             self.configs.iter().any(|c| {
                 c.id == id && c.revision == revision && (preview || c.config["enabled"] == true)

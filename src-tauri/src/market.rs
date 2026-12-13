@@ -885,6 +885,8 @@ pub struct Feed {
     pub market: &'static str,
     alerts_only: bool,
     queue: Option<mpsc::WeakSender<Input>>,
+    // 单个规则消费任务写入。偶数表示等下一笔，奇数表示正在处理。
+    pub(crate) consumer_step: AtomicU64,
     pub processing: Mutex<()>,
     pub desired: watch::Sender<Desired>,
     pub state: Arc<Mutex<Snapshot>>,
@@ -1074,6 +1076,7 @@ impl Feed {
                 market,
                 alerts_only,
                 queue,
+                consumer_step: AtomicU64::new(0),
                 processing: Mutex::new(()),
                 desired,
                 state: Default::default(),
@@ -1109,11 +1112,31 @@ impl Feed {
             self.catalog_demand.notify_one();
         }
     }
+    fn queue_depth(&self) -> usize {
+        self.queue
+            .as_ref()
+            .and_then(mpsc::WeakSender::upgrade)
+            .map(|s| s.max_capacity() - s.capacity())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn pending_step(&self) -> Option<u64> {
+        let step = self.consumer_step.load(Ordering::Relaxed);
+        (step % 2 == 1 || self.queue_depth() != 0).then_some(step)
+    }
+
     pub(crate) fn health(&self) -> AppResult<Value> {
         let state = self.state.lock().map_err(err)?;
+        let latest = state
+            .quotes
+            .values()
+            .filter(|(_, q)| q.generation == state.generation)
+            .map(|(_, q)| q.source_utc_ms)
+            .max();
         Ok(json!({
             "status":state.status,"error":state.error,"generation":state.generation,
             "subscriptions":state.subscriptions,"received":state.received,
+            "lastQuoteUtcMs":latest,"queueDepth":self.queue_depth(),
             "interruptions":state.interruptions,"queueOverflows":state.queue_overflows,
         }))
     }
@@ -1214,12 +1237,7 @@ impl Feed {
             row["ageMs"] = json!(age);
         }
         v["sourceNow"] = json!(source_now);
-        v["queueDepth"] = json!(self
-            .queue
-            .as_ref()
-            .and_then(mpsc::WeakSender::upgrade)
-            .map(|s| s.max_capacity() - s.capacity())
-            .unwrap_or(0));
+        v["queueDepth"] = json!(self.queue_depth());
         Ok(v)
     }
 
@@ -1727,6 +1745,16 @@ pub(crate) async fn run_endpoints(
     feed.status("stopped", None);
 }
 
+// 即使对端停止读取，订阅和心跳写入也不能无限阻塞整个连接的超时检测。
+async fn write_control(
+    operation: impl std::future::Future<Output = Result<(), tokio_tungstenite::tungstenite::Error>>,
+) -> AppResult<()> {
+    tokio::time::timeout(Duration::from_secs(10), operation)
+        .await
+        .map_err(|_| "CONTROL_TIMEOUT: 行情连接写入超时")?
+        .map_err(err)
+}
+
 async fn connection(
     feed: &Feed,
     desired: &mut watch::Receiver<Desired>,
@@ -2113,7 +2141,7 @@ async fn connection(
         );
         tokio::select! { biased;
             _=desired.changed()=>return Ok(()),
-            sent=ws.send(subscribe)=>sent.map_err(err)?,
+            sent=write_control(ws.send(subscribe))=>sent?,
         }
         ack = Some((request, Instant::now()));
     }
@@ -2247,7 +2275,24 @@ async fn connection(
                 marks.check(Instant::now())?;
                 let target=feed.connection_streams(&keys)?;
                 if ack.as_ref().is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(10)){return Err("SUBSCRIBE_TIMEOUT: 订阅确认超时".into());}
-                if ack.is_none()&&target!=active {let removed=active.difference(&target).cloned().collect::<Vec<_>>();let added=target.difference(&active).cloned().collect::<Vec<_>>();let(method,params)=if !removed.is_empty(){("UNSUBSCRIBE",removed)}else{("SUBSCRIBE",added)};request+=1;ws.send(Message::Text(json!({"method":method,"params":params,"id":request}).to_string().into())).await.map_err(err)?;ack=Some((request,Instant::now()));if method=="UNSUBSCRIBE"{for p in params{active.remove(&p);}}else{active.extend(params);}feed.state.lock().map_err(err)?.subscriptions=active.len();}
+                if ack.is_none() && target != active {
+                    let removed = active.difference(&target).cloned().collect::<Vec<_>>();
+                    let (method, params) = if removed.is_empty() {
+                        ("SUBSCRIBE", target.difference(&active).cloned().collect::<Vec<_>>())
+                    } else {
+                        ("UNSUBSCRIBE", removed)
+                    };
+                    request += 1;
+                    let message = json!({"method":method,"params":params,"id":request});
+                    write_control(ws.send(Message::Text(message.to_string().into()))).await?;
+                    ack = Some((request, Instant::now()));
+                    if method == "UNSUBSCRIBE" {
+                        for param in params { active.remove(&param); }
+                    } else {
+                        active.extend(params);
+                    }
+                    feed.state.lock().map_err(err)?.subscriptions = active.len();
+                }
             },
             _=heartbeat.tick()=>{
                 if last_frame.elapsed()>Duration::from_secs(60){return Err("HEARTBEAT_TIMEOUT: 60秒未收到任何数据或心跳".into());}
@@ -2256,10 +2301,11 @@ async fn connection(
                     feed.state.lock().map_err(err)?.catalog_sample = None;
                     return Ok(());
                 }
-                ws.send(Message::Ping(Vec::new().into())).await.map_err(err)?;
+                write_control(ws.send(Message::Ping(Vec::new().into()))).await?;
             },
             frame=ws.next()=>{let frame=frame.ok_or("DISCONNECTED: 行情连接结束")?.map_err(err)?;last_frame=Instant::now();match frame {
-                Message::Ping(_)=>{ws.flush().await.map_err(err)?;},Message::Close(_)=>return Err("DISCONNECTED: 服务端关闭连接".into()),
+                Message::Ping(_) => write_control(ws.flush()).await?,
+                Message::Close(_) => return Err("DISCONNECTED: 服务端关闭连接".into()),
                 Message::Text(text)=>{
                     let wire = WireFrame::read(&text)?;
                     if let Some(id) = wire.subscription_reply()? {
@@ -2361,6 +2407,15 @@ async fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blocked_control_write_returns_to_connection_recovery() {
+        write_control(async { Ok(()) }).await.unwrap();
+        assert!(write_control(std::future::pending())
+            .await
+            .unwrap_err()
+            .starts_with("CONTROL_TIMEOUT:"));
+    }
 
     #[test]
     fn alert_mark_silence_is_per_contract_even_when_other_streams_are_active() {

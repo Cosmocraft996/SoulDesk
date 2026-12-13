@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import appPackage from '../package.json' with { type: 'json' };
+import { hostVersion } from './widget-version';
 import { invoke } from './host';
 import { WidgetBrowser, widgetCategory } from './WidgetBrowser';
 
@@ -73,7 +73,7 @@ function publishedReleases(entry: Entry) {
 }
 
 function compatibleRelease(releases: Release[]) {
-  return releases.find(item => compareVersion(appPackage.version, item.minHostVersion) >= 0);
+  return releases.find(item => compareVersion(hostVersion, item.minHostVersion) >= 0);
 }
 
 function addedPermissions({ local, release }: Confirmation) {

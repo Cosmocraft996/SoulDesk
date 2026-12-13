@@ -3492,7 +3492,7 @@ async fn verify_market_alerts(
         MarketKey::binance("BTCUSDT", PriceKind::Mark),
         NotificationChannel::Windows,
     )?;
-    business::deliver_pending(app, time + 1).await;
+    business::deliver_pending(app, Some(time + 1)).await;
 
     let app_id = HSTRING::from(&app.config().identifier);
     let tag = HSTRING::from(toast_tag(&windows_event.id));
@@ -3569,7 +3569,7 @@ async fn verify_market_alerts(
     })
     .await?;
     let island = trigger(MarketKey::spot("BTCUSDT"), NotificationChannel::Island)?;
-    business::deliver_pending(app, time + 1).await;
+    business::deliver_pending(app, Some(time + 1)).await;
     until(
         || {
             Ok(crate::reminder_store::island_history(&core.store)?
@@ -3764,7 +3764,7 @@ async fn verify_market_alerts(
     )?;
 
     let deletion = trigger(MarketKey::spot("ETHUSDT"), NotificationChannel::Island)?;
-    business::deliver_pending(app, time + 1).await;
+    business::deliver_pending(app, Some(time + 1)).await;
     until(
         || {
             Ok(crate::reminder_store::island_history(&core.store)?

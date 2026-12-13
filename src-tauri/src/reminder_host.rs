@@ -631,8 +631,17 @@ pub(crate) struct Service {
 }
 impl Default for Service {
     fn default() -> Self {
+        Self::new(crate::market_runtime::Role::InProcess)
+    }
+}
+impl Service {
+    pub(crate) fn new(role: crate::market_runtime::Role) -> Self {
         Self {
-            engine: Mutex::new(Engine::default()),
+            engine: Mutex::new(if role.is_notifier() {
+                Engine::for_market_notifier()
+            } else {
+                Engine::default()
+            }),
             origin: Instant::now(),
             busy: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -642,8 +651,7 @@ impl Default for Service {
             island_window: Mutex::new(None),
         }
     }
-}
-impl Service {
+
     pub(crate) fn register_island_shortcuts(&self, app: &AppHandle) -> AppResult<()> {
         let core = app.state::<Core>();
         let mut registered = self.island_shortcuts.lock().map_err(err)?;
@@ -816,27 +824,38 @@ impl Service {
         {
             let _native = core.store.native_actions.lock().map_err(err)?;
             let mut engine = self.engine.lock().map_err(err)?;
-            let clock = self.clock()?;
-            engine.sync(&core.store, clock)?;
-            if windows::hidden(app)? {
-                engine.cancel_notifications();
-            } else {
-                engine.show_queued(&core.store, clock)?;
+            // 首条行情通知入队时会重新读取偏好。空闲时仍协调窗口关闭，但不扫描数据库。
+            if !engine.idle_market_notifier() {
+                let clock = self.clock()?;
+                engine.sync(&core.store, clock)?;
+                if windows::hidden(app)? {
+                    engine.cancel_notifications();
+                } else {
+                    engine.show_queued(&core.store, clock)?;
+                }
             }
         }
         self.schedule(app);
         Ok(())
     }
 
-    pub(crate) fn pending_notices(&self) -> AppResult<Vec<Value>> {
-        Ok(self
-            .engine
-            .lock()
-            .map_err(err)?
+    fn pending_notices(&self) -> AppResult<Vec<Value>> {
+        let engine = self.engine.lock().map_err(err)?;
+        Ok(Self::pending_entries(&engine))
+    }
+
+    pub(crate) fn pending_changes(&self, previous: u64) -> AppResult<Option<(u64, Vec<Value>)>> {
+        let engine = self.engine.lock().map_err(err)?;
+        let generation = engine.notice_generation();
+        Ok((generation != previous).then(|| (generation, Self::pending_entries(&engine))))
+    }
+
+    fn pending_entries(engine: &Engine) -> Vec<Value> {
+        engine
             .pending()
             .into_iter()
             .map(reminder_store::island_pending_entry)
-            .collect())
+            .collect()
     }
     pub fn show_target(
         &self,
@@ -1174,6 +1193,79 @@ pub(crate) async fn gateway(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn market_notifier_syncs_pending_changes_without_reading_widget_configurations() {
+        use crate::market_runtime::Role;
+        let store =
+            Store::open(std::env::temp_dir().join(format!("souldesk-notifier-{}", Uuid::new_v4())))
+                .unwrap();
+        let service = Service::new(Role::Notifier);
+        assert!(service.engine.lock().unwrap().idle_market_notifier());
+        assert!(service.pending_changes(0).unwrap().is_none());
+        store
+            .save_preference(reminder_store::ISLAND_MAX_VISIBLE, "1")
+            .unwrap();
+        store
+            .save_preference(reminder_store::ISLAND_MUTED, "true")
+            .unwrap();
+        // 仅在此连接遮蔽实例表，普通引擎仍需读取配置，行情通知不应依赖它。
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP VIEW widget_instances AS SELECT * FROM unavailable_instances",
+            )
+            .unwrap();
+        let desktop = Service::new(Role::Desktop);
+        assert!(desktop
+            .engine
+            .lock()
+            .unwrap()
+            .sync(&store, clock(0))
+            .is_err());
+        {
+            let mut engine = service.engine.lock().unwrap();
+            for demo in [Demo::MarketUp, Demo::MarketDown] {
+                engine
+                    .host_demo(
+                        &store,
+                        demo,
+                        Channel::Island,
+                        clock(1),
+                        false,
+                        |_| unreachable!(),
+                    )
+                    .unwrap();
+            }
+            assert!(engine.island_preferences().muted);
+            assert_eq!(engine.visible().count(), 1);
+            assert!(!engine.idle_market_notifier());
+        }
+        let (generation, entries) = service.pending_changes(0).unwrap().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(service.pending_notices().unwrap(), entries);
+        assert!(service.pending_changes(generation).unwrap().is_none());
+        assert_eq!(service.pending_changes(0).unwrap().unwrap().1, entries);
+        store
+            .save_preference(Channel::Island.preference_key(), "false")
+            .unwrap();
+        service
+            .engine
+            .lock()
+            .unwrap()
+            .sync(&store, clock(2))
+            .unwrap();
+        assert!(service
+            .pending_changes(generation)
+            .unwrap()
+            .unwrap()
+            .1
+            .is_empty());
+        assert!(service.engine.lock().unwrap().idle_market_notifier());
+    }
+
     #[test]
     fn reminder_window_updates_keep_one_job_when_the_window_lock_is_busy() {
         let target = |generation| Target {

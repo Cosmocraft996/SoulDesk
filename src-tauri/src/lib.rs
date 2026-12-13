@@ -1078,6 +1078,7 @@ async fn business_settings(
                 "markets":{"usd_m":core.business.feed.health()?,"spot":core.business.spot.health()?},
                 "separateAlertWorker":separate,
                 "alertMarkets":if separate { market_runtime::worker_health(&core.store.root) } else { None },
+                "notifierRunning":if separate { market_runtime::notifier_running(&core.store.root) } else { None },
                 "monitorGaps":market_replay::history(&core.store)?
             }))
         }
@@ -1804,7 +1805,7 @@ fn manage_core(
         binance_account: Default::default(),
         hardware: Default::default(),
         keyboard: Default::default(),
-        reminders: Default::default(),
+        reminders: reminder_host::Service::new(market_role),
         water: Default::default(),
         labor: Default::default(),
         todo: Default::default(),
@@ -1869,6 +1870,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         MenuItem::with_id(app, "island-mute", "切换灵动通知静音", true, None::<&str>)?;
     let hide = MenuItem::with_id(app, "hide", "隐藏全部", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
+    let status = MenuItem::with_id(app, "runtime-status", "运行状态", true, None::<&str>)?;
     let desktop_grid =
         MenuItem::with_id(app, "desktop-grid", "桌面格子", cfg!(windows), None::<&str>)?;
     let desktop_grid_restore = MenuItem::with_id(
@@ -1893,6 +1895,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         app,
         &[
             &settings,
+            &status,
             &show,
             &panel,
             &assistant,
@@ -1981,6 +1984,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 windows::dispatch(app, move |app| match action.as_str() {
                     "show" => windows::component_library(app),
                     "settings" => windows::settings(app),
+                    "runtime-status" => windows::show_settings_tab(app, "status"),
                     "desktop-grid" => windows::show_settings_tab(app, "grid-general"),
                     "hide" => windows::hide_all(app),
                     "restore" => windows::restore(app),

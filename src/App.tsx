@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type Drag
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DatabaseBackup, Eye, EyeOff, LayoutGrid, Moon, PanelRight, Plus, Power, Scan, Layers } from 'lucide-react';
-import appPackage from '../package.json' with { type: 'json' };
+import { hostVersion } from './widget-version';
 import lucideLicense from '../docs/licenses/lucide-0.563.0.txt?raw';
 import { invoke } from './host';
 import type { CatalogResponse } from './OfficialGallery';
@@ -17,6 +17,7 @@ const UpdateAllWidgets = lazy(() => import('./OfficialGallery').then(module => (
 const DesktopGridSettings = lazy(() => import('./DesktopGridSettings').then(module => ({ default: module.DesktopGridSettings })));
 const NotificationSettings = lazy(() => import('./NotificationSettings').then(module => ({ default: module.NotificationSettings })));
 const NetworkSettings = lazy(() => import('./NetworkSettings').then(module => ({ default: module.NetworkSettings })));
+const RuntimeStatus = lazy(() => import('./NetworkSettings').then(module => ({ default: module.RuntimeStatus })));
 const BinanceAccountSettings = lazy(() => import('./BinanceAccountSettings').then(module => ({ default: module.BinanceAccountSettings })));
 const UpdateSettings = lazy(() => import('./UpdateSettings').then(module => ({ default: module.UpdateSettings })));
 
@@ -174,7 +175,7 @@ export function App() {
         void action('outside-panel').catch(error => setMessage(String(error)));
       }
     }}>
-    <SettingsLayout tab={tab} onNavigate={navigate} version={data?.updates?.currentVersion ?? appPackage.version} connected={!!data}
+    <SettingsLayout tab={tab} onNavigate={navigate} version={data?.updates?.currentVersion ?? hostVersion} connected={!!data}
       notice={<>
         {!isTauri() && <p className="notice">网页仅供布局预览，桌面操作需在 SoulDesk 中运行。</p>}
         {notice}{data?.diagnostics?.error && <p role="alert" className="notice error">{data.diagnostics.error}</p>}
@@ -184,6 +185,7 @@ export function App() {
       </>}>
       <Suspense fallback={<p className="muted" role="status">正在加载设置…</p>}>
       {isGridTab(tab) ? <DesktopGridSettings tab={tab} onComponents={() => navigate('library')} />
+      : tab === 'status' ? <RuntimeStatus onNavigate={navigate} />
       : tab === 'gallery' ? <OfficialGallery packages={data?.packages ?? []}
         instances={data?.instances ?? []} unavailable={busy || !data} canAdd={!data?.hiddenAll}
         onAdd={packageId => void run(() => invoke('create_instance', { packageId }), '已添加到侧边面板')}
@@ -354,9 +356,12 @@ export function App() {
         </div>
       </section>
       <SettingsGroup title="数据备份">
-        <SettingsRow id="backup" icon={DatabaseBackup} title="本地数据备份" description="创建并校验本地业务数据库的备份。">
+        <SettingsRow id="backup" icon={DatabaseBackup} title="本地数据备份" description="备份并校验设置、组件实例、自选和警报等数据库内容。组件安装文件和桌面格子需另行保留。">
           <button disabled={busy || !data}
             onClick={() => void run(() => invoke<string>('business_settings', { action: 'backup' }), path => `备份已校验：${path}`)}>创建备份</button>
+        </SettingsRow>
+        <SettingsRow icon={Layers} title="格子布局快照" description="单独保存或导出格子的位置、外观和文件引用。原文件仍留在原处。">
+          <button onClick={() => navigate('grid-extras')}>管理布局快照</button>
         </SettingsRow>
       </SettingsGroup>
       </> : <>

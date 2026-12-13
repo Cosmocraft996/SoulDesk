@@ -353,6 +353,7 @@ impl Store {
             [],
         )
         .map_err(err)?;
+        crate::alert_store::install(&db)?;
         if !split_market {
             Self::recover_market_deliveries(&db)?;
         }
@@ -387,7 +388,8 @@ impl Store {
 
     pub(crate) fn recover_market_deliveries(db: &Connection) -> AppResult<()> {
         db.execute_batch("UPDATE alert_events SET notification='unknown',notification_error='上次在递送中退出，系统结果不确定' WHERE notification='sending';
-          UPDATE alert_events SET sound='unknown',sound_error='上次在递送中退出，系统结果不确定' WHERE sound='sending';").map_err(err)
+          UPDATE alert_events SET sound='unknown',sound_error='上次在递送中退出，系统结果不确定' WHERE sound='sending';
+          UPDATE alert_events SET sound='suppressed',sound_error=NULL WHERE sound='pending';").map_err(err)
     }
 
     fn from_connection(root: PathBuf, db: Connection, log_name: &'static str) -> AppResult<Self> {
@@ -1249,8 +1251,13 @@ mod tests {
         let store = Store::open(root.clone()).unwrap();
         drop(store);
         let db = Connection::open(root.join("workbench.sqlite")).unwrap();
-        // 旧安装没有预热版本表和引用新版实例列的触发器。
+        // 旧安装没有预热、警报订阅版本表和待通知部分索引。
         db.execute_batch(r#"
+          DROP TRIGGER market_rule_added;
+          DROP TRIGGER market_rule_removed;
+          DROP TRIGGER market_rule_changed;
+          DROP TABLE market_rule_revision;
+          DROP INDEX alert_events_pending;
           DROP TRIGGER market_warm_instance_changed;
           DROP TRIGGER market_warm_watchlist_added;
           DROP TRIGGER market_warm_watchlist_removed;
@@ -1300,6 +1307,15 @@ mod tests {
             3
         );
         let db = store.db.lock().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT revision FROM market_rule_revision WHERE id=1",
+                [],
+                |row| row.get::<_, u64>(0)
+            )
+            .unwrap(),
+            0
+        );
         assert_eq!(
             db.query_row(
                 "SELECT revision FROM market_warm_revision WHERE id=1",

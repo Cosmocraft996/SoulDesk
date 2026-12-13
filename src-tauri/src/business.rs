@@ -1920,11 +1920,8 @@ pub(crate) fn prepare_market_start(core: &Core, watchlist: &mut WarmWatchlist) -
 }
 
 pub(crate) fn rule_keys(store: &Store) -> AppResult<HashSet<MarketKey>> {
-    Ok(alert_store::list_rules(store)?
-        .into_iter()
-        .filter(|(rule, state)| rule.enabled && !state.completed)
-        .map(|(rule, _)| rule.key)
-        .collect())
+    let db = store.db.lock().map_err(err)?;
+    Ok(alert_store::active_rule_keys(&db)?.collect())
 }
 fn active_contract(service: &Service, key: &MarketKey) -> AppResult<()> {
     key.validate()?;
@@ -2555,7 +2552,15 @@ pub(crate) async fn consume_feed(
             eprintln!("行情后台：{error}（保存日志失败：{log_error}）");
         }
     };
-    while let Some(mut input) = inputs.recv().await {
+    // 包括丢弃旧代次、异步补查和事务提交。只有任务确实推进才改变进度。
+    let mut step = 0u64;
+    loop {
+        feed.consumer_step.store(step, Ordering::Relaxed);
+        let Some(mut input) = inputs.recv().await else {
+            break;
+        };
+        feed.consumer_step.store(step + 1, Ordering::Relaxed);
+        step = step.wrapping_add(2);
         if feed.cancel.is_cancelled() {
             break;
         }
@@ -2820,21 +2825,18 @@ pub fn start(app: &AppHandle, mut watchlist: WarmWatchlist) {
                 break;
             }
             let core = handle.state::<Core>();
-            let Some(source_now) = core
+            let source_now = core
                 .business
                 .feed
                 .source_now()
-                .or_else(|| core.business.spot.source_now())
-            else {
-                continue;
-            };
+                .or_else(|| core.business.spot.source_now());
             deliver_pending(&handle, source_now).await;
         }
     });
 }
 
-pub(crate) async fn deliver_pending(handle: &AppHandle, source_now: u64) {
-    let jobs = match alert_store::pending_deliveries(&handle.state::<Core>().store, source_now) {
+pub(crate) async fn deliver_pending(handle: &AppHandle, source_now: Option<u64>) {
+    let jobs = match alert_store::pending_deliveries(&handle.state::<Core>().store, || source_now) {
         Ok(jobs) => jobs,
         Err(error) => {
             handle.state::<Core>().report(error);

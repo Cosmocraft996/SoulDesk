@@ -1,3 +1,7 @@
+import appPackage from '../package.json' with { type: 'json' };
+
+export const hostVersion = appPackage.version;
+
 export interface WidgetVersionSnapshot {
   instances: { id: string; packageId: string }[];
   packages: { id: string; digest?: string; version?: string }[];

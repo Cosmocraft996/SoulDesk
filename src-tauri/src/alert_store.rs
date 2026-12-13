@@ -14,6 +14,28 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 const HISTORY_LIMIT: u64 = 1_000;
 const HISTORY_PRUNE_BATCH: usize = 1_000;
 
+// 桌面和独立警报核心使用不同连接。订阅集合的版本与规则修改一起提交和回滚。
+pub(crate) fn install(db: &Connection) -> AppResult<()> {
+    let tx = db.unchecked_transaction().map_err(err)?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS alert_events_pending ON alert_events(created)
+            WHERE notification='pending';
+         CREATE TABLE IF NOT EXISTS market_rule_revision(
+            id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
+         INSERT INTO market_rule_revision VALUES(1,0) ON CONFLICT DO NOTHING;
+         CREATE TRIGGER IF NOT EXISTS market_rule_added AFTER INSERT ON alert_rules
+           BEGIN UPDATE market_rule_revision SET revision=revision+1 WHERE id=1; END;
+         CREATE TRIGGER IF NOT EXISTS market_rule_removed AFTER DELETE ON alert_rules
+           BEGIN UPDATE market_rule_revision SET revision=revision+1 WHERE id=1; END;
+         CREATE TRIGGER IF NOT EXISTS market_rule_changed AFTER UPDATE ON alert_rules
+           WHEN old.enabled IS NOT new.enabled OR old.market_key IS NOT new.market_key
+             OR json_extract(old.state,'$.completed') IS NOT json_extract(new.state,'$.completed')
+           BEGIN UPDATE market_rule_revision SET revision=revision+1 WHERE id=1; END;",
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)
+}
+
 pub fn save_rule(store: &Store, rule: &Rule, expected_revision: Option<u64>) -> AppResult<()> {
     rule.validate()?;
     let mut db = store.db.lock().map_err(err)?;
@@ -45,8 +67,21 @@ pub fn save_rule(store: &Store, rule: &Rule, expected_revision: Option<u64>) -> 
 
 pub fn list_rules(store: &Store) -> AppResult<Vec<(Rule, RuleState)>> {
     let db = store.db.lock().map_err(err)?;
+    rules_in(&db)
+}
+
+pub(crate) fn active_rule_keys(
+    db: &Connection,
+) -> AppResult<impl Iterator<Item = alerts::MarketKey>> {
+    Ok(rules_in(db)?
+        .into_iter()
+        .filter(|(rule, state)| rule.enabled && !state.completed)
+        .map(|(rule, _)| rule.key))
+}
+
+fn rules_in(db: &Connection) -> AppResult<Vec<(Rule, RuleState)>> {
     let mut query = db
-        .prepare("SELECT definition,state FROM alert_rules ORDER BY rowid")
+        .prepare_cached("SELECT definition,state FROM alert_rules ORDER BY rowid")
         .map_err(err)?;
     let values = query
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -210,7 +245,8 @@ impl Engine {
                 alerts::evaluate(&rule, state, quote, context)?
             };
             if result.clock_shift {
-                store.log(
+                // 诊断文件故障不能中断规则状态和事件的原子提交。
+                let _ = store.log(
                     "clock_shift",
                     &format!(
                         "规则 {} 本地UTC={} 源校时UTC={} 单调时间={}",
@@ -219,7 +255,7 @@ impl Engine {
                         context.source_now_utc_ms,
                         context.clock.mono_ms
                     ),
-                )?;
+                );
             }
             let encoded = serde_json::to_string(&result.state).map_err(err)?;
             if encoded != persisted {
@@ -520,18 +556,30 @@ fn expire_pending_notifications(db: &Connection, now: u64) -> AppResult<()> {
     Ok(())
 }
 
-pub fn pending_deliveries(store: &Store, now: u64) -> AppResult<Vec<AlertEvent>> {
+pub fn pending_deliveries(
+    store: &Store,
+    read_clock: impl FnOnce() -> Option<u64>,
+) -> AppResult<Vec<AlertEvent>> {
     let db = store.db.lock().map_err(err)?;
-    // 已生成但尚未播出的旧版独立提示音停止排队，历史结果照常保留。
-    db.execute(
-        "UPDATE alert_events SET sound='suppressed',sound_error=NULL WHERE sound='pending'",
-        [],
-    )
-    .map_err(err)?;
-    expire_pending_notifications(&db, now)?;
-    let mut query=db.prepare("SELECT event FROM alert_events WHERE notification='pending' AND notification_attempts<3 ORDER BY created,rowid LIMIT 50").map_err(err)?;
+    // 空队列只读部分索引，不为没有待发送事件的轮询争抢写锁。
+    let pending: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM alert_events WHERE notification='pending')")
+        .and_then(|mut query| query.query_row([], |row| row.get(0)))
+        .map_err(err)?;
+    if !pending {
+        return Ok(Vec::new());
+    }
+    // 空队列不读取进程间的校时文件。主动重试只发送用户选中的历史事件。
+    let source_now = read_clock();
+    if let Some(now) = source_now {
+        expire_pending_notifications(&db, now)?;
+    }
+    let mut query = db.prepare_cached(
+        "SELECT event FROM alert_events WHERE notification='pending' AND notification_attempts<3
+         AND (?1 OR notification_error='用户主动重试') ORDER BY created,rowid LIMIT 50"
+    ).map_err(err)?;
     let rows = query
-        .query_map([], |r| r.get::<_, String>(0))
+        .query_map([source_now.is_some()], |r| r.get::<_, String>(0))
         .map_err(err)?;
     rows.map(|s| serde_json::from_str(&s.map_err(err)?).map_err(err))
         .collect()
@@ -594,6 +642,146 @@ mod tests {
     }
     use crate::alerts::{Clock, Context, Direction, MarketKey, Mode, Observation, PriceKind};
     #[test]
+    fn clock_log_failure_does_not_rollback_a_real_event() {
+        let root =
+            std::env::temp_dir().join(format!("souldesk-log-failure-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).unwrap();
+        std::fs::create_dir_all(root.join("logs/current.jsonl")).unwrap();
+        assert!(store.log("test", "受控日志故障").is_err());
+        let r = rule();
+        save_rule(&store, &r, None).unwrap();
+        let mut engine = Engine::default();
+        let (q, c) = quote(&r, "99", 0);
+        engine.process(&store, &q, c).unwrap();
+        let (q, mut c) = quote(&r, "100", 1000);
+        c.clock.utc_ms += 300_000;
+        assert_eq!(engine.process(&store, &q, c).unwrap().len(), 1);
+        assert!(list_rules(&store).unwrap()[0].1.completed);
+        assert_eq!(list_events(&store, 0, 20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn subscriptions_follow_committed_changes_across_connections() {
+        let root =
+            std::env::temp_dir().join(format!("souldesk-rule-version-{}", uuid::Uuid::new_v4()));
+        let desktop = Store::open(root.clone()).unwrap();
+        let worker = Store::open_market_worker(root, "market-core").unwrap();
+        let revision = || {
+            worker
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT revision FROM market_rule_revision WHERE id=1",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .unwrap()
+        };
+        let mut r = rule();
+        let initial = revision();
+        save_rule(&desktop, &r, None).unwrap();
+        assert!(revision() > initial);
+        let added = revision();
+        {
+            let mut db = desktop.db.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            tx.execute("DELETE FROM alert_rules", []).unwrap();
+            assert_eq!(revision(), added);
+            tx.rollback().unwrap();
+        }
+        let mut engine = Engine::default();
+        let (q, c) = quote(&r, "99", 0);
+        engine.process(&worker, &q, c).unwrap();
+        assert_eq!(revision(), added);
+        let (q, c) = quote(&r, "100", 1000);
+        engine.process(&worker, &q, c).unwrap();
+        let completed = revision();
+        assert!(completed > added && crate::business::rule_keys(&worker).unwrap().is_empty());
+        r.revision = 2;
+        r.key = MarketKey::spot("ETHUSDT");
+        save_rule(&desktop, &r, Some(1)).unwrap();
+        let moved = revision();
+        assert!(
+            moved > completed
+                && crate::business::rule_keys(&worker)
+                    .unwrap()
+                    .contains(&r.key)
+        );
+        r.revision = 3;
+        r.enabled = false;
+        save_rule(&desktop, &r, Some(2)).unwrap();
+        let paused = revision();
+        assert!(paused > moved && crate::business::rule_keys(&worker).unwrap().is_empty());
+        remove_rule(&desktop, &r.id, 3).unwrap();
+        assert!(revision() > paused);
+    }
+
+    #[test]
+    fn empty_notification_queue_does_not_need_the_writer_lock() {
+        let root =
+            std::env::temp_dir().join(format!("souldesk-empty-queue-{}", uuid::Uuid::new_v4()));
+        let desktop = Store::open(root.clone()).unwrap();
+        let worker = Store::open_market_worker(root, "market-notice").unwrap();
+        worker
+            .db
+            .lock()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let mut db = desktop.db.lock().unwrap();
+        let _writer = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        assert!(pending_deliveries(&worker, || panic!("空队列不需要校时"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn no_source_clock_only_allows_user_requested_notification_retries() {
+        let root =
+            std::env::temp_dir().join(format!("souldesk-retry-offline-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).unwrap();
+        let r = Rule {
+            mode: Mode::Repeat,
+            ..rule()
+        };
+        save_rule(&store, &r, None).unwrap();
+        let mut engine = Engine::default();
+        let [ordinary, manual] = [0, 20_000].map(|t| {
+            let (q, c) = quote(&r, "100", t);
+            engine.process(&store, &q, c).unwrap().remove(0)
+        });
+        let channel = Channel::Notification;
+        assert!(claim_delivery(&store, &manual.id, channel).unwrap());
+        finish_delivery(&store, &manual.id, channel, Err("上次失败".into())).unwrap();
+        retry_delivery(&store, &manual.id, channel).unwrap();
+        drop(store);
+        let store = Store::open(root).unwrap();
+        let jobs = pending_deliveries(&store, || None).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, manual.id);
+        assert!(claim_delivery(&store, &manual.id, channel).unwrap());
+        assert!(!claim_delivery(&store, &manual.id, channel).unwrap());
+        finish_delivery(&store, &manual.id, channel, Ok(())).unwrap();
+        assert!(pending_deliveries(&store, || None).unwrap().is_empty());
+        assert_eq!(
+            list_events(&store, 0, 10).unwrap()[1]["notification"],
+            "pending"
+        );
+        assert!(
+            pending_deliveries(&store, || Some(ordinary.created_utc_ms + 120_001))
+                .unwrap()
+                .is_empty()
+        );
+        let history = list_events(&store, 0, 10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["notification"], "sent");
+        assert_eq!(history[1]["notification"], "expired");
+    }
+
+    #[test]
     fn delivery_outcomes_retry_without_creating_a_new_price_event() {
         let root = std::env::temp_dir().join(format!("souldesk-outcome-{}", uuid::Uuid::new_v4()));
         let store = Store::open(root).unwrap();
@@ -627,9 +815,11 @@ mod tests {
         save_rule(&store, &r, None).unwrap();
         let (q, c) = quote(&r, "100", 0);
         Engine::default().process(&store, &q, c).unwrap();
-        assert!(pending_deliveries(&store, c.clock.utc_ms + 120_001)
-            .unwrap()
-            .is_empty());
+        assert!(
+            pending_deliveries(&store, || Some(c.clock.utc_ms + 120_001))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             list_events(&store, 0, 20).unwrap()[0]["notification"],
             "expired"
@@ -790,11 +980,25 @@ mod tests {
         assert!(claim_delivery(&store, &event.id, Channel::Notification).unwrap());
         assert!(!claim_delivery(&store, &event.id, Channel::Notification).unwrap());
         assert!(!claim_delivery(&store, &event.id, Channel::Sound).unwrap());
+        // 旧库的独立声音任务只在取得递送进程身份后收尾，不依赖校时或下一次队列轮询。
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE alert_events SET sound='pending',sound_error='旧任务' WHERE id=?1",
+                [&event.id],
+            )
+            .unwrap();
         drop(store);
-        let store = Store::open(root).unwrap();
+        let store = Store::open_desktop(root.clone(), true).unwrap();
+        assert_eq!(list_events(&store, 0, 20).unwrap()[0]["sound"], "pending");
+        let notice = Store::open_market_worker(root, "market-notice").unwrap();
+        Store::recover_market_deliveries(&notice.db.lock().unwrap()).unwrap();
         let events = list_events(&store, 0, 20).unwrap();
         assert_eq!(events[0]["notification"], "unknown");
         assert_eq!(events[0]["sound"], "suppressed");
+        assert!(events[0]["soundError"].is_null());
         assert!(!claim_delivery(&store, &event.id, Channel::Notification).unwrap());
     }
 

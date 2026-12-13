@@ -61,6 +61,59 @@ namespace SoulDesk.DesktopGrid
         }
     }
 
+    // 只记录顶层目录成员变化。后台回调不访问窗口和布局，由原有定时器合并处理。
+    internal sealed class DesktopFileChanges : IDisposable
+    {
+        private readonly List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
+        private int changed = 1;
+        private volatile bool polling;
+        private DateTime lastScan;
+
+        internal DesktopFileChanges(IEnumerable<string> directories)
+        {
+            try
+            {
+                foreach (string directory in directories)
+                {
+                    var watcher = new FileSystemWatcher(directory);
+                    watchers.Add(watcher);
+                    watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName;
+                    watcher.Created += Changed;
+                    watcher.Deleted += Changed;
+                    watcher.Renamed += Changed;
+                    watcher.Error += (sender, args) => polling = true;
+                    watcher.EnableRaisingEvents = true;
+                }
+            }
+            catch (ArgumentException) { polling = true; }
+            catch (IOException) { polling = true; }
+            catch (UnauthorizedAccessException) { polling = true; }
+            catch (System.Security.SecurityException) { polling = true; }
+            catch (System.ComponentModel.Win32Exception) { polling = true; }
+            if (polling) Dispose();
+        }
+
+        private void Changed(object sender, FileSystemEventArgs args)
+        {
+            Interlocked.Exchange(ref changed, 1);
+        }
+
+        internal bool ScanDue(DateTime now, bool waitingForFiles)
+        {
+            // 监听失效时仍按原频率扫描；正常时每 30 秒核对一次，防止漏报。
+            if (watchers.Count != 0 && !polling && Interlocked.Exchange(ref changed, 0) == 0 &&
+                !waitingForFiles && now >= lastScan && (now - lastScan).TotalSeconds < 30) return false;
+            lastScan = now;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            foreach (var watcher in watchers) watcher.Dispose();
+            watchers.Clear();
+        }
+    }
+
     internal sealed class ShellDesktop
     {
         internal IntPtr Parent;
@@ -104,13 +157,19 @@ namespace SoulDesk.DesktopGrid
             return new ShellDesktop { Parent = parent, View = identity, Host = host };
         }
 
+        internal static IEnumerable<string> Folders()
+        {
+            return new[] {
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory)
+            }.Where(value => !string.IsNullOrEmpty(value)).Distinct(StringComparer.OrdinalIgnoreCase);
+        }
+
         internal static List<DesktopItem> Files()
         {
             var files = new List<DesktopItem>();
-            foreach (var folder in new[] {
-                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory)
-            }.Where(value => !string.IsNullOrEmpty(value)).Distinct(StringComparer.OrdinalIgnoreCase))
+            string shared = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+            foreach (var folder in Folders())
             {
                 if (!Directory.Exists(folder))
                     continue;
@@ -119,7 +178,7 @@ namespace SoulDesk.DesktopGrid
                     if (!References.IsLocalPath(item) || Path.GetFileName(item).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                         continue;
                     var file = DesktopItem.FromPath(item);
-                    file.Shared = References.Equal(folder, Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory));
+                    file.Shared = References.Equal(folder, shared);
                     files.Add(file);
                 }
             }

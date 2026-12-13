@@ -1,8 +1,6 @@
 //! 常驻行情和灵动通知各有独立进程，通过已有事件表交接。
 use crate::{
-    alert_notice, alert_store, business, integration, market,
-    network::NetworkConfig,
-    reminder_store,
+    alert_notice, alert_store, integration, market, reminder_store,
     store::{err, now_ms, AppResult, Store},
     windows, Core,
 };
@@ -12,10 +10,12 @@ use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{atomic::Ordering, Arc},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager};
+
+mod alert_core;
 
 const WORKER_FLAG: &str = "--souldesk-market-worker";
 const RUN_STATE: &str = "market.runtime.state";
@@ -310,25 +310,14 @@ pub(crate) fn worker_health(root: &Path) -> Option<Value> {
     worker_health_at(root, session_uptime_ms())
 }
 
+// 只能证明独立通知进程持有身份锁，不代表某一条通知已送达。
+pub(crate) fn notifier_running(root: &Path) -> Option<bool> {
+    owner(root, "notice").ok().map(|lock| lock.is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn supervisor_detects_a_finished_feed_even_with_another_running() {
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(std::future::pending::<()>());
-        check_feed_tasks(&mut tasks).unwrap();
-        tasks.spawn(async {});
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while check_feed_tasks(&mut tasks).is_ok() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(tasks.len(), 1);
-    }
 
     #[test]
     fn worker_health_reports_each_market_and_expires_after_worker_stops() {
@@ -375,188 +364,10 @@ pub(crate) fn run_worker(args: &[String]) -> Option<AppResult<()>> {
             return Ok(());
         }
         match role {
-            "core" => tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .map_err(err)?
-                .block_on(run_core(Arc::new(store), check)),
+            "core" => alert_core::run(store, check),
             _ => run_notice(store, check),
         }
     })
-}
-
-// 行情读取和规则消费都应贯穿核心的整个生命周期。异常退出时不写正常停止标记，
-// 由桌面的既有进程守护重新启动，通过检查点恢复，避免核心仍在发布失真的健康状态。
-fn check_feed_tasks(tasks: &mut tokio::task::JoinSet<()>) -> AppResult<()> {
-    match tasks.try_join_next() {
-        None => Ok(()),
-        Some(Ok(())) => Err("常驻行情任务意外结束".into()),
-        Some(Err(error)) => Err(format!("常驻行情任务异常：{error}")),
-    }
-}
-
-async fn run_core(store: Arc<Store>, check: bool) -> AppResult<()> {
-    let recovery = Arc::new(crate::market_replay::Session::begin(&store, check)?);
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut feeds = Vec::new();
-    let mut fixture = None;
-    let mut recovery_fixture_sent = false;
-    for name in ["usd_m", "spot"] {
-        let (feed, desired, tx, input) = market::Feed::for_alerts(NetworkConfig::Direct, name);
-        tasks.spawn(business::consume_feed(
-            store.clone(),
-            feed.clone(),
-            input,
-            Some(recovery.clone()),
-        ));
-        if check && name == "usd_m" && !runtime_dir(&store.root).join("quote.json").is_file() {
-            fixture = Some(tx.clone());
-        }
-        feeds.push((feed, Some((desired, tx))));
-    }
-    let mut settings: Option<(Option<String>, AppResult<NetworkConfig>)> = None;
-    let mut reconnect = None;
-    let mut child = None;
-    let mut child_check = None;
-    let mut previous_status = [String::new(), String::new()];
-    let mut last_health: Option<Instant> = None;
-    let mut timer = tokio::time::interval(Duration::from_millis(300));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    if check {
-        evidence(&store.root, "core", json!({"pid":std::process::id()}))?;
-    }
-    loop {
-        timer.tick().await;
-        if check_stopped(&store, check)? {
-            break;
-        }
-        if let Err(error) = check_feed_tasks(&mut tasks) {
-            let _ = store.log("error", &error);
-            return Err(error);
-        }
-        if child_check.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(2)) {
-            child_check = Some(Instant::now());
-            if let Err(error) = maintain_child(&store, &mut child, "notice", check) {
-                let _ = store.log("error", &format!("灵动通知进程启动失败：{error}"));
-            }
-        }
-        if check {
-            if runtime_dir(&store.root).join("ui-frozen.json").is_file() {
-                if let Some(tx) = fixture.take() {
-                    let beginning = now_ms();
-                    market::isolation_fixture(&feeds[0].0, tx, beginning).await?;
-                    evidence(
-                        &store.root,
-                        "quote",
-                        json!({"base":beginning,"spike":beginning + 80,"returned":beginning + 160}),
-                    )?;
-                }
-            }
-            if !recovery_fixture_sent
-                && runtime_dir(&store.root)
-                    .join("restart-request.json")
-                    .is_file()
-            {
-                if let Some((_, tx)) = &feeds[0].1 {
-                    inject_restart_fixture(&store, &feeds[0].0, tx).await?;
-                    recovery_fixture_sent = true;
-                }
-            }
-        } else {
-            let network = preference(&store, "network")?;
-            let next_reconnect = preference(&store, RECONNECT)?;
-            let keys = business::rule_keys(&store)?;
-            let config = match &settings {
-                Some((saved, config)) if saved == &network => config.clone(),
-                _ => {
-                    let result = network
-                        .as_ref()
-                        .and_then(|value| serde_json::from_str::<Value>(value).ok())
-                        .map_or_else(
-                            || business::resolve_network(&json!({"mode":"system"})),
-                            |value| business::resolve_network(&value),
-                        );
-                    if let Err(error) = &result {
-                        let _ = store.log("error", error);
-                    }
-                    settings = Some((network, result.clone()));
-                    result
-                }
-            };
-            for (feed, channels) in &mut feeds {
-                let market_keys = keys
-                    .iter()
-                    .filter(|key| key.market == feed.market)
-                    .cloned()
-                    .collect();
-                feed.desired.send_if_modified(|desired| {
-                    let wanted = if config.is_ok() {
-                        market_keys
-                    } else {
-                        Default::default()
-                    };
-                    let changed = desired.keys != wanted
-                        || config
-                            .as_ref()
-                            .is_ok_and(|network| network != &desired.network);
-                    if reconnect != next_reconnect {
-                        desired.reconnect += 1;
-                    }
-                    desired.keys = wanted;
-                    if let Ok(network) = &config {
-                        desired.network = network.clone();
-                    }
-                    changed || reconnect != next_reconnect
-                });
-                if config.is_ok() {
-                    if let Some((desired, tx)) = channels.take() {
-                        tasks.spawn(market::run_shared(
-                            feed.clone(),
-                            desired,
-                            Some(tx),
-                            Some(store.clone()),
-                        ));
-                    }
-                }
-            }
-            reconnect = next_reconnect;
-        }
-        for ((feed, _), previous) in feeds.iter().zip(&mut previous_status) {
-            let status = business::market_log_status(feed, "alerts")?;
-            if status != *previous {
-                store.log("market", &status)?;
-                *previous = status;
-            }
-        }
-        if last_health.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-            last_health = Some(Instant::now());
-            let markets = json!({"usd_m":feeds[0].0.health()?,"spot":feeds[1].0.health()?});
-            if let Err(error) = publish_worker_health(&store.root, markets, session_uptime_ms()) {
-                let _ = store.log("error", &format!("警报后台状态同步失败：{error}"));
-            }
-        }
-        if let Some(now) = feeds.iter().find_map(|(feed, _)| feed.source_now()) {
-            if let Err(error) = publish_clock(
-                &store.root,
-                SourceClock {
-                    sampled_at: session_uptime_ms(),
-                    source_now: now,
-                },
-            ) {
-                let _ = store.log("error", &format!("行情源时钟同步失败：{error}"));
-            }
-        }
-    }
-    for (feed, _) in &feeds {
-        feed.cancel.cancel();
-        drop(
-            feed.processing
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-        );
-    }
-    recovery.finish(&store)
 }
 
 fn recovery_keys() -> [crate::alerts::MarketKey; 2] {
@@ -677,6 +488,8 @@ fn run_notice(store: Store, check: bool) -> AppResult<()> {
 async fn run_notice_delivery(handle: AppHandle) {
     let mut last_prune = None;
     let mut prune_again = false;
+    // 启动时已写入空列表。只有本进程会更新排队快照，保存成功后再推进版本。
+    let mut published = 0;
     let mut timer = tokio::time::interval(Duration::from_millis(150));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -687,19 +500,19 @@ async fn run_notice_delivery(handle: AppHandle) {
         if prune {
             last_prune = Some(Instant::now());
         }
-        let result = tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<bool>> {
-            let core = target.state::<Core>();
-            if check_stopped(&core.store, is_check(&target))? {
-                return Ok(None);
-            }
-            core.reminders.sync_market(&target)?;
-            let source_time = source_now(&core.store.root);
-            let more = prune
-                && core
-                    .reminders
-                    .prune_alert_history(&core.store, now_ms(), source_time)?;
-            if let Some(now) = source_time {
-                for event in alert_store::pending_deliveries(&core.store, now)? {
+        let result =
+            tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<(bool, u64)>> {
+                let core = target.state::<Core>();
+                if check_stopped(&core.store, is_check(&target))? {
+                    return Ok(None);
+                }
+                core.reminders.sync_market(&target)?;
+                let source_time = || source_now(&core.store.root);
+                let more = prune
+                    && core
+                        .reminders
+                        .prune_alert_history(&core.store, now_ms(), source_time())?;
+                for event in alert_store::pending_deliveries(&core.store, source_time)? {
                     use alert_store::Channel;
                     let channel = Channel::Notification;
                     if alert_store::claim_delivery(&core.store, &event.id, channel)? {
@@ -707,14 +520,17 @@ async fn run_notice_delivery(handle: AppHandle) {
                         alert_store::finish_delivery(&core.store, &event.id, channel, result)?;
                     }
                 }
-            }
-            let pending = serde_json::to_string(&core.reminders.pending_notices()?).map_err(err)?;
-            if preference(&core.store, PENDING)?.as_deref() != Some(pending.as_str()) {
-                core.store.save_preference(PENDING, &pending)?;
-            }
-            Ok(Some(more))
-        })
-        .await;
+                let mut generation = published;
+                if let Some((next, entries)) = core.reminders.pending_changes(published)? {
+                    let pending = serde_json::to_string(&entries).map_err(err)?;
+                    if preference(&core.store, PENDING)?.as_deref() != Some(pending.as_str()) {
+                        core.store.save_preference(PENDING, &pending)?;
+                    }
+                    generation = next;
+                }
+                Ok(Some((more, generation)))
+            })
+            .await;
         match result {
             Ok(Ok(None)) => {
                 handle
@@ -724,7 +540,10 @@ async fn run_notice_delivery(handle: AppHandle) {
                 handle.exit(0);
                 return;
             }
-            Ok(Ok(Some(more))) => prune_again = more,
+            Ok(Ok(Some((more, generation)))) => {
+                prune_again = more;
+                published = generation;
+            }
             Ok(Err(error)) => {
                 prune_again = false;
                 handle.state::<Core>().report(error);

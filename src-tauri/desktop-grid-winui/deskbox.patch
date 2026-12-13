@@ -1377,7 +1377,7 @@ index 6bb1355..477ad36 100644
              return;
 diff --git a/src/DeskBox/App.ReferenceGridPreview.cs b/src/DeskBox/App.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..587b86c
+index 0000000..8bbfda6
 --- /dev/null
 +++ b/src/DeskBox/App.ReferenceGridPreview.cs
 @@ -0,0 +1,530 @@
@@ -1576,7 +1576,7 @@ index 0000000..587b86c
 +                    window.Close();
 +                    return;
 +                }
-+                if (!renderer.Refresh()) return;
++                if (!renderer.Refresh(polling: true)) return;
 +                ApplyReferencePreferences(renderer.State);
 +                window.ApplySnapshot();
 +                if (focus != renderer.State.SettingsFocus)
@@ -1868,7 +1868,7 @@ index 0000000..587b86c
 +                if (renderer.HasPendingRequest || _referenceWindows.Any(entry => entry.Window.ReferencePlacementInProgress))
 +                    return;
 +                bool wasVisible = renderer.State.Visible;
-+                if (renderer.Refresh())
++                if (renderer.Refresh(polling: true))
 +                {
 +                    if (renderer.State.Closing)
 +                    {
@@ -2359,10 +2359,10 @@ index 0000000..96f4a41
 +#endif
 diff --git a/src/DeskBox/Services/ReferenceGridRenderer.cs b/src/DeskBox/Services/ReferenceGridRenderer.cs
 new file mode 100644
-index 0000000..466fabd
+index 0000000..c4753eb
 --- /dev/null
 +++ b/src/DeskBox/Services/ReferenceGridRenderer.cs
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,229 @@
 +#if SOULDESK_GRID_PREVIEW
 +using System.Diagnostics;
 +using System.Globalization;
@@ -2408,6 +2408,8 @@ index 0000000..466fabd
 +    private Snapshot _state;
 +    private HashSet<string> _allowed;
 +    private long _pulse;
++    private DateTime _lastStateWrite;
++    private long _lastStateRead;
 +
 +    internal ReferenceGridRenderer(string directory, bool desktop, bool settingsOnly = false)
 +    {
@@ -2466,8 +2468,12 @@ index 0000000..466fabd
 +        }
 +    }
 +
-+    internal bool Refresh()
++    internal bool Refresh(bool polling = false)
 +    {
++        // 主动交互始终直接读取。定时检查先看写入时间，同一时间戳也至多一秒复核一次。
++        var stamp = File.GetLastWriteTimeUtc(Path.Combine(_directory, "state.json"));
++        long now = Environment.TickCount64;
++        if (polling && stamp == _lastStateWrite && now - _lastStateRead < 1000) return false;
 +        Snapshot next = Read();
 +        if (next.Session != _state.Session || next.OwnerStarted != _state.OwnerStarted ||
 +            next.OwnerPid != _state.OwnerPid || next.Version != _state.Version || next.Revision < _state.Revision ||
@@ -2478,6 +2484,8 @@ index 0000000..466fabd
 +        if (changed)
 +            _allowed = new HashSet<string>(next.Files, StringComparer.OrdinalIgnoreCase);
 +        _state = next;
++        _lastStateWrite = stamp;
++        _lastStateRead = now;
 +        return changed;
 +    }
 +

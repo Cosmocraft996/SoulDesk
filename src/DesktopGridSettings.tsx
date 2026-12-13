@@ -22,6 +22,8 @@ type GridBox = {
 };
 type GridState = {
   SnapshotTime: string | null;
+  NeedsRecovery: boolean; RecoveryBlocked: string | null;
+  RecoveryBackupTime: string | null; RecoverySnapshotTime: string | null;
   Active: boolean; CanEnable: boolean; Status: string; Hotkey: boolean; Isolated: boolean; CanUndo: boolean;
   AutoSort: boolean; IncludePublic: boolean; SearchIndexed: boolean; EverythingCli: string | null;
   DefaultCollapseMode: string; CapsuleBar: string | null; CapsuleSpacing: number; CoordinatedMove: boolean;
@@ -84,8 +86,6 @@ const integratedRows = new Set([
   'DesktopOrganization.Notification.Undo', 'DesktopOrganization.Auto.SetupTitle', 'DesktopOrganization.Rule.Enable.Title',
   'DesktopOrganization.Rule.Extensions',
 ]);
-const disabledGroups = new Set(['AppearanceAnimationSettings', 'PerformanceSettings', 'FeatureWidgets', 'QuickCaptureSettings',
-  'TodoSettings', 'MusicSettings', 'WeatherSettings', 'GlanceSettings', 'CloudBackupSettings', 'DataHealthSettings', 'CompatibilityDiagnosticsSettings']);
 
 function NumberEditor({ label, value, min, max, step, disabled, save }: {
   label: string; value: string; min: number; max: number; step: number; disabled: boolean; save: (value: string) => void;
@@ -111,6 +111,7 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
   const [boxId, setBoxId] = useState('');
   const [fileTabId, setFileTabId] = useState('');
   const [pending, setPending] = useState<{ action: 'save' | 'restore'; stamp: string } | null>(null);
+  const [repair, setRepair] = useState<{ key: string; stamp: string }>();
   const snapshotAction = pending && pending.stamp === state?.SnapshotTime ? pending.action : null;
   const queue = useRef(Promise.resolve());
   const reading = useRef(false);
@@ -146,6 +147,7 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
   useEffect(() => {
     mounted.current = true;
     setPending(null);
+    setRepair(undefined);
     const read = () => { void run({ Action: 'read' }, true); };
     read();
     window.addEventListener('focus', read);
@@ -160,6 +162,37 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
   }, [tab]);
 
   const disabled = !state || busy;
+  if (state?.NeedsRecovery) {
+    const source = (title: string, key: string, stamp: string | null) => {
+      if (!stamp) return null;
+      const confirming = repair?.key === key && repair.stamp === stamp;
+      return <SettingsRow title={title} description={new Date(stamp).toLocaleString()} icon={Folder}>
+        {confirming ? <>
+          <button type="button" disabled={busy} onClick={() => setRepair(undefined)}>取消</button>
+          <button type="button" disabled={busy} onClick={() => {
+            setRepair(undefined);
+            void run({ Action: 'command', Key: key, Value: stamp });
+          }}>确认恢复布局</button>
+        </> : <button type="button" disabled={busy} onClick={() => setRepair({ key, stamp })}>使用{title}</button>}
+      </SettingsRow>;
+    };
+    return <div className="desktop-grid-settings">
+      <SettingsGroup title="无法读取格子布局" id="grid-status">
+        <SettingsRow title="格子已暂停" icon={Grid2X2}
+          description={state.RecoveryBlocked || '恢复会保留损坏的原件，不移动桌面文件。自动整理、公共桌面和搜索来源需要重新开启。'}>
+          <button type="button" disabled={busy} onClick={() => {
+            setRepair(undefined);
+            void run({ Action: 'command', Key: 'layout-reload' });
+          }}>重新读取布局</button>
+        </SettingsRow>
+        {source('自动备份', 'layout-recover-backup', state.RecoveryBackupTime)}
+        {source('本机快照', 'layout-recover-snapshot', state.RecoverySnapshotTime)}
+        {!state.RecoveryBlocked && !state.RecoveryBackupTime && !state.RecoverySnapshotTime &&
+          <p className="notice" role="status">没有通过校验的备份。请保留原文件，修复布局后重新读取。</p>}
+      </SettingsGroup>
+      {error && <p className="notice error" role="alert">{error}</p>}
+    </div>;
+  }
   const setting = (Key: string, Value: string | null) => { void run({ Action: 'setting', Key, Value }); };
   const command = (Key: string) => { void run({ Action: 'command', Key }); };
   const box = state?.Boxes.find(item => item.Id === boxId) ?? state?.Boxes[0];
@@ -265,7 +298,7 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
       const children = renderRows(item.Children ?? [], key);
       if (integratedRows.has(item.Key)) return children;
       const editor = editorFor(item);
-      const navigationOnly = item.Route || children.length > 0;
+      if (!editor) return children;
       const description = item.Key === 'Settings.DataBackup.Snapshots.Title'
         ? snapshotAction === 'restore' ? '将恢复格子、位置、外观和文件引用。原文件、自动整理和搜索来源保持不变。'
           : snapshotAction === 'save' ? '仅保留一份本机快照。确认后会替换旧快照。'
@@ -274,21 +307,17 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
         ? state.EverythingCli : item.Description;
       const title = item.Key === 'Settings.Capsule.Overrides.Empty.Title' ? '单格覆盖' :
         item.Key === 'Settings.WidgetGroups.Existing.Empty.Title' ? '已有格子组' : item.Title;
-      const result = editor || !navigationOnly ? [<SettingsRow key={key} title={title}
+      return [<SettingsRow key={key} title={title}
         description={description} icon={SlidersHorizontal}>
-        {editor ?? <span className="grid-setting-unavailable">{state || !inHost ? '暂未接入' : '等待格子连接'}</span>}
-      </SettingsRow>] : [];
-      return [...result, ...children];
+        {editor}
+      </SettingsRow>, ...children];
     });
   }
   const page = (id: string) => {
     const config = catalog.Pages[id];
     const rows = renderRows(config.Rows, id);
     if (!rows.length) return null;
-    if (disabledGroups.has(id)) return <details key={id} id={`grid-section-${id}`} className="grid-settings-details" tabIndex={-1}>
-      <summary>{config.Title}<span>暂未接入</span></summary><div className="settings-rows">{rows}</div>
-    </details>;
-    return <SettingsGroup key={id} id={`grid-section-${id}`} title={id === 'General' ? '格子常规' : config.Title}>{rows}</SettingsGroup>;
+    return <SettingsGroup key={id} id={`grid-section-${id}`} title={config.Title}>{rows}</SettingsGroup>;
   };
 
   return <div className="desktop-grid-settings">
@@ -325,16 +354,19 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
           {row('单格胶囊', <>{select('单格展开方向', box.ExpansionDirection ?? '',
             [['', '跟随全局'], ['Auto', '自动'], ['Down', '向下'], ['Up', '向上']], value => boxAction('box', 'direction', value || null))}
             <button type="button" disabled={disabled || box.CapsuleWidth === null} onClick={() => boxAction('box', 'reset-width')}>恢复默认宽度</button></>)}
-          {row('单格不透明度', <>
+          <SettingsRow id="grid-opacity" title="单格不透明度" icon={SlidersHorizontal}
+            description="独立设置范围为 35%～100%。恢复跟随全局会保留底色和材质。">
             {select('不透明度来源', box.OpacityOverride == null ? 'global' : 'custom',
               [['global', `跟随全局（${globalOpacity}%）`], ['custom', '独立设置']],
               value => boxAction('box', 'opacity', value === 'global' ? null : String(Math.max(35, globalOpacity))))}
             {box.OpacityOverride != null && <><NumberEditor key={box.Id} label="单格不透明度百分比"
               value={String(box.OpacityOverride)} min={35} max={100} step={1} disabled={disabled}
               save={value => boxAction('box', 'opacity', value)} />%</>}
-          </>, '独立设置范围为 35%～100%。恢复跟随全局会保留底色和材质。')}
+          </SettingsRow>
           {row('底色与透明度', <button type="button" disabled={disabled} onClick={() => boxAction('command', 'appearance')}>调整</button>)}
         </>}
+        {state && !box && <SettingsRow id="grid-opacity" title="单格不透明度" icon={SlidersHorizontal}
+          description="新建格子后，可单独设置不透明度或跟随全局。">{null}</SettingsRow>}
       </SettingsGroup>
       {box && fileTab && <SettingsGroup title="标签与文件">
         {box.Tabs.length > 1 && row('当前标签', select('当前标签', fileTab.Id, box.Tabs.map(item => [item.Id, item.Name]), setFileTabId))}
@@ -397,13 +429,13 @@ export function DesktopGridSettings({ tab, onComponents }: { tab: GridTab; onCom
     {tab === 'grid-files' && <SettingsGroup title="叠放规则">
       {row('自定义格式规则', button('编辑规则', 'stack-rules'), `已设置 ${state?.StackRuleCount ?? 0} 条扩展名规则。`)}
     </SettingsGroup>}
-    {tab === 'grid-organize' && <SettingsGroup title="整理操作">
+    {tab === 'grid-organize' && <SettingsGroup title="整理操作" id="grid-organize-actions">
       {row('桌面文件', <>{button('预览归类', 'preview-organize')}{button('预览搬移', 'preview-move')}</>, '归类保留原路径。搬移需明确确认，可在整理历史中恢复。')}
       {row('记录与收纳', <>{button('整理历史', 'organization-history')}{button('打开收纳目录', 'storage')}
         {button('撤销上次布局', 'undo', disabled || !state?.CanUndo)}</>)}
       {row('包含公共桌面', toggle('包含公共桌面', !!state?.IncludePublic, value => setting('include-public', value)), '整理时也检查公共桌面项目。')}
     </SettingsGroup>}
-    {tab === 'grid-extras' && <SettingsGroup title="桌面搜索">
+    {tab === 'grid-extras' && <SettingsGroup title="桌面搜索" id="grid-search">
       {row('全局搜索', button('打开搜索', 'search'), state?.Hotkey ? '快捷键 Ctrl + Alt + F。' : '可从此处打开文件与程序搜索。')}
       {row('Windows 搜索索引', toggle('Windows 搜索索引', !!state?.SearchIndexed, value => setting('search-index', value),
         disabled || !!state?.Isolated), '补充 Windows 已索引的文件。')}

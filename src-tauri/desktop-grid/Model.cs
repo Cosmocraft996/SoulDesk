@@ -187,13 +187,14 @@ namespace SoulDesk.DesktopGrid
         public string EverythingCli;
         public Dictionary<string, string> Preferences = new Dictionary<string, string>(StringComparer.Ordinal);
         public string NewWidgetMonitor;
-        public List<GridBox> Boxes = new List<GridBox>();
+        // 布局文件必须明确包含格子列表，避免将缺少内容的 JSON 当成空桌面。
+        public List<GridBox> Boxes;
         public Dictionary<string, Dictionary<string, GridPosition>> Layouts =
             new Dictionary<string, Dictionary<string, GridPosition>>();
 
         internal static string NewId() { return Guid.NewGuid().ToString("N"); }
 
-        internal static GridState Empty() { return new GridState(); }
+        internal static GridState Empty() { return new GridState { Boxes = new List<GridBox>() }; }
 
         internal IEnumerable<GridTab> Tabs() { return Boxes.SelectMany(box => box.Tabs); }
 
@@ -432,16 +433,105 @@ namespace SoulDesk.DesktopGrid
         private readonly string path;
         private readonly string snapshot;
         private GridState undo;
+        private string damagedStamp;
         internal GridState State { get; private set; }
         internal bool CanUndo { get { return undo != null; } }
+        internal bool NeedsRecovery { get; private set; }
+        internal string RecoveryBlocked { get; private set; }
+        internal string RecoveryBackupTime { get; private set; }
+        internal string RecoverySnapshotTime { get; private set; }
 
         internal GridStore(string root)
         {
             Directory.CreateDirectory(root);
             path = Path.Combine(root, "layout.json");
             snapshot = Path.Combine(root, "layout.snapshot.json");
-            State = File.Exists(path) ? ReadLayout(path) :
-                File.Exists(path + ".bak") ? ReadLayout(path + ".bak") : GridState.Empty();
+            Load();
+        }
+
+        private static string Stamp(string file)
+        {
+            return File.Exists(file) ? File.GetLastWriteTimeUtc(file).ToString("o") : null;
+        }
+
+        private static GridState CheckedLayout(string file)
+        {
+            string ignored;
+            return CheckedLayout(file, out ignored);
+        }
+
+        private static GridState CheckedLayout(string file, out string blocked)
+        {
+            blocked = null;
+            try
+            {
+                var state = LocalJson.Read<GridState>(file);
+                if (state != null && state.Schema != 1)
+                {
+                    blocked = "当前版本不支持这份布局，请使用与布局匹配的 SoulDesk 版本。";
+                    return null;
+                }
+                if (state != null) state.Validate();
+                return state;
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (InvalidDataException) { return null; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+            catch (InvalidCastException) { return null; }
+            catch (FormatException) { return null; }
+            catch (OverflowException) { return null; }
+            catch (IOException) { blocked = "布局暂时无法读取，请解除文件占用后重新读取。"; }
+            catch (UnauthorizedAccessException) { blocked = "无法访问布局，请检查文件权限后重新读取。"; }
+            return null;
+        }
+
+        private void Load()
+        {
+            string backup = path + ".bak";
+            damagedStamp = Stamp(path);
+            string blocked;
+            var current = CheckedLayout(path, out blocked);
+            if (current == null && blocked == null && damagedStamp == null && !NeedsRecovery)
+            {
+                if (File.Exists(backup)) current = CheckedLayout(backup);
+                else if (!File.Exists(snapshot)) current = GridState.Empty();
+            }
+            NeedsRecovery = current == null;
+            RecoveryBlocked = blocked;
+            // 损坏时只向主设置提供恢复选项，空模型不得覆盖磁盘上任何一份布局。
+            State = current ?? GridState.Empty();
+            RecoveryBackupTime = NeedsRecovery && blocked == null && CheckedLayout(backup) != null ? Stamp(backup) : null;
+            RecoverySnapshotTime = NeedsRecovery && blocked == null && CheckedLayout(snapshot) != null ? Stamp(snapshot) : null;
+        }
+
+        internal void Recover(string action, string expected)
+        {
+            if (!NeedsRecovery) throw new InvalidOperationException("当前布局无需修复。");
+            if (action == "layout-reload") { Load(); return; }
+            bool useBackup = action == "layout-recover-backup";
+            if (!useBackup && action != "layout-recover-snapshot")
+                throw new InvalidOperationException("请选择有效的恢复来源。");
+            string source = useBackup ? path + ".bak" : snapshot;
+            string blocked;
+            if (expected == null || expected != (useBackup ? RecoveryBackupTime : RecoverySnapshotTime) ||
+                Stamp(source) != expected || damagedStamp != Stamp(path) ||
+                CheckedLayout(path, out blocked) != null || blocked != null)
+                throw new InvalidOperationException("布局或备份已变化，请刷新后再确认。");
+            var next = CheckedLayout(source);
+            if (next == null) throw new InvalidDataException("无法校验备份，原布局已保留。");
+            // 主布局已无法提供可信的整理和搜索选择。恢复后由用户自行重新开启。
+            next.AutoSort = next.IncludePublic = next.SearchIndexed = false;
+            next.EverythingCli = null;
+            LocalJson.Write(path, next, path + ".damaged-" + GridState.NewId());
+            State = next;
+            NeedsRecovery = false;
+            RecoveryBackupTime = RecoverySnapshotTime = null;
+        }
+
+        private void RequireLayout()
+        {
+            if (NeedsRecovery) throw new InvalidOperationException("请先在 SoulDesk 设置中恢复格子布局。");
         }
 
         internal static GridState ReadLayout(string source)
@@ -462,10 +552,28 @@ namespace SoulDesk.DesktopGrid
 
         internal void Save(GridState next, bool remember)
         {
+            RequireLayout();
             next.Validate();
             LocalJson.Write(path, next, path + ".bak");
             if (remember)
                 undo = State;
+            else if (undo != null && undo != next)
+            {
+                // 布局操作之后独立修改的全局选项不随布局撤销。未改的外观仍可随快照还原。
+                foreach (var item in next.Preferences)
+                {
+                    string prior;
+                    if (!State.Preferences.TryGetValue(item.Key, out prior) || prior != item.Value)
+                        undo.Preferences[item.Key] = item.Value;
+                }
+                foreach (string removed in State.Preferences.Keys.Except(next.Preferences.Keys))
+                    undo.Preferences.Remove(removed);
+                if (State.CoordinatedMove != next.CoordinatedMove) undo.CoordinatedMove = next.CoordinatedMove;
+                if (State.NewWidgetMonitor != next.NewWidgetMonitor) undo.NewWidgetMonitor = next.NewWidgetMonitor;
+                if (State.DefaultCollapseMode != next.DefaultCollapseMode) undo.SetDefaultCollapseMode(next.DefaultCollapseMode);
+                if (State.CapsuleBar != next.CapsuleBar) undo.CapsuleBar = next.CapsuleBar;
+                if (State.CapsuleSpacing != next.CapsuleSpacing) undo.CapsuleSpacing = next.CapsuleSpacing;
+            }
             State = next;
         }
 
@@ -473,6 +581,7 @@ namespace SoulDesk.DesktopGrid
         {
             if (undo == null)
                 return false;
+            KeepSources(undo);
             Save(undo, false);
             undo = null;
             return true;
@@ -480,13 +589,14 @@ namespace SoulDesk.DesktopGrid
 
         internal void Export(string destination)
         {
+            RequireLayout();
             LocalJson.Write(destination, State);
         }
 
         // 用户手动保留的一份快照与每次写入轮换的 .bak 分开，不接收外部路径。
         internal string SnapshotTime
         {
-            get { return File.Exists(snapshot) ? File.GetLastWriteTimeUtc(snapshot).ToString("o") : null; }
+            get { return Stamp(snapshot); }
         }
 
         internal void SaveSnapshot(string expected)
@@ -500,15 +610,24 @@ namespace SoulDesk.DesktopGrid
         {
             if (expected == null || SnapshotTime != expected)
                 throw new InvalidOperationException("快照不存在或已经变化，请刷新后重新确认。");
-            var next = LocalJson.TryRead<GridState>(snapshot);
+            var next = CheckedLayout(snapshot);
             if (next == null) throw new InvalidDataException("无法读取本机快照，原布局已保留。");
-            next.Validate();
-            // 不能通过恢复历史布局重新启用自动整理、扩大扫描范围或替换检索程序。
+            ApplyLayout(next);
+        }
+
+        internal void ApplyLayout(GridState next)
+        {
+            KeepSources(next);
+            Save(next, true);
+        }
+
+        // 不能通过恢复或撤销历史布局重新启用自动整理、扩大扫描范围或替换检索程序。
+        private void KeepSources(GridState next)
+        {
             next.AutoSort = State.AutoSort;
             next.IncludePublic = State.IncludePublic;
             next.SearchIndexed = State.SearchIndexed;
             next.EverythingCli = State.EverythingCli;
-            Save(next, true);
         }
     }
 

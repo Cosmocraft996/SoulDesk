@@ -20,14 +20,19 @@ export function useHostSnapshot(mode: 'management' | 'display') {
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;
-    const off = listen('host:changed', () => { if (active) void refresh(); });
+    const sync = () => {
+      if (active && (mode === 'display' || document.visibilityState !== 'hidden')) void refresh();
+    };
+    const off = listen('host:changed', sync);
     const first = () => { if (active) void refresh(); };
     void off.then(first, first);
-    const timer = mode === 'management' ? setInterval(refresh, 3000) : undefined;
+    const timer = mode === 'management' ? setInterval(sync, 3000) : undefined;
+    if (mode === 'management') document.addEventListener('visibilitychange', sync);
     return () => {
       active = false;
       snapshotRequest.current++;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
       void off.then(unlisten => unlisten(), () => {});
     };
   }, [refresh, mode]);

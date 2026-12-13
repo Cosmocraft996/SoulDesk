@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  ArrowRight, Bell, Database, Info, Keyboard, LayoutGrid, Palette, PanelRight,
+  Activity, ArrowRight, Bell, Database, Info, Keyboard, LayoutGrid, Palette, PanelRight,
   Search, SlidersHorizontal, X, Grid2X2, Folder, Layers, Monitor, ListFilter, type LucideIcon,
 } from 'lucide-react';
 import gridCatalog from 'virtual:desktop-grid-settings';
@@ -14,6 +14,7 @@ const settings = {
   shortcuts: { label: '快捷键', icon: Keyboard, description: '为侧栏和灵动通知设置全局组合键。' },
   notifications: { label: '通知与声音', icon: Bell, description: '管理通知渠道、灵动通知、行情铃声和历史记录。' },
   widgets: { label: '组件管理', icon: LayoutGrid, description: '管理桌面和侧栏中的组件，安装或导入新组件。' },
+  status: { label: '运行状态', icon: Activity, description: '查看行情、价格警报、通知和桌面格子的运行情况。' },
   data: { label: '网络与数据', icon: Database, description: '管理公开行情连接，查看运行状态并备份本地数据。' },
   about: { label: '关于与更新', icon: Info, description: '查看版本、更新状态和开源许可。' },
   'grid-general': { label: '格子管理', icon: Grid2X2, description: '启用桌面格子，管理文件引用、目录映射和单格覆盖。' },
@@ -36,24 +37,36 @@ export function settingsTab(value: string | null): SettingsTab {
 const navigation: { label: string; pages: Page[] }[] = [
   { label: '偏好设置', pages: ['general', 'appearance', 'desktop', 'shortcuts', 'notifications'] },
   { label: '桌面格子', pages: ['grid-general', 'grid-files', 'grid-appearance', 'grid-layout', 'grid-organize', 'grid-extras'] },
-  { label: '管理', pages: ['widgets', 'data', 'about'] },
+  { label: '管理', pages: ['widgets', 'status', 'data', 'about'] },
 ];
 export type GridTab = Extract<SettingsTab, `grid-${string}`>;
 export const isGridTab = (tab: SettingsTab): tab is GridTab => tab.startsWith('grid-');
 export const gridPages = {
   'grid-general': [],
-  'grid-files': ['AppearanceDetail', 'FileDisplaySettings', 'FileStackSettings', 'ManagedStorage'],
-  'grid-appearance': ['Appearance', 'AppearanceMaterialSettings', 'AppearanceDensitySettings', 'AppearanceWindowSettings', 'AppearanceAnimationSettings'],
+  'grid-files': ['AppearanceDetail', 'FileDisplaySettings', 'FileStackSettings'],
+  'grid-appearance': ['Appearance', 'AppearanceMaterialSettings', 'AppearanceDensitySettings', 'AppearanceWindowSettings'],
   'grid-layout': ['CapsuleMode', 'CapsuleOverridesSettings', 'WidgetGroups', 'Interaction', 'Displays'],
   'grid-organize': ['DesktopOrganizationSettings'],
-  'grid-extras': ['SearchSettings', 'BackupRestoreSettings', 'General', 'PerformanceSettings', 'FeatureWidgets', 'QuickCaptureSettings',
-    'TodoSettings', 'MusicSettings', 'WeatherSettings', 'GlanceSettings', 'CloudBackupSettings', 'DataHealthSettings', 'CompatibilityDiagnosticsSettings'],
+  'grid-extras': ['SearchSettings', 'BackupRestoreSettings'],
 } satisfies Record<GridTab, string[]>;
+
+// 混有上游未接入功能的分区只索引可操作项。其余分区沿用格子目录的标题。
+const gridTerms: Record<string, string> = {
+  Appearance: '应用主题 主题色 来源 自定义颜色',
+  AppearanceDetail: '文件夹打开方式 资源管理器 格子内打开',
+  AppearanceWindowSettings: '格子标题图标 内容格子标题样式 默认宽度',
+  Interaction: '打开方式 双击打开 格子操作按钮 格子吸附 吸附间距',
+  Displays: '多显示器 全部移到此显示器 新格子的显示器 主屏 光标',
+  DesktopOrganizationSettings: '自动整理新文件 延迟 归类 间隔',
+  SearchSettings: 'Everything 文件搜索 es.exe',
+  BackupRestoreSettings: '本机快照 保存快照 恢复快照 恢复布局 替换快照 导入布局 导出布局 撤销上次布局',
+};
 const pageTab = (page: Page): SettingsTab => page === 'widgets' ? 'instances' : page;
 const pageOf = (tab: SettingsTab): Page => isWidgetTab(tab) ? 'widgets' : tab;
 type Destination = { tab: SettingsTab; label: string; id?: string; terms?: string };
 const destinations: Destination[] = [
-  ...navigation.flatMap(group => group.pages.map(page => ({ tab: pageTab(page), label: settings[page].label }))),
+  ...navigation.flatMap(group => group.pages.map(page => ({ tab: pageTab(page), label: settings[page].label,
+    terms: page === 'status' ? '警报后台 通知进程 生效规则 最近报价 监控缺口 桌面格子接管' : undefined }))),
   { tab: 'general', label: '开机启动', id: 'autostart', terms: '自启 自动启动 登录' },
   { tab: 'general', label: '静默启动', id: 'silent-startup', terms: '后台' },
   { tab: 'general', label: '组件显示', id: 'widget-visibility', terms: '隐藏全部 恢复显示' },
@@ -62,9 +75,12 @@ const destinations: Destination[] = [
   { tab: 'appearance', label: '宿主衬底', id: 'widget-backdrop', terms: '组件背景' },
   { tab: 'desktop', label: '侧栏偏好', id: 'panel-preferences', terms: '面板 宽度 遮罩 透明度 滑入 滑出 挂件 双击' },
   { tab: 'grid-general', label: '桌面格子', id: 'grid-status', terms: '启用 暂停 管理 文件 映射 Windows 桌面图标 恢复' },
+  { tab: 'grid-general', label: '单格不透明度', id: 'grid-opacity', terms: '独立不透明度 独立设置 透明度 跟随全局' },
+  { tab: 'grid-organize', label: '整理操作', id: 'grid-organize-actions', terms: '预览归类 预览搬移 整理历史 收纳文件夹 收纳目录 公共桌面 撤销上次布局' },
+  { tab: 'grid-extras', label: '桌面搜索', id: 'grid-search', terms: '全局搜索 Windows 搜索索引 快捷键' },
   ...Object.entries(gridPages).flatMap(([tab, pages]) => pages.map(page => ({
     tab: tab as GridTab, label: gridCatalog.Pages[page].Title, id: `grid-section-${page}`,
-    terms: gridCatalog.Pages[page].Rows.flatMap(row => [row.Title, ...(row.Children ?? []).map(child => child.Title)]).join(' '),
+    terms: gridTerms[page] ?? gridCatalog.Pages[page].Rows.flatMap(row => [row.Title, ...(row.Children ?? []).map(child => child.Title)]).join(' '),
   }))),
   { tab: 'desktop', label: '找回屏幕外组件', id: 'repair-windows', terms: '显示器 多屏' },
   { tab: 'shortcuts', label: '侧栏快捷键', id: 'panel-shortcuts', terms: 'Shift+Space 面板 键位 冲突' },
@@ -108,11 +124,25 @@ export function SettingsLayout({ tab, onNavigate, version, connected, notice, ch
   useLayoutEffect(() => { scroller.current?.scrollTo?.({ top: 0 }); }, [tab]);
   useLayoutEffect(() => {
     if (jump?.tab !== tab) return;
-    const target = jump.id ? document.getElementById(jump.id) : null;
-    const heading = target ?? document.getElementById('settings-page-title');
-    heading?.focus({ preventScroll: true });
-    heading?.scrollIntoView?.({ block: target ? 'center' : 'start' });
-    setJump(undefined);
+    const focus = (target: HTMLElement | null) => {
+      const heading = target ?? document.getElementById('settings-page-title');
+      heading?.focus({ preventScroll: true });
+      heading?.scrollIntoView?.({ block: target ? 'center' : 'start' });
+      setJump(undefined);
+    };
+    const id = jump.id;
+    const target = id ? document.getElementById(id) : null;
+    if (!id || target || !scroller.current) return focus(target);
+    // 跨页时，延迟加载的模块和格子请求都可能晚于导航。只观察这一次跳转。
+    const initial = document.activeElement;
+    const observer = new window.MutationObserver(() => {
+      if (document.activeElement !== initial) return setJump(undefined);
+      const node = document.getElementById(id);
+      if (node) focus(node);
+    });
+    observer.observe(scroller.current, { childList: true, subtree: true });
+    const timeout = window.setTimeout(() => setJump(undefined), 3000);
+    return () => { observer.disconnect(); window.clearTimeout(timeout); };
   }, [jump, tab]);
 
   const openSearch = () => {
@@ -188,7 +218,7 @@ export function SettingsLayout({ tab, onNavigate, version, connected, notice, ch
       <div className="settings-results">{results.length ? results.map(item => {
         const group = settings[pageOf(item.tab)];
         const Glyph = group.icon;
-        return <button className="settings-result" key={item.label} type="button" onClick={() => choose(item)}>
+        return <button className="settings-result" key={item.id ?? item.label} type="button" onClick={() => choose(item)}>
           <Glyph aria-hidden /><span>{item.label}</span>{item.label !== group.label && <small>{group.label}</small>}
         </button>;
       }) : <p role="status">未找到相关设置。</p>}</div>

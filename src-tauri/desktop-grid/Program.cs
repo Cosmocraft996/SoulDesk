@@ -159,6 +159,7 @@ namespace SoulDesk.DesktopGrid
         private readonly string rendererExecutable;
         private readonly GridHostSettings hostSettings;
         private GridRendererSession renderer;
+        private DesktopFileChanges fileChanges;
         private readonly List<GridSurface> surfaces = new List<GridSurface>();
         private readonly Dictionary<string, LooseSurface> loose = new Dictionary<string, LooseSurface>();
         private readonly Dictionary<string, DateTime> observed = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
@@ -177,10 +178,21 @@ namespace SoulDesk.DesktopGrid
         internal bool Isolated { get; private set; }
         internal bool IsPreview { get; private set; }
         internal bool Active { get { return enabled || desired || reattachOnDetach; } }
+        internal string Phase
+        {
+            get
+            {
+                if (Store.NeedsRecovery) return "recovery";
+                if (Isolated) return enabled ? "preview" : "paused";
+                if (enabled) return "attached";
+                if (Active) return "attaching";
+                return lease == null ? "paused" : "detaching";
+            }
+        }
         internal bool Hotkey { get; private set; }
         internal bool IsOrganizing { get { return organizing; } }
         internal bool Hosted { get { return hostSettings != null; } }
-        internal bool CanEnable { get { return !Hosted || Isolated || rendererExecutable != null; } }
+        internal bool CanEnable { get { return !Store.NeedsRecovery && (!Hosted || Isolated || rendererExecutable != null); } }
         internal GridStore Store { get; private set; }
         internal GridOrganization Organization { get; private set; }
 
@@ -197,12 +209,16 @@ namespace SoulDesk.DesktopGrid
                 recovery.RecoverAbandoned();
             bool firstPreview = preview && !File.Exists(Path.Combine(root, "layout.json"));
             Store = new GridStore(root);
+            if (Store.NeedsRecovery && hostRequests == null)
+                throw new InvalidDataException("无法读取格子布局，请从 SoulDesk 设置中恢复。");
             Organization = new GridOrganization(root);
             if (hostRequests != null) hostSettings = new GridHostSettings(this, root, hostRequests);
             owner = new GridControlWindow(() => ShowSearch());
-            Hotkey = !isolated && Native.RegisterHotKey(owner.Handle, 1, 0x4003, (uint)Keys.F);
+            Hotkey = !Store.NeedsRecovery && !isolated && Native.RegisterHotKey(owner.Handle, 1, 0x4003, (uint)Keys.F);
             manager = new GridManager(this);
-            if (isolated)
+            if (Store.NeedsRecovery)
+                Status = "无法读取格子布局，请先恢复。";
+            else if (isolated)
             {
                 var fixtures = Path.Combine(root, "fixtures");
                 Directory.CreateDirectory(fixtures);
@@ -223,7 +239,7 @@ namespace SoulDesk.DesktopGrid
             timer = new Timer { Interval = 250 };
             timer.Tick += Tick;
             timer.Start();
-            if (File.Exists(Path.Combine(root, "organization-history.json")))
+            if (!Store.NeedsRecovery && File.Exists(Path.Combine(root, "organization-history.json")))
                 RecoverOrganization();
             if (!Hosted && (!preview || Store.State.Boxes.Count == 0))
                 ShowManager();
@@ -252,6 +268,7 @@ namespace SoulDesk.DesktopGrid
 
         internal void ShowManager()
         {
+            if (Store.NeedsRecovery) return;
             manager.RefreshState();
             manager.Show();
             manager.WindowState = FormWindowState.Normal;
@@ -624,8 +641,15 @@ namespace SoulDesk.DesktopGrid
         private void ReleaseDesktopSurfaces()
         {
             // 先交还输入命中，再让守护进程显示 Explorer 的原生图标。
+            StopWatchingFiles();
             ClearSurfaces();
             if (!Isolated) CloseRenderer();
+        }
+
+        private void StopWatchingFiles()
+        {
+            if (fileChanges != null) fileChanges.Dispose();
+            fileChanges = null;
         }
 
         private void SyncFiles()
@@ -634,6 +658,13 @@ namespace SoulDesk.DesktopGrid
                 return;
             try
             {
+                if (fileChanges == null) fileChanges = new DesktopFileChanges(ShellDesktop.Folders());
+                bool settling = Store.State.AutoSort && observed.Values.Any(at => at != DateTime.MinValue);
+                if (!fileChanges.ScanDue(DateTime.UtcNow, settling))
+                {
+                    foreach (var surface in surfaces) surface.RefreshMappedFolder();
+                    return;
+                }
                 var files = ShellDesktop.Files().ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
                 var added = files.Values.Where(item => !observed.ContainsKey(item.Id)).ToList();
                 var gone = observed.Keys.Where(id => !files.ContainsKey(id)).ToList();
@@ -657,8 +688,8 @@ namespace SoulDesk.DesktopGrid
                 // Explorer 在隐藏期间仍维护布局，重新交接以读取新增或更名图标的准确位置。
                 Reattach();
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            catch (IOException) { StopWatchingFiles(); }
+            catch (UnauthorizedAccessException) { StopWatchingFiles(); }
         }
 
         private bool AutoSort(IEnumerable<DesktopItem> files)
@@ -849,6 +880,16 @@ namespace SoulDesk.DesktopGrid
             manager.RefreshState();
         }
 
+        internal void RecoverLayout(string action, string expected)
+        {
+            Store.Recover(action, expected);
+            if (Store.NeedsRecovery) return;
+            Hotkey = !Isolated && Native.RegisterHotKey(owner.Handle, 1, 0x4003, (uint)Keys.F);
+            Status = action == "layout-reload" ? "已重新读取格子布局，格子已暂停" : "已恢复布局，格子已暂停";
+            if (File.Exists(Path.Combine(root, "organization-history.json"))) RecoverOrganization();
+            RefreshAfterSettings();
+        }
+
         internal ToolStripMenuItem MenuItem(string title, Action action)
         {
             return GridLook.Item(title, () => Post(action));
@@ -897,9 +938,7 @@ namespace SoulDesk.DesktopGrid
         {
             try
             {
-                var state = GridStore.ReadLayout(filename);
-                state.EverythingCli = Store.State.EverythingCli;
-                Store.Save(state, true);
+                Store.ApplyLayout(GridStore.ReadLayout(filename));
                 Render();
                 manager.RefreshState();
             }
@@ -1153,6 +1192,7 @@ namespace SoulDesk.DesktopGrid
                 return;
             threadExited = true;
             timer.Stop();
+            StopWatchingFiles();
             ClearSurfaces();
             CloseRenderer();
             if (settingsRenderer != null) settingsRenderer.Dispose();

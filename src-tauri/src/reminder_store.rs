@@ -247,13 +247,10 @@ pub(crate) fn ensure_windows_enabled(store: &Store) -> AppResult<()> {
 }
 
 pub(crate) fn preference(db: &Connection, key: &str) -> AppResult<Option<String>> {
-    db.query_row(
-        "SELECT value FROM app_settings WHERE key=?1",
-        [key],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(err)
+    db.prepare_cached("SELECT value FROM app_settings WHERE key=?1")
+        .and_then(|mut query| query.query_row([key], |row| row.get(0)))
+        .optional()
+        .map_err(err)
 }
 
 const ISLAND_HISTORY_PREFIX: &str = "notification.island.history/";
