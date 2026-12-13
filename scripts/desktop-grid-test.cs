@@ -34,7 +34,8 @@ internal static partial class GridAcceptance
                 VerifyDesktopLabel();
                 VerifyShellIdentity(Path.Combine(Path.GetFullPath(args[1]), "shell-identity"));
                 VerifyOrganization(Path.Combine(Path.GetFullPath(args[1]), "organization"));
-                Console.WriteLine("PASS model, grouped references, backup, undo, topology, search, renderer ownership");
+                VerifyHostedActions(Path.Combine(Path.GetFullPath(args[1]), "hosted"));
+                Console.WriteLine("PASS grid model, hosted actions, categories, shortcuts, reference order, icon mask, shell refresh, timed backup, undo, placement, search, renderer ownership");
                 return 0;
             }
             if (args.Length == 2 && args[0] == "--surface")
@@ -52,7 +53,7 @@ internal static partial class GridAcceptance
             if (args.Length == 3 && args[0] == "--winui-surface")
             {
                 LaunchPrivateDesktop(Path.GetFullPath(args[2]), Path.GetFullPath(args[1]), winui: true);
-                Console.WriteLine("PASS isolated WinUI window identity, placement, collapse modes and shutdown");
+                Console.WriteLine("PASS isolated WinUI menus, reference order, F5 reuse, quick hide, placement, capsule order and shutdown");
                 return 0;
             }
             if (args.Length >= 3 && args[0] == "--surface-child")
@@ -354,30 +355,26 @@ internal static partial class GridAcceptance
         {
             try
             {
-                var main = WaitForWindow(host.Id, "SoulDesk · 组件管理", 65000);
-                ClickNamed(AutomationElement.FromHandle(main), "设置");
-                ClickNamed(AutomationElement.FromHandle(main), "打开格子管理");
-                int productPid;
-                IntPtr manager = WaitForGridManager(data, out productPid);
+                var main = WaitForWindow(host.Id, "SoulDesk · 设置", 65000);
+                ClickGridSetting(main, "格子管理");
                 Trace("GRID_INSTALLED_HOST_MANAGER_READY");
                 var startup = Stopwatch.StartNew();
-                EnableGrid(manager);
-                GridLease lease = null;
-                Wait(() => (lease = recovery.Current()) != null && lease.Owner.Pid == productPid &&
-                    (previous == null || lease.Token != previous.Token) && recovery.Signaled("ready", lease.Token) &&
-                    ShellDesktop.Matches(lease.Desktop) && !Native.IsWindowVisible(lease.Desktop.Hwnd), 85000,
-                    "安装版未完成桌面图标接管", () => ManagerContents(manager) + " " + Error(root));
+                var lease = EnableInstalledGrid(main, root, recovery, previous);
+                int productPid = lease.Owner.Pid;
                 IntPtr grid = VerifyActiveRenderer(root, renderer, lease);
                 long startupMs = startup.ElapsedMilliseconds;
                 Trace("GRID_INSTALLED_HOST_ENABLED");
                 PostMessage(main, 0x10, IntPtr.Zero, IntPtr.Zero);
+                Wait(() => !Native.IsWindowVisible(main), 10000, "宿主设置窗口尚未收起");
                 Point position = CenterIcon(baseline[1].NativeBounds);
                 Wait(() => HitPid(position) == productPid, 8000, "安装版未保留未分组图标的鼠标位置");
                 DoubleClickAndCheck(position, "安装版接管后");
                 VerifyRendererGestures(root, productPid, lease.Renderer.Pid, grid,
                     document, CenterIcon(baseline[0].NativeBounds), shortcut, position);
                 VerifyInstalledGridSearch(productPid, shortcut);
-                VerifyInstalledGridBackup(root, manager, document, shortcut);
+                ClickTrayItem();
+                main = WaitForWindow(host.Id, "SoulDesk · 设置", 20000);
+                VerifyInstalledGridBackup(main, productPid, root, document, shortcut);
                 var restoring = Stopwatch.StartNew();
                 ClickTrayItem("恢复 Windows 桌面图标");
                 List<DesktopItem> restored = null;
@@ -484,38 +481,50 @@ internal static partial class GridAcceptance
         Trace("GRID_INSTALLED_HOST_SEARCH_PASS");
     }
 
-    private static void VerifyInstalledGridBackup(string root, IntPtr manager, string document, string shortcut)
+    private static void ClickGridSetting(IntPtr settings, string label)
     {
-        var surface = AutomationElement.FromHandle(manager);
+        var surface = AutomationElement.FromHandle(settings);
+        var condition = new AndCondition(new PropertyCondition(AutomationElement.NameProperty, label),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, System.Windows.Automation.ControlType.Button),
+            new PropertyCondition(AutomationElement.IsEnabledProperty, true));
+        AutomationElement button = null;
+        Wait(() => (button = surface.FindFirst(TreeScope.Descendants, condition)) != null, 20000,
+            "主设置里没有可用按钮 " + label);
+        InvokeOrClick(button);
+    }
+
+    private static void VerifyInstalledGridBackup(IntPtr settings, int engine, string root, string document, string shortcut)
+    {
+        ClickGridSetting(settings, "搜索与维护");
         var basePath = Path.Combine(GuestRoot, "installed-layout-" + Guid.NewGuid().ToString("N"));
         var export = basePath + ".json";
-        TransferInstalledGridLayout(manager, surface, "导出布局", export);
-        Wait(() => File.Exists(export), 10000, "安装版没有导出本地 JSON", () => ManagerContents(manager));
+        TransferInstalledGridLayout(settings, engine, "导出布局", export);
+        Wait(() => File.Exists(export), 10000, "安装版没有导出本地 JSON", () => Error(root));
         var layout = GridStore.ReadLayout(export);
         var tab = layout.Boxes.Single().Current();
         Require(tab.Items.Contains(document) && tab.Items.Contains(shortcut), "导出的布局缺少原路径引用");
         tab.Name = "安装包导入验收";
         var import = basePath + "-import.json";
         LocalJson.Write(import, layout);
-        TransferInstalledGridLayout(manager, surface, "导入布局", import);
+        TransferInstalledGridLayout(settings, engine, "导入布局", import);
         Wait(() => new GridStore(root).State.Boxes.Single().Current().Name == tab.Name,
             10000, "安装版未从本地 JSON 导入布局");
-        PostMessage(manager, 0x10, IntPtr.Zero, IntPtr.Zero);
+        PostMessage(settings, 0x10, IntPtr.Zero, IntPtr.Zero);
         Trace("GRID_INSTALLED_HOST_BACKUP_PASS");
     }
 
-    private static void TransferInstalledGridLayout(IntPtr manager, AutomationElement surface, string action, string path)
+    private static void TransferInstalledGridLayout(IntPtr settings, int engine, string action, string path)
     {
-        var button = Named(surface, action);
-        Require(button != null, "无法打开格子布局对话框 " + action);
-        ClickAt(button, false);
+        ClickGridSetting(settings, action);
         IntPtr picker = IntPtr.Zero;
         Wait(() =>
         {
             Native.EnumWindows((window, _) =>
             {
                 var type = new StringBuilder(40);
-                if (Native.GetWindow(window, 4) == manager && Native.IsWindowVisible(window) &&
+                uint pid;
+                Native.GetWindowThreadProcessId(window, out pid);
+                if (pid == engine && Native.IsWindowVisible(window) &&
                     GetClassName(window, type, type.Capacity) != 0 && type.ToString() == "#32770")
                     picker = window;
                 return picker == IntPtr.Zero;
@@ -1159,36 +1168,32 @@ internal static partial class GridAcceptance
         Trace("GRID_ADVANCED_SETTINGS_PASS");
         ClickNamed(AutomationElement.FromHandle(manager), "桌面整理");
         AutomationElement previewButton = null;
-        Wait(() => (previewButton = Named(AutomationElement.FromHandle(manager), "预览搬移")) != null &&
-            !previewButton.Current.IsOffscreen, 12000, "整理页面没有显示搬移按钮", () => ManagerContents(manager));
+        Wait(() => (previewButton = Named(AutomationElement.FromHandle(manager), "预览整理")) != null &&
+            !previewButton.Current.IsOffscreen, 12000, "整理页面没有显示归类按钮", () => ManagerContents(manager));
         File.WriteAllText(moveFixture, "SoulDesk isolated original file");
+        var before = Fingerprint(moveFixture);
         InvokeOrClick(previewButton);
-        AutomationElement moveButton = null;
-        Wait(() => (moveButton = Named(AutomationElement.RootElement, "搬移勾选的原文件")) != null,
-            20000, "没有打开搬移预览", () => ManagerContents(manager) + " " + Error(root));
-        InvokeOrClick(moveButton);
-        var history = new GridOrganization(root);
-        OrganizedItem receipt = null;
-        Wait(() => (receipt = history.Read().FirstOrDefault(item => item.Source == moveFixture && item.Status == "moved")) != null &&
-            !File.Exists(moveFixture) && File.Exists(receipt.Destination), 20000, "真实桌面搬移未产生完成记录");
+        AutomationElement apply = null;
+        Wait(() => (apply = Named(AutomationElement.RootElement, "应用分组")) != null,
+            20000, "没有打开归类预览", () => ManagerContents(manager) + " " + Error(root));
+        InvokeOrClick(apply);
+        Wait(() => new GridStore(root).State.Tabs().Any(tab => tab.Items.Contains(moveFixture)),
+            20000, "桌面归类未保存引用");
+        Require(File.Exists(moveFixture) && Fingerprint(moveFixture) == before &&
+            !new GridOrganization(root).Read().Any(item => item.Source == moveFixture),
+            "归类改变了原文件或产生搬移记录");
+        string snapshot = Path.Combine(session, "state.json");
+        Wait(() => LocalJson.Read<GridRenderState>(snapshot).Files.Contains(moveFixture) && Native.IsWindowVisible(first),
+            12000, "新增文件未在原窗口同步");
         ClickNamed(AutomationElement.FromHandle(manager), "查看历史");
-        var name = AutomationElement.RootElement.FindFirst(TreeScope.Descendants,
-            new PropertyCondition(AutomationElement.NameProperty, "已搬移"));
-        object objectPattern = null;
-        Require(name != null && name.TryGetCurrentPattern(SelectionItemPattern.Pattern, out objectPattern),
-            "未找到可撤回的搬移记录");
-        ((SelectionItemPattern)objectPattern).Select();
-        ClickNamed(AutomationElement.RootElement, "恢复到原路径");
-        Wait(() => history.Read().Any(item => item.Id == receipt.Id && item.Status == "restored" && item.LayoutSynced) &&
-            File.Exists(moveFixture) && !File.Exists(receipt.Destination), 20000, "真实桌面未恢复原文件");
-        Require(File.ReadAllText(moveFixture) == "SoulDesk isolated original file", "文件搬移和撤回改变了内容");
         Trace("GRID_ADVANCED_ORGANIZATION_PASS");
         var recovery = new Recovery(root);
         GridLease latest = null;
         Wait(() => (latest = recovery.Current()) != null && recovery.Signaled("ready", latest.Token) &&
             !recovery.Signaled("done", latest.Token) && !Native.IsWindowVisible(latest.Desktop.Hwnd), 75000,
             "整理后 Explorer 接管未恢复");
-        Require(latest.Owner.Pid == engine, "整理后换用了其他格子进程");
+        Require(latest.Owner.Pid == engine && latest.Token == lease.Token && Native.IsWindowVisible(first),
+            "普通文件刷新不应重启格子或交还图标");
         int historyOwner;
         FindPreviewForm("整理历史", out historyOwner);
         Require(historyOwner == engine, "停止宿主前整理历史对话框没有保持打开");
@@ -1329,8 +1334,9 @@ internal static partial class GridAcceptance
         var directory = Path.Combine(root, "deskbox-renderer-" + session);
         var request = LocalJson.TryRead<GridRenderRequest>(Path.Combine(directory, "request.json"));
         var state = LocalJson.TryRead<GridRenderState>(Path.Combine(directory, "state.json"));
-        return request == null ? "界面未提交请求" :
-            request.Action + " · " + (state == null ? "无状态回执" : state.Error ?? "无拒绝记录");
+        string action = request != null ? request.Action : state == null ? null : state.LastAction;
+        return action == null ? "界面未提交请求" :
+            action + " · " + (state == null ? "无状态回执" : state.Error ?? "无拒绝记录");
     }
 
     private static AutomationElement FindRendererMenuItem(int rendererPid, params string[] names)
@@ -1518,6 +1524,14 @@ internal static partial class GridAcceptance
                 !saved.Boxes.Single(box => box.Id == second).UseCustomOpacity, "重开或导出后格子材质、强度或透明度覆盖丢失");
         }
         Require(imported.Tabs().First().Items.Count == 2, "备份丢失引用");
+        var reordered = LocalJson.Copy(imported);
+        var orderedTab = reordered.Tabs().First();
+        string third = Path.Combine(fixtures, "第三项.txt"), absent = Path.Combine(fixtures, "暂时缺失.lnk");
+        orderedTab.Items.AddRange(new[] { third, absent });
+        orderedTab.ChangeSort("name");
+        reordered.Attach(tab, new[] { shortcut, third }, document, new[] { document, third, shortcut });
+        Require(orderedTab.Sort == "manual" && orderedTab.Items.SequenceEqual(new[] { third, shortcut, document, absent }),
+            "多选拖排未按可见顺序移动或丢失暂时缺失的引用");
         var legacy = new GridBox { Opacity = 60 };
         Require(legacy.OpacityOverride == 60 && new GridBox().OpacityOverride == null, "旧版单格不透明度兼容读取失败");
         var opacity = new GridRenderRequest { Box = first, Tab = tab, Setting = "opacity" };
@@ -1563,6 +1577,134 @@ internal static partial class GridAcceptance
         VerifyLayoutSnapshot(Path.Combine(root, "snapshots"), document);
         VerifyLayoutRecovery(Path.Combine(root, "broken-layout"), document);
         VerifyDesktopChanges(Path.Combine(root, "file-watch"));
+        VerifyGridOptions(Path.Combine(root, "local-options"), document, shortcut);
+        VerifyAutomaticBackups(Path.Combine(root, "timed"));
+        VerifyDisplayPlan();
+    }
+
+    private static void VerifyGridOptions(string root, string document, string shortcut)
+    {
+        Directory.CreateDirectory(root);
+        var options = new GridLocalOptions().Change("visibility-shortcut", "F7")
+            .Change("search-shortcut", "Ctrl+Shift+F").Change("search-limit", "30");
+        foreach (var invalid in new[] { "F7", "F12", "A", "Ctrl+C", "Win+D", "Ctrl+Ctrl+F", "F01", "Alt+Tab",
+            "Alt+F4", "Ctrl+F4", "Shift+F10" })
+        {
+            bool rejected = false;
+            try { options.Change("search-shortcut", invalid); } catch (InvalidOperationException) { rejected = true; }
+            Require(rejected && options.SearchShortcut == "Ctrl+Shift+F", "错误或冲突的快捷键替换了已有设置");
+        }
+        string value;
+        Require(SearchCalculation.TryCalculate("=（2.5 + 0.1）×4 - 50%", out value) && value == "9.9" &&
+            SearchCalculation.TryCalculate("1 + -2*3", out value) && value == "-5", "算式优先级或十进制精度错误");
+        Require(SearchCalculation.TryCalculate("=2026−12−14", out value) && value == "2000", "显式减法识别失败");
+        foreach (var invalid in new[] { "1/0", "1+2x", "=()", "=12 34", ">(1+2)", "2026-12-14", "2026/6/8", new string('9', 80) + "+1" })
+            Require(!SearchCalculation.TryCalculate(invalid, out value), "接受了无效算式");
+        var local = new[] { document, shortcut, document.ToUpperInvariant(), root };
+        int firstBatch = 0;
+        var files = SearchIndex.Find("", local, true, false, null, options, "file", rows => firstBatch = rows.Length);
+        Require(firstBatch == 1 && files.Items.Single().Path == document &&
+            SearchIndex.Find("", local, true, false, null, options, "app").Items.Single().Path == shortcut &&
+            SearchIndex.Find("", local, true, false, null, options, "folder").Items.Single().Path == root,
+            "类别、首批搜索结果或路径去重错误");
+        bool cancelled = false;
+        try { SearchIndex.Find("", local, true, false, null, options, "all", null, new System.Threading.CancellationToken(true)); }
+        catch (OperationCanceledException) { cancelled = true; }
+        Require(cancelled && GridState.MatchName("*.L?K", "示例.lnk") &&
+            !GridState.MatchName(string.Concat(Enumerable.Repeat("*a", 180)) + "z", new string('a', 220)),
+            "搜索取消或通配符边界错误");
+    }
+
+    private static void VerifyAutomaticBackups(string root)
+    {
+        var store = new GridStore(root);
+        var options = new GridLocalOptions();
+        store.Change(state => state.Add("初始", null));
+        var now = DateTime.UtcNow;
+        Require(!store.BackupIfDue(options, now), "定时快照不应默认开启");
+        options = options.Change("backup-hours", "1");
+        Require(store.BackupIfDue(options, DateTime.UtcNow), "首次快照未创建");
+        var original = store.AutomaticBackups().Single();
+        Require(!store.BackupIfDue(options, DateTime.UtcNow.AddHours(2)), "没有修改的布局重复生成快照");
+        for (int i = 1; i <= 3; i++)
+        {
+            store.Change(state => state.Boxes.Single().Current().Name = "变更" + i);
+            Require(!store.BackupIfDue(options, DateTime.UtcNow), "未到间隔就轮换了快照");
+            foreach (var entry in store.AutomaticBackups())
+                File.SetLastWriteTimeUtc(entry.File, DateTime.Parse(entry.Time).ToUniversalTime().AddHours(-2));
+            Require(store.BackupIfDue(options, DateTime.UtcNow), "到期未备份变更后的布局");
+        }
+        var candidates = store.AutomaticBackups();
+        Require(candidates.Length == 3 && candidates.All(item => item.Count == 1), "定时快照未限制份数");
+        bool stale = false;
+        try { store.RestoreTimed(original.Id); } catch (InvalidOperationException) { stale = true; }
+        Require(stale, "轮换后旧确认仍可恢复布局");
+        store.Change(state => state.IncludePublic = true);
+        store.RestoreTimed(candidates.Last().Id);
+        Require(store.State.Boxes.Single().Current().Name == "变更1" && store.State.IncludePublic &&
+            store.Undo() && store.State.Boxes.Single().Current().Name == "变更3", "恢复快照改变本机权限或无法撤销");
+        var swapped = candidates.Last();
+        var stamp = File.GetLastWriteTimeUtc(swapped.File);
+        store.Export(swapped.File);
+        File.SetLastWriteTimeUtc(swapped.File, stamp);
+        stale = false;
+        try { store.RestoreTimed(swapped.Id); } catch (InvalidOperationException) { stale = true; }
+        Require(stale && !store.BackupIfDue(options, now.AddHours(-1)), "同时间替换的快照仍可恢复，或时钟回拨时反复轮换");
+        File.WriteAllText(Path.Combine(root, "layout.json"), "{");
+        var damaged = new GridStore(root);
+        Require(damaged.NeedsRecovery && !damaged.BackupIfDue(options, DateTime.UtcNow.AddDays(1)), "损坏布局仍在轮换快照");
+        damaged.Recover("layout-recover-timed", candidates.First().Id);
+        Require(!damaged.NeedsRecovery && !damaged.State.IncludePublic && !damaged.State.SearchIndexed &&
+            damaged.State.Boxes.Single().Current().Name == "变更3", "未能用定时快照安全恢复损坏的布局");
+    }
+
+    private static void VerifyDisplayPlan()
+    {
+        var state = GridState.Empty();
+        var primary = new GridDisplayInfo { Id = "一", Primary = true, Work = new Rectangle(0, 0, 1440, 860) };
+        var second = new GridDisplayInfo { Id = "二", Scale = 150, Work = new Rectangle(-1800, -300, 1800, 1080) };
+        var hints = new Dictionary<string, Rectangle>();
+        for (int i = 0; i < 6; i++) state.Add("测试" + i, null);
+        var pinned = state.Boxes.First();
+        pinned.PositionLocked = true;
+        var last = state.Boxes.Last();
+        last.BoundMonitor = second.Id;
+        last.SetCollapseMode(GridBox.Expanded);
+        state.Place("双屏", last.Id, new GridPosition { Monitor = second.Id, Width = 300, Height = 200, X = .5, Y = .2 });
+        var screens = new[] { primary, second };
+        var plan = GridLayout.Place(state, screens, "双屏", hints, "move");
+        Require(plan.Last().Width == 450 && plan.Last().X < 0 && plan.Last().LogicalWidth == 300, "负坐标或混合缩放错误");
+        foreach (var item in plan)
+        {
+            var area = new Rectangle(item.X, item.Y, item.Width, item.Height);
+            Require(item.Display.Work.Contains(area) && !plan.Any(other => item != other &&
+                area.IntersectsWith(new Rectangle(other.X, other.Y, other.Width, other.Height))),
+                "初始排布超出工作区或遮挡另一个格子");
+        }
+        var offline = GridLayout.Place(state, new[] { primary }, "单屏", hints, "collapse").Last();
+        Require(offline.Offline && offline.Box.Collapsed && !last.Collapsed && offline.X >= 0,
+            "断屏临时收起污染了原格子或仍在离线屏幕上");
+        var back = GridLayout.Place(state, screens, "双屏", hints, "move", true);
+        Require(back.First().X == plan.First().X && back.First().Y == plan.First().Y, "自动排布改变了锁定格子");
+        GridLayout.Save(state, back, "双屏", false);
+        Require(!state.Layouts["双屏"].ContainsKey(pinned.Id), "排布覆盖了锁定位置");
+        GridLayout.Save(state, back, "双屏", true);
+        state.Validate();
+        Require(state.Boxes.All(box => box.BoundMonitor != null) && last.BoundMonitor == second.Id, "按当前显示器固定格子失败");
+        state.CapsuleBar = "Horizontal";
+        var prior = state.Boxes.Select(box => box.Id).ToArray();
+        state.OrderCapsules(new[] { prior[3], prior[1], prior[2] });
+        Require(state.CapsuleOrder.SequenceEqual(new[] { prior[3], prior[1], prior[2] }) &&
+            prior.SequenceEqual(state.Boxes.Select(box => box.Id)), "胶囊排序改变了归类优先级");
+        foreach (string invalid in new[] { prior[0], prior[1], prior[5], "不存在" })
+        {
+            bool rejected = false;
+            try { state.OrderCapsules(new[] { prior[1], invalid }); } catch (InvalidOperationException) { rejected = true; }
+            Require(rejected, "胶囊排序接受了锁定、重复或始终展开的格子");
+        }
+        state.RemoveBox(prior[1]);
+        state.Validate();
+        Require(!state.CapsuleOrder.Contains(prior[1]), "移除格子后仍保留孤立胶囊顺序");
     }
 
     private static void VerifyDesktopChanges(string folder)
@@ -1778,7 +1920,10 @@ internal static partial class GridAcceptance
             LocalJson.Write(requestFile, request);
             Require(renderer.ApplyRequest(store), "外部界面拖放未更新宿主布局");
             publish();
-            Require(!renderer.ApplyRequest(store), "同一个拖放请求被重复处理");
+            Require(!File.Exists(requestFile) && !renderer.ApplyRequest(store), "空闲时仍重复读取旧的格子请求");
+            LocalJson.Write(requestFile, request);
+            Require(!renderer.ApplyRequest(store) && !File.Exists(requestFile) &&
+                LocalJson.Read<GridRenderState>(stateFile).Error == null, "同一个拖放请求被重复处理");
             var accepted = LocalJson.Read<GridRenderState>(stateFile);
             var saved = new GridStore(root).State;
             Require(accepted.Completed == request.Id && accepted.Accepted.SequenceEqual(request.Paths) &&
@@ -1815,6 +1960,50 @@ internal static partial class GridAcceptance
             Require(new GridStore(root).State.Tabs().Single(tab => tab.Id == destination)
                 .Items.SequenceEqual(new[] { shortcut }) && Fingerprint(document, shortcut, unrelated) == originals,
                 "外部界面移出分组修改了原文件或快捷方式");
+
+            request.Id = GridState.NewId();
+            request.Revision = LocalJson.Read<GridRenderState>(stateFile).Revision;
+            request.Action = "group";
+            request.Paths = new[] { document };
+            LocalJson.Write(requestFile, request);
+            Require(renderer.ApplyRequest(store), "为多选归类准备引用失败");
+            publish();
+            request.Id = GridState.NewId();
+            request.Revision = LocalJson.Read<GridRenderState>(stateFile).Revision;
+            request.Action = "transfer";
+            request.Target = source;
+            request.Paths = new[] { shortcut, unrelated };
+            LocalJson.Write(requestFile, request);
+            Require(!renderer.ApplyRequest(store) && store.State.Tabs().First().Items.Count == 0, "过期多选部分改变了格子");
+            request.Id = GridState.NewId();
+            request.Paths = new[] { shortcut, document };
+            LocalJson.Write(requestFile, request);
+            Require(renderer.ApplyRequest(store) && store.State.Tabs().First().Items.SequenceEqual(request.Paths) &&
+                store.State.Tabs().Last().Items.Count == 0 && store.Undo() &&
+                store.State.Tabs().Last().Items.SequenceEqual(request.Paths), "跨格批量归类或单步撤销失败");
+            publish();
+            request.Id = GridState.NewId();
+            request.Revision = LocalJson.Read<GridRenderState>(stateFile).Revision;
+            request.Action = "release";
+            request.Target = null;
+            LocalJson.Write(requestFile, request);
+            Require(renderer.ApplyRequest(store) && store.State.Tabs().All(member => member.Items.Count == 0) &&
+                store.Undo() && Fingerprint(document, shortcut, unrelated) == originals, "多选移出不能统一撤销或改变了原文件");
+            store.Change(next => next.Release(new[] { document }));
+            request.Paths = new[] { document };
+
+            store.Change(next => next.CapsuleBar = "Horizontal");
+            publish();
+            request.Id = GridState.NewId();
+            request.Revision = LocalJson.Read<GridRenderState>(stateFile).Revision;
+            request.Action = "capsule-order";
+            request.CapsuleOrder = store.State.Boxes.Select(box => box.Id).Reverse().ToArray();
+            request.Box = request.CapsuleOrder[0];
+            LocalJson.Write(requestFile, request);
+            Require(renderer.ApplyRequest(store) && new GridStore(root).State.CapsuleOrder.SequenceEqual(request.CapsuleOrder) &&
+                store.Undo() && store.State.CapsuleOrder.Count == 0, "胶囊拖排没有保存或无法撤销");
+            request.CapsuleOrder = null;
+            store.Change(next => next.CapsuleBar = null);
 
             var firstBox = store.State.Boxes.Single(box => box.Tabs.Any(tab => tab.Id == source));
             var secondBox = store.State.Boxes.Single(box => box.Tabs.Any(tab => tab.Id == destination));
@@ -1948,6 +2137,28 @@ internal static partial class GridAcceptance
                 new GridStore(root).State.Tabs().Single(tab => tab.Id == destination).Sort == "manual",
                 "从自动排序拖放后没有保存可见插入位置和手动顺序");
             publish();
+            request.Revision = LocalJson.Read<GridRenderState>(stateFile).Revision;
+            request.Id = GridState.NewId();
+            request.Before = null;
+            request.DisplayOrder = new[] { document, shortcut };
+            LocalJson.Write(requestFile, request);
+            Require(renderer.ApplyRequest(store) && new GridStore(root).State.Tabs().Single(tab => tab.Id == destination)
+                .Items.SequenceEqual(new[] { shortcut, document }), "格内拖到末尾没有保留手动顺序");
+            publish();
+            request.Revision = LocalJson.Read<GridRenderState>(stateFile).Revision;
+            request.Id = GridState.NewId();
+            request.Before = shortcut;
+            request.DisplayOrder = new[] { shortcut, document };
+            LocalJson.Write(requestFile, request);
+            Require(renderer.ApplyRequest(store) && new GridStore(root).State.Tabs().Single(tab => tab.Id == destination)
+                .Items.SequenceEqual(new[] { document, shortcut }), "格内拖到首位没有保持引用");
+            publish();
+            request.Revision = LocalJson.Read<GridRenderState>(stateFile).Revision;
+            request.Id = GridState.NewId();
+            request.DisplayOrder = new[] { shortcut, unrelated };
+            LocalJson.Write(requestFile, request);
+            Require(!renderer.ApplyRequest(store) && LocalJson.Read<GridRenderState>(stateFile).Error != null,
+                "拖排接受了不属于当前格子的锚点");
             request.Revision = LocalJson.Read<GridRenderState>(stateFile).Revision;
             request.Id = Guid.NewGuid().ToString("N");
             request.Action = "position";
@@ -2121,44 +2332,174 @@ internal static partial class GridAcceptance
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
     [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
 
+    private static void VerifyHostedActions(string root)
+    {
+        var fixtures = Directory.CreateDirectory(Path.Combine(root, "fixtures")).FullName;
+        var shortcut = Path.Combine(fixtures, "启动.lnk");
+        var document = Path.Combine(fixtures, "清单.txt");
+        File.WriteAllText(shortcut, "sample shortcut");
+        File.WriteAllText(document, "sample document");
+        string original = Fingerprint(document, shortcut);
+        using (var app = new GridApplication(root, true, null, hostRequests: root))
+        {
+            var host = new GridHostSettings(app, root, root);
+            Func<GridHostRequest, bool, string> send = (request, fail) =>
+            {
+                request.Id = GridState.NewId();
+                LocalJson.Write(Path.Combine(root, "request.json"), request);
+                host.HandleRequest(null);
+                var reply = LocalJson.Read<Dictionary<string, object>>(Path.Combine(root, "reply.json"));
+                Require((string)reply["Id"] == request.Id && (reply["Error"] != null) == fail,
+                    "主设置操作结果不符 " + request.Key + " " + reply["Error"]);
+                return new JavaScriptSerializer().Serialize(reply);
+            };
+            send(new GridHostRequest { Action = "command", Key = "new", Value = "工作" }, false);
+            send(new GridHostRequest { Action = "command", Key = "new", Value = "资料" }, false);
+            var first = app.Store.State.Boxes[0];
+            var second = app.Store.State.Boxes[1];
+            string tab = first.Current().Id;
+            host.Focus("grid-general", "pick", tab);
+            var read = new GridHostRequest { Action = "read", Value = "grid-general" };
+            Require(send(read, false).Contains("启动.lnk") && !send(read, false).Contains("启动.lnk"),
+                "菜单定位未生效或状态轮询返回了文件清单");
+            var pick = new GridHostRequest { Action = "command", Key = "pick", Box = first.Id, Tab = tab,
+                Selection = new[] { new GridFileChoice { Path = shortcut } } };
+            send(pick, false);
+            send(pick, true);
+            send(new GridHostRequest { Action = "box", Key = "rules", Box = first.Id, Tab = tab, Value = "*.txt" }, false);
+            Require(send(new GridHostRequest { Action = "read", Key = "organize" }, false).Contains("清单.txt"),
+                "归类预览没有返回匹配项目");
+            var organize = new GridHostRequest { Action = "command", Key = "organize",
+                Selection = new[] { new GridFileChoice { Path = document, Tab = second.Current().Id } } };
+            send(organize, true);
+            organize.Selection[0].Tab = tab;
+            send(organize, false);
+            send(new GridHostRequest { Action = "command", Key = "preview-move" }, true);
+            send(new GridHostRequest { Action = "command", Key = "manager" }, true);
+            send(new GridHostRequest { Action = "box", Key = "color", Box = first.Id, Tab = tab, Value = "#5a9bff" }, false);
+            Require(new GridStore(root).State.Boxes[0].Color == "#5A9BFF" &&
+                app.Store.State.Boxes[0].Current().Items.SequenceEqual(new[] { shortcut, document }),
+                "单格颜色或原地分组未持久化");
+            pick.Key = "release";
+            pick.Selection[0].Tab = tab;
+            send(pick, false);
+            Require(app.Store.State.Boxes[0].Current().Items.Single() == document, "移出引用影响了其他项目");
+            host.Focus("grid-general", "pick", tab);
+            send(new GridHostRequest { Action = "box", Key = "move-tab", Box = first.Id, Tab = tab, Value = second.Id }, false);
+            Require(app.Store.State.Boxes.Single().Active == tab, "合组没有激活移入的标签");
+            Require(send(read, false).Contains("启动.lnk"), "打开设置期间合组后没有定位到原标签");
+            send(new GridHostRequest { Action = "box", Key = "reorder-tab", Box = second.Id, Tab = tab,
+                Value = second.Current().Id }, false);
+            Require(app.Store.State.Boxes.Single().Tabs[0].Id == tab, "主设置没有保存标签顺序");
+            send(new GridHostRequest { Action = "box", Key = "move-tab", Box = second.Id, Tab = tab }, false);
+            var split = app.Store.State.Boxes.Last();
+            Require(split.Id != second.Id && split.Current().Items.Single() == document, "拆出标签丢失项目");
+            host.Focus("grid-general", "pick", tab);
+            send(new GridHostRequest { Action = "box", Key = "remove", Box = split.Id, Tab = tab }, false);
+            Require(!send(read, false).Contains("启动.lnk"), "设置仍为已删除的格子加载文件");
+            send(new GridHostRequest { Action = "command", Key = "undo" }, false);
+            Require(!send(read, false).Contains("启动.lnk"), "撤销删除后重新触发了过期菜单操作");
+            Require(app.Store.State.Boxes.Last().Current().Items.Single() == document, "删除格子后无法撤销");
+            send(new GridHostRequest { Action = "stack", Key = "save", Rule = new GridStackRule { Name = "文档",
+                Extensions = new List<string> { ".TXT", "pdf", "txt" } } }, false);
+            Require(app.Store.State.StackRules.Single().Extensions.SequenceEqual(new[] { "txt", "pdf" }), "自定义叠放规则错误");
+            send(new GridHostRequest { Action = "command", Key = "search-grid" }, false);
+            send(new GridHostRequest { Action = "command", Key = "search-grid" }, true);
+            var search = new GridStore(root).State.Boxes.Last();
+            Require(search.Current().Search && !search.Current().AcceptsReferences, "搜索格子没有独立保存");
+            send(new GridHostRequest { Action = "read", Key = "pick", Box = search.Id, Tab = search.Active }, true);
+            send(new GridHostRequest { Action = "box", Key = "rules", Box = search.Id, Tab = search.Active, Value = "*.lnk" }, true);
+            send(new GridHostRequest { Action = "box", Key = "sort", Box = search.Id, Tab = search.Active, Value = "name" }, true);
+            var classify = new GridHostRequest { Action = "read", Key = "organize", Value = "categories" };
+            Require(send(classify, false).Contains("@快捷方式"), "未配置规则时缺少按类型整理预览");
+            classify.Action = "command";
+            classify.Selection = new[] { new GridFileChoice { Path = shortcut, Tab = "@文档" } };
+            send(classify, true);
+            classify.Selection[0].Tab = search.Active;
+            send(classify, true);
+            classify.Selection[0].Tab = "@快捷方式";
+            send(new GridHostRequest { Action = "local", Key = "skip-patterns", Value = "*.tmp；启动.*" }, false);
+            send(classify, true);
+            send(new GridHostRequest { Action = "local", Key = "skip-patterns", Value = "" }, false);
+            send(classify, false);
+            Require(app.Store.State.Boxes.Last().Current().Name == "快捷方式" && !app.Store.State.AutoSort &&
+                app.Store.State.Boxes.Last().Current().Items.Single() == shortcut, "分类未能原地建立格子或启用了自动整理");
+            send(new GridHostRequest { Action = "command", Key = "undo" }, false);
+            classify.Selection[0].Tab = tab;
+            send(classify, false);
+            Require(app.Store.State.Tabs().Single(member => member.Id == tab).Items.Contains(shortcut), "按类别分配已有格子失败");
+            send(new GridHostRequest { Action = "local", Key = "visibility-shortcut", Value = "F7" }, false);
+            send(new GridHostRequest { Action = "local", Key = "search-shortcut", Value = "F7" }, true);
+            send(new GridHostRequest { Action = "command", Key = "toggle-visibility" }, true);
+            app.SavePins(new[] { document, document, shortcut });
+            Require(app.PinnedResults().Length == 2 && GridLocalOptions.Load(root).VisibilityShortcut == "F7",
+                "本机快捷键与收藏未正确保存");
+            var chooseLocal = new GridHostRequest { Action = "command", Key = "pick-local", Tab = tab, Box = split.Id };
+            string extra = Path.Combine(fixtures, "子目录", "本机快捷方式.lnk");
+            Directory.CreateDirectory(Path.GetDirectoryName(extra));
+            File.WriteAllText(extra, "fixture-link");
+            host.AddPickedFiles(chooseLocal, new[] { document, extra });
+            Require(new GridStore(root).State.Tabs().Single(item => item.Id == tab).Items.Last() == extra &&
+                File.ReadAllText(extra) == "fixture-link", "本机选择未保留原始路径和快捷方式本身");
+            bool rejectedLocal = false;
+            try { host.AddPickedFiles(chooseLocal, new[] { Path.Combine(root, "layout.json") }); }
+            catch (InvalidOperationException) { rejectedLocal = true; }
+            Require(rejectedLocal, "隔离选择器接受了工作样本外的文件");
+            send(new GridHostRequest { Action = "setting", Key = "capsule-bar", Value = "Vertical" }, false);
+            var eligible = app.CapsuleGroups(app.DisplayPlan(app.DisplayChoices())).First(group => group.Length > 1);
+            send(new GridHostRequest { Action = "command", Key = "capsule-order", Box = eligible[0], Value = eligible[1] }, false);
+            Require(app.Store.State.CapsuleOrder.First() == eligible[1], "主设置胶囊调序未生效");
+            send(new GridHostRequest { Action = "command", Key = "capsule-reset-order" }, false);
+            Require(app.Store.State.CapsuleOrder.Count == 0, "没有恢复按位置排列胶囊");
+            app.Store.Export(Path.Combine(root, "portable.json"));
+            Require(!File.ReadAllText(Path.Combine(root, "portable.json")).Contains("VisibilityShortcut"),
+                "本机快捷键被写入布局备份");
+            Require(original == Fingerprint(document, shortcut) && !Directory.Exists(Path.Combine(root, "organized")) &&
+                !File.Exists(Path.Combine(root, "organization-history.json")), "原地分组产生了搬移或改写文件");
+            app.ShowManager();
+            Require(!Application.OpenForms.OfType<GridManager>().Any(window => window.Visible), "主设置唤起了旧管理面板");
+            app.Stop(true);
+        }
+    }
+
     private static void VerifyOrganization(string root)
     {
         string desktop = Path.Combine(root, "desktop");
         Directory.CreateDirectory(desktop);
         string file = Path.Combine(desktop, "同盘测试.txt");
-        File.WriteAllText(file, "original");
-        string digest = Fingerprint(file);
+        // 模拟旧版本已经搬移完成的历史，当前引擎只允许撤回。
         var org = new GridOrganization(root);
-        var tab = new GridTab { Name = "凭据测试" };
-        var change = new KeyValuePair<DesktopItem, GridTab>(DesktopItem.FromPath(file), tab);
-        var moved = org.Plan(new[] { change });
-        org.Move(moved);
-        Require(!File.Exists(file) && File.Exists(moved[0].Destination) && org.Read().Single().Status == "moved",
-            "同盘搬移和历史登记失败");
+        string archive = Directory.CreateDirectory(Path.Combine(root, "organized")).FullName;
+        var record = new OrganizedItem { Id = GridState.NewId(), Source = file, Status = "moved",
+            Destination = Path.Combine(archive, "同盘测试.txt") };
+        File.WriteAllText(record.Destination, "original");
+        record.Fingerprint = GridOrganization.Fingerprint(record.Destination, false);
+        var attributes = File.GetAttributes(record.Destination);
+        var history = Path.Combine(root, "organization-history.json");
+        LocalJson.Write(history, new[] { record });
         File.WriteAllText(file, "collision");
         bool blocked = false;
-        try { org.Restore(moved[0].Id); }
+        try { org.Restore(record.Id); }
         catch (InvalidOperationException) { blocked = true; }
-        Require(blocked && File.ReadAllText(file) == "collision" && File.ReadAllText(moved[0].Destination) == "original",
+        Require(blocked && File.ReadAllText(file) == "collision" && File.ReadAllText(record.Destination) == "original",
             "冲突时恢复操作覆盖了文件");
         File.Delete(file);
-        var restored = org.Restore(moved[0].Id);
-        Require(restored.Status == "restored" && Fingerprint(file) == digest && !File.Exists(restored.Destination),
+        var restored = org.Restore(record.Id);
+        Require(restored.Status == "restored" && GridOrganization.Fingerprint(file, false) == record.Fingerprint &&
+            File.GetAttributes(file) == attributes && !File.Exists(restored.Destination),
             "恢复未保留原内容或留下副本");
 
         string folder = Path.Combine(desktop, "文件夹");
-        Directory.CreateDirectory(folder);
-        File.WriteAllText(Path.Combine(folder, "子文件.txt"), "folder file");
-        var folderMove = org.Plan(new[] { new KeyValuePair<DesktopItem, GridTab>(DesktopItem.FromPath(folder), tab) });
-        org.Move(folderMove);
-        Require(!Directory.Exists(folder) && File.Exists(Path.Combine(folderMove[0].Destination, "子文件.txt")),
-            "文件夹搬移没有保持目录结构");
-        var saved = org.Read();
-        saved.Single(item => item.Id == folderMove[0].Id).Status = "moving";
-        LocalJson.Write(Path.Combine(root, "organization-history.json"), saved);
+        var interrupted = new OrganizedItem { Id = GridState.NewId(), Source = folder, Directory = true,
+            Status = "moving", Destination = Path.Combine(archive, "文件夹") };
+        Directory.CreateDirectory(interrupted.Destination);
+        File.WriteAllText(Path.Combine(interrupted.Destination, "子文件.txt"), "folder file");
+        interrupted.Fingerprint = GridOrganization.Fingerprint(interrupted.Destination, true);
+        LocalJson.Write(history, new[] { restored, interrupted });
         org.Recover();
-        Require(org.Read().Single(item => item.Id == folderMove[0].Id).Status == "moved", "重启未核对未完成的搬移");
-        Require(org.Restore(folderMove[0].Id).Status == "restored" && Directory.Exists(folder), "文件夹未能恢复");
+        Require(org.Read().Single(item => item.Id == interrupted.Id).Status == "moved", "重启未核对未完成的搬移");
+        Require(org.Restore(interrupted.Id).Status == "restored" && File.ReadAllText(Path.Combine(folder, "子文件.txt")) == "folder file",
+            "旧版文件夹未能恢复");
     }
 
     private static ShellIcons.IconPosition IconAt(string id, int x)
@@ -2191,6 +2532,18 @@ internal static partial class GridAcceptance
         ExpectIconRefusal(() => ShellIcons.Bind(new[] { left, left }, bounds, end, known));
         ExpectIconRefusal(() => ShellIcons.Bind(start, bounds, new[] { IconAt(first, 0), IconAt(second, -96) }, known));
         var unknown = IconAt(Path.Combine(root, "其他.txt"), -96);
+        var moved = IconAt(second, 90);
+        var next = new[] { unknown, moved };
+        ExpectIconRefusal(() => ShellIcons.Refresh(next, next, known, result));
+        var changed = new[] { DesktopItem.FromPath(unknown.Id), known[second] }
+            .ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+        var refreshed = ShellIcons.Refresh(next, next.Reverse().ToArray(), changed, result);
+        Require(refreshed[0].Id == unknown.Id && refreshed[0].NativeBounds == a.NativeBounds &&
+            refreshed[1].NativeBounds.Contains(moved.Center) && refreshed[1].Shared, "热刷新混淆了增删项目或同名图标");
+        ExpectIconRefusal(() => ShellIcons.Refresh(next, new[] { unknown, right }, changed, result));
+        ExpectIconRefusal(() => ShellIcons.Refresh(next, new[] { unknown, unknown }, changed, result));
+        Require(ShellIcons.Refresh(start, end, known, new DesktopItem[0]).All(item => item.NativeBounds.Contains(item.ShellCenter)),
+            "从空桌面新增图标后点击区域不含实际坐标");
         ExpectIconRefusal(() => ShellIcons.Bind(new[] { unknown, right }, bounds, new[] { unknown, right }, known));
         var overlap = new DesktopItem { Name = "同名", NativeBounds = Rectangle.Union(a.NativeBounds, b.NativeBounds) };
         ExpectIconRefusal(() => ShellIcons.Bind(start, new[] { a, overlap }, end, known));
@@ -2212,11 +2565,32 @@ internal static partial class GridAcceptance
 
     private static void VerifyDesktopLabel()
     {
+        using (var source = new Bitmap(24, 24))
+        {
+            using (var graphics = Graphics.FromImage(source))
+            {
+                graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                graphics.FillEllipse(Brushes.White, 2, 2, 19, 19);
+            }
+            foreach (int size in new[] { 20, 32, 47, 52 })
+            using (var icon = GridFile.PrepareDesktopIcon(source, size))
+            {
+                Require(icon.GetPixel(0, 0).A == 0 && icon.GetPixel(size / 2, size / 2).A == 255,
+                    "透明蒙版丢失图标或背景");
+                for (int y = 0; y < size; y++)
+                    for (int x = 0; x < size; x++)
+                    {
+                        var pixel = icon.GetPixel(x, y);
+                        Require(pixel.A == 0 || (pixel.A == 255 && pixel.R == pixel.G && pixel.G == pixel.B),
+                            "图标边缘存在可与透明底混色的像素");
+                    }
+            }
+        }
         using (var bitmap = new Bitmap(110, 42))
         using (var graphics = Graphics.FromImage(bitmap))
         using (var font = GridLook.Font(8.5f))
         {
-            graphics.Clear(Color.Fuchsia);
+            graphics.Clear(LooseSurface.TransparentBackground);
             graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             GridFile.DrawDesktopLabel(graphics, "报告 sample.lnk", font, new Rectangle(0, 0, 109, 41));
             bool drewWhite = false;
@@ -2224,7 +2598,7 @@ internal static partial class GridAcceptance
                 for (int x = 0; x < bitmap.Width; x++)
                 {
                     Color pixel = bitmap.GetPixel(x, y);
-                    if (pixel.ToArgb() == Color.Fuchsia.ToArgb()) continue;
+                    if (pixel.ToArgb() == LooseSurface.TransparentBackground.ToArgb()) continue;
                     Require(pixel.R == pixel.G && pixel.G == pixel.B, "桌面文件标签与底色混色");
                     drewWhite |= pixel.ToArgb() == Color.White.ToArgb();
                 }
@@ -2246,6 +2620,7 @@ internal static partial class GridAcceptance
         File.WriteAllText(right, "right stack");
         File.WriteAllText(Path.Combine(root, "isolated-test-data.marker"), "SoulDesk isolated test data");
         File.WriteAllText(Path.Combine(root, "test-reference-menu.request"), "isolated menu");
+        File.WriteAllText(Path.Combine(root, "test-reference-order.request"), "isolated order");
         var store = new GridStore(root);
         store.Change(state =>
         {
@@ -2262,6 +2637,21 @@ internal static partial class GridAcceptance
             mappedBox.Current().FolderOpen = "Embedded";
             mappedBox.UseCustomOpacity = true;
             mappedBox.Opacity = 35;
+            var searchBox = state.Add("搜索", null);
+            searchBox.Current().Search = true;
+            searchBox.SetCollapseMode(GridBox.Expanded);
+            foreach (var mode in new[] { "图标拖排", "列表拖排" })
+            {
+                var order = state.Add(mode, null);
+                order.SetCollapseMode(GridBox.Expanded);
+                order.Current().List = mode == "列表拖排";
+                order.Current().ChangeSort("name");
+                string a = Path.Combine(root, "fixtures", mode + "A.txt");
+                string b = Path.Combine(root, "fixtures", mode + "B.txt");
+                File.WriteAllText(a, "first");
+                File.WriteAllText(b, "last");
+                state.Attach(order.Active, new[] { a, b });
+            }
             GridPreferences.Set(state, "WidgetMaterialType", "Acrylic");
             GridPreferences.Set(state, "WidgetOpacity", "0.75");
             GridPreferences.Set(state, "WidgetMaterialIntensity", "0.55");
@@ -2281,11 +2671,37 @@ internal static partial class GridAcceptance
                 var probe = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(launch);
                 var menu = (Dictionary<string, object>)probe["menu"];
                 var commands = ((System.Collections.IEnumerable)menu["labels"]).Cast<string>().ToArray();
-                Require(commands.Any(label => label.Contains("仅目录映射可用")) &&
-                    commands.Any(label => label.Contains("文件格子设置")), "格子菜单缺少原版入口或上下文提示");
+                Require(commands.Any(label => label.Contains("搜索文件和应用")) &&
+                    commands.Any(label => label.Contains("搜索格子设置")) &&
+                    !commands.Any(label => label.Contains("功能格子")) &&
+                    commands.Any(label => label.Contains("文件格子设置")), "格子菜单缺少搜索或文件设置，或暴露多余功能格子");
+                var windows = ((System.Collections.IEnumerable)probe["windows"]).Cast<Dictionary<string, object>>().ToArray();
+                Require(windows.Count(entry => (bool)entry["search"] && (bool)entry["xaml"]) == 1, "未加载唯一的搜索格子");
+                foreach (string mode in new[] { "图标拖排", "列表拖排" })
+                {
+                    var live = windows.Single(entry => (string)entry["name"] == mode);
+                    var entries = ((System.Collections.IEnumerable)live["entries"]).Cast<string>().ToArray();
+                    var persisted = new GridStore(root).State.Tabs().Single(item => item.Name == mode);
+                    Require(entries.Length == 2 && persisted.Sort == "manual" && entries.SequenceEqual(persisted.Items) &&
+                        entries[0].EndsWith("B.txt") && File.ReadAllText(entries[0]) == "last" && File.ReadAllText(entries[1]) == "first",
+                        mode + "未保存或显示手动顺序");
+                }
                 VerifyWinUISettings(app, root);
                 int owner;
                 var window = FindPreviewForm("隔离窗口 · 桌面格子", out owner);
+                var beforeHide = Fingerprint(Path.Combine(root, "layout.json"));
+                foreach (var hide in new[] { true, false })
+                {
+                    app.ToggleVisibility();
+                    Wait(() =>
+                    {
+                        Application.DoEvents();
+                        int flags;
+                        return Native.IsWindow(window) && DwmGetWindowAttribute(window, 14, out flags, sizeof(int)) == 0 &&
+                            ((flags & 1) != 0) == hide && app.QuickHidden == hide && app.Active;
+                    }, 6500, "快速显隐未在原窗口更新遮罩 · " + hide);
+                }
+                Require(Fingerprint(Path.Combine(root, "layout.json")) == beforeHide, "临时显隐写入了布局");
                 VerifyWinUIOpacity(app, root, session, window);
                 WindowRect initial;
                 Require(GetWindowRect(window, out initial) && initial.Bottom - initial.Top > 100, "始终展开的格子未展开");
@@ -2351,6 +2767,28 @@ internal static partial class GridAcceptance
                 int restoredOwner;
                 var restored = FindPreviewForm("原窗改名 · 桌面格子", out restoredOwner);
                 Require(restored != window && owner == restoredOwner, "重新显示格子启动了新的界面进程");
+                var capsuleNames = new[] { "图标拖排", "列表拖排" };
+                var handles = capsuleNames.Select(name => new IntPtr(Convert.ToInt64(
+                    windows.Single(entry => (string)entry["name"] == name)["handle"]))).ToArray();
+                foreach (bool reverse in new[] { false, true })
+                {
+                    app.Edit(state =>
+                    {
+                        state.CapsuleBar = "Horizontal";
+                        var members = capsuleNames.Select(name => state.Boxes.Single(box => box.Current().Name == name)).ToArray();
+                        foreach (var member in members) member.SetCollapseMode(GridBox.Click);
+                        if (reverse) Array.Reverse(members);
+                        state.OrderCapsules(members.Select(member => member.Id).ToArray());
+                    });
+                    Wait(() =>
+                    {
+                        Application.DoEvents();
+                        WindowRect a, b;
+                        return GetWindowRect(handles[0], out a) && GetWindowRect(handles[1], out b) &&
+                            a.Bottom - a.Top < 90 && b.Bottom - b.Top < 90 && Math.Abs(a.Top - b.Top) <= 2 &&
+                            (reverse ? b.Left < a.Left : a.Left < b.Left);
+                    }, 8000, "横向胶囊栏未在原窗口应用顺序 · " + reverse);
+                }
                 Require(new Recovery(root).Current() == null, "隔离 WinUI 会话发起了 Explorer 交接");
             }
             finally { app.Stop(true); }
@@ -2429,6 +2867,7 @@ internal static partial class GridAcceptance
             {
                 var one = state.Add("项目格子", null);
                 gridId = one.Id;
+                one.Current().ChangeSort("name");
                 state.Attach(one.Current().Id, new[] { document });
                 var two = state.Add("映射格子", mapped);
                 mappedId = two.Id;
@@ -2448,14 +2887,16 @@ internal static partial class GridAcceptance
             typeof(Control).GetMethod("OnDragDrop", flags).Invoke(dropTarget, new object[] { drop });
             Application.DoEvents();
             grid = Application.OpenForms.OfType<GridSurface>().Single(surface => surface.Box.Id == gridId);
-            Require(grid.Box.Current().Items.Contains(dropFile) && File.ReadAllText(dropFile) == "unchanged drop fixture",
+            Require(grid.Box.Current().Sort == "name" && grid.Box.Current().Items.Contains(dropFile) &&
+                File.ReadAllText(dropFile) == "unchanged drop fixture",
                 "拖放时未原地加入文件");
             var before = Descendants(grid).OfType<GridFile>().Single(item => item.Text == "隔离报告.txt");
             typeof(Control).GetMethod("OnDragEnter", flags).Invoke(before, new object[] { drop });
             typeof(Control).GetMethod("OnDragDrop", flags).Invoke(before, new object[] { drop });
             Application.DoEvents();
             grid = Application.OpenForms.OfType<GridSurface>().Single(surface => surface.Box.Id == gridId);
-            Require(grid.Box.Current().Items.SequenceEqual(new[] { dropFile, document }), "拖到格子图标上没有保存排序");
+            Require(grid.Box.Current().Sort == "manual" &&
+                grid.Box.Current().Items.SequenceEqual(new[] { dropFile, document }), "拖到格子图标上没有保存排序");
             var originalBounds = grid.ScreenBounds;
             var menuButton = Descendants(grid).OfType<Button>().Single(button => button.AccessibleName == "格子菜单");
             menuButton.PerformClick();
@@ -2488,11 +2929,29 @@ internal static partial class GridAcceptance
                 Descendants(grid).OfType<GridFile>().Any(item => item.Text == "拖放样例.txt"), "标签点击未切换格子内容");
             app.ShowSearch();
             var search = Application.OpenForms.OfType<GridSearch>().Single();
-            Descendants(search).OfType<TextBox>().Single().Text = "隔离报告";
+            app.ShowSearch();
+            Require(Application.OpenForms.OfType<GridSearch>().Single() == search, "重复搜索打开了额外窗口");
+            GridPreferences.Set(app.Store.State, "Theme", "Light");
+            search.ApplyTheme();
+            Require(search.BackColor.GetBrightness() > .8f, "搜索未使用格子的浅色主题");
+            GridPreferences.Set(app.Store.State, "Theme", "Dark");
+            search.ApplyTheme();
+            Require(search.BackColor.GetBrightness() < .3f, "搜索未使用格子的深色主题");
+            GridPreferences.Set(app.Store.State, "Theme", null);
+            var searchInput = Descendants(search).OfType<TextBox>().Single();
+            var searchRows = Descendants(search).OfType<ListBox>().Single();
+            searchInput.Text = "=(10+2)*0.5";
             Wait(() =>
             {
                 Application.DoEvents();
-                return Descendants(search).OfType<ListBox>().Single().Items.Count == 1;
+                return searchRows.Items.Count == 1 && ((SearchResult)searchRows.Items[0]).Name == "6";
+            }, 5000, "搜索窗没有返回精确算式结果");
+            searchInput.Text = "拖放样例";
+            searchInput.Text = "隔离报告";
+            Wait(() =>
+            {
+                Application.DoEvents();
+                return searchRows.Items.Count == 1 && ((SearchResult)searchRows.Items[0]).Path == document;
             }, 5000, "全局搜索预览未返回隔离文件");
             search.Dispose();
             string output = Path.Combine(root, "backup.json");

@@ -195,13 +195,31 @@ namespace SoulDesk.DesktopGrid
             "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}"  // 库
         };
 
+        private static Dictionary<string, DesktopItem> AllowedItems(IEnumerable<DesktopItem> files)
+        {
+            var allowed = files.ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
+            foreach (string id in SystemItems)
+                allowed.Add(id, new DesktopItem { Id = id });
+            return allowed;
+        }
+
+        internal List<DesktopItem> Refresh(IEnumerable<DesktopItem> files, IList<DesktopItem> previous)
+        {
+            if (!Matches(View) || Native.IsWindowVisible(View.Hwnd))
+                throw new InvalidOperationException("桌面图标已不在当前接管会话。");
+            var allowed = AllowedItems(files);
+            var before = ShellIcons.Read(View, allowed.Count);
+            var after = ShellIcons.Read(View, allowed.Count);
+            if (!Matches(View) || Native.IsWindowVisible(View.Hwnd))
+                throw new InvalidOperationException("采集期间桌面图标层已变化。");
+            return ShellIcons.Refresh(before, after, allowed, previous);
+        }
+
         internal List<DesktopItem> Capture()
         {
             if (!Native.IsWindowVisible(View.Hwnd) || !Matches(View))
                 throw new InvalidOperationException("请在 Windows 桌面图标可见时启用格子。");
-            var allowed = Files().ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
-            foreach (string id in SystemItems)
-                allowed.Add(id, new DesktopItem { Id = id });
+            var allowed = AllowedItems(Files());
 
             var before = ShellIcons.Read(View, allowed.Count);
             var root = AutomationElement.FromHandle(View.Hwnd);

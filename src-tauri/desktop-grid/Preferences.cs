@@ -109,7 +109,7 @@ namespace SoulDesk.DesktopGrid
             Choice("Settings.WidgetTitleIcon.Title", "WidgetTitleIconMode", "FilledMono|LineMono|Color|Hidden|TextLabel", "填充单色|线框单色|彩色|隐藏|文字标签"),
             Choice("Settings.InteractiveWidgetChrome.Title", "InteractiveWidgetChromeMode", "Standard|Compact|Overlay|Hidden", "标准|紧凑|覆盖|隐藏"),
             Range("Settings.DefaultWidth.Title", "DefaultWidgetWidth", 144, 1200, 5, true),
-            Choice("DesktopOrganization.Auto.Interval.Title", "AutoSortDelaySeconds", "4|60|3600", "文件稳定后|1 分钟|1 小时"),
+            Choice("DesktopOrganization.Auto.Interval.Title", "AutoSortDelaySeconds", "4|60|600|3600|43200", "文件稳定后|1 分钟|10 分钟|1 小时|12 小时"),
         };
 
         private static readonly Dictionary<string, GridPreference> ByKey = Rows.ToDictionary(item => item.Key, StringComparer.Ordinal);

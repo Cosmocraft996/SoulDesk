@@ -7,6 +7,28 @@ using System.Text;
 
 namespace SoulDesk.DesktopGrid
 {
+    internal static class DesktopCategories
+    {
+        internal static string For(string path)
+        {
+            if (Directory.Exists(path)) return "文件夹";
+            switch (Path.GetExtension(path).ToLowerInvariant())
+            {
+                case ".lnk": case ".url": case ".appref-ms": return "快捷方式";
+                case ".txt": case ".md": case ".pdf": case ".doc": case ".docx": case ".rtf":
+                case ".xls": case ".xlsx": case ".ppt": case ".pptx": case ".csv": case ".wps":
+                case ".et": case ".dps": case ".odt": case ".ods": case ".epub": return "文档";
+                case ".jpg": case ".jpeg": case ".png": case ".gif": case ".bmp": case ".tif": case ".tiff":
+                case ".svg": case ".webp": case ".ico": case ".heic": case ".avif": case ".psd": return "图片";
+                case ".mp4": case ".mov": case ".wmv": case ".mkv": case ".avi": case ".webm":
+                case ".mp3": case ".flac": case ".wav": case ".m4a": case ".aac": case ".ogg": return "音视频";
+                case ".zip": case ".rar": case ".7z": case ".gz": case ".tar": case ".xz": case ".bz2": return "压缩包";
+                case ".exe": case ".msi": case ".msix": case ".msixbundle": case ".appx": return "应用程序";
+                default: return "其他文件";
+            }
+        }
+    }
+
     public sealed class OrganizedItem
     {
         public string Id, Batch, Tab, Title, Source, Destination, Fingerprint, Status, Error;
@@ -14,76 +36,20 @@ namespace SoulDesk.DesktopGrid
         public DateTime Timestamp;
     }
 
-    // 先提交可恢复的清单，再原子改名。每项单独记账，失败时从原路径重新确认。
+    // 仅用于核对和撤回旧版搬移记录。新整理只更新布局中的引用。
     internal sealed class GridOrganization
     {
-        private readonly string root;
         private readonly string path;
         private readonly object gate = new object();
-        private const int HistoryLimit = 600;
 
         internal GridOrganization(string root)
         {
-            this.root = root;
             path = Path.Combine(root, "organization-history.json");
         }
 
         internal List<OrganizedItem> Read()
         {
             return File.Exists(path) ? LocalJson.Read<List<OrganizedItem>>(path) : new List<OrganizedItem>();
-        }
-
-        internal string StorageDirectory { get { return Path.Combine(root, "organized"); } }
-
-        internal OrganizedItem[] Plan(IEnumerable<KeyValuePair<DesktopItem, GridTab>> changes)
-        {
-            string batch = GridState.NewId();
-            return changes.Select(change =>
-            {
-                var tab = change.Value;
-                string folder = tab.Folder ?? Path.Combine(StorageDirectory, tab.Id);
-                return new OrganizedItem {
-                    Id = GridState.NewId(), Batch = batch, Tab = tab.Id, Title = tab.Name,
-                    Source = change.Key.Id, Destination = Path.Combine(folder, Path.GetFileName(change.Key.Id)),
-                    Mapped = tab.Folder != null, Timestamp = DateTime.UtcNow, Status = "new"
-                };
-            }).ToArray();
-        }
-
-        internal void Move(OrganizedItem[] plan)
-        {
-            lock (gate)
-            {
-                var history = Read();
-                if (history.Count + plan.Length > HistoryLimit)
-                    throw new InvalidOperationException("整理历史已满，请先撤回或清理已结束的记录。");
-                foreach (var item in plan)
-                {
-                    try
-                    {
-                        ValidateMove(item.Source, item.Destination);
-                        string targetFolder = Path.GetDirectoryName(item.Destination);
-                        if (!item.Mapped) Directory.CreateDirectory(targetFolder);
-                        CheckPath(targetFolder);
-                        item.Directory = System.IO.Directory.Exists(item.Source);
-                        item.Fingerprint = Fingerprint(item.Source, item.Directory);
-                    }
-                    catch (Exception error)
-                    {
-                        if (!IsFileError(error)) throw;
-                        item.Status = "failed";
-                        item.Error = error.Message;
-                        history.Insert(0, item);
-                        Save(history);
-                        continue;
-                    }
-                    item.Status = "moving";
-                    history.Insert(0, item);
-                    Save(history);
-                    Transfer(item, item.Source, item.Destination, "moved", "failed");
-                    Save(history);
-                }
-            }
         }
 
         internal OrganizedItem Restore(string id)
@@ -198,7 +164,7 @@ namespace SoulDesk.DesktopGrid
                     throw new InvalidOperationException("不能搬移重解析点或其下的项目。");
         }
 
-        private static string Fingerprint(string path, bool directory)
+        internal static string Fingerprint(string path, bool directory)
         {
             if (directory != System.IO.Directory.Exists(path))
                 throw new InvalidOperationException("源项目类型已变更。");

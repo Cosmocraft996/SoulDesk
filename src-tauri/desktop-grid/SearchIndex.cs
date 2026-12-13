@@ -9,43 +9,80 @@ namespace SoulDesk.DesktopGrid
 {
     internal static class SearchIndex
     {
-        private const int Limit = 100;
+        private static string[] programs;
+        private static DateTime expires;
 
-        internal static SearchBatch Find(string query, string[] local, bool isolated, bool indexed, string everything)
+        internal static string Category(string path)
         {
-            var result = new SearchBatch();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            try
+            if (Directory.Exists(path)) return "folder";
+            switch (Path.GetExtension(path).ToLowerInvariant())
             {
-                var paths = local.Concat(local.Where(Directory.Exists).Take(20).SelectMany(ReadDirectory));
-                if (!isolated)
-                    paths = paths.Concat(new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.CommonPrograms }
-                        .Select(Environment.GetFolderPath).Where(Directory.Exists).SelectMany(StartMenu));
-                Add(result, seen, paths.Where(path => path.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0));
+                case ".lnk": case ".exe": case ".appref-ms": return "app";
+                default: return "file";
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-            if (everything != null)
-            {
-                try { Add(result, seen, Everything(everything, query)); }
-                catch (Exception) { result.Note = "Everything 不可用"; }
-            }
-            if (indexed && (everything == null || result.Note != null) && result.Items.Count < Limit)
-            {
-                try { Add(result, seen, Windows(query)); }
-                catch (Exception) { result.Note = "当前显示格子、桌面和开始菜单中的结果"; }
-            }
-            return result;
         }
 
-        private static void Add(SearchBatch result, HashSet<string> seen, IEnumerable<string> paths)
+        internal static SearchBatch Find(string query, string[] local, bool isolated, bool indexed, string everything,
+            GridLocalOptions options = null, string category = "all", Action<SearchResult[]> progress = null,
+            System.Threading.CancellationToken cancel = default(System.Threading.CancellationToken))
         {
-            foreach (string path in paths)
+            if (options == null) options = new GridLocalOptions();
+            var result = new SearchBatch();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int limit = options.SearchLimit;
+            Action<IEnumerable<string>> add = paths =>
             {
-                if (result.Items.Count == Limit) break;
-                if (References.IsLocalPath(path) && seen.Add(path) && (File.Exists(path) || Directory.Exists(path)))
-                    result.Items.Add(new SearchResult { Path = path });
+                foreach (string path in paths)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    if (result.Items.Count == limit) break;
+                    if (!References.IsLocalPath(path) || !seen.Add(path) ||
+                        (!File.Exists(path) && !Directory.Exists(path))) continue;
+                    string type = Category(path);
+                    if (category == "all" || type == category)
+                        result.Items.Add(new SearchResult { Path = path, Kind = type });
+                }
+            };
+            Func<string, bool> matches = path => path.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+            add(local.Where(matches).OrderBy(path => Path.GetFileName(path).StartsWith(query,
+                StringComparison.OrdinalIgnoreCase) ? 0 : 1));
+            if (result.Items.Count > 0 && progress != null) progress(result.Items.ToArray());
+            if (options.SearchFolders && result.Items.Count < limit)
+                add(local.Where(Directory.Exists).Take(20).SelectMany(ReadDirectory).Where(matches));
+            if (!isolated && options.SearchStartMenu && result.Items.Count < limit && (category == "app" || category == "all"))
+            {
+                try
+                {
+                    if (programs == null || DateTime.UtcNow >= expires)
+                    {
+                        var menu = new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.CommonPrograms }
+                            .Select(Environment.GetFolderPath).Where(Directory.Exists).SelectMany(StartMenu).ToArray();
+                        programs = menu;
+                        expires = DateTime.UtcNow.AddMinutes(1);
+                    }
+                    add(programs.Where(matches));
+                }
+                catch (IOException) { result.Note = "部分开始菜单项目不可用"; }
+                catch (UnauthorizedAccessException) { result.Note = "部分开始菜单项目不可用"; }
             }
+            cancel.ThrowIfCancellationRequested();
+            if (isolated || result.Items.Count >= limit) return result;
+            if (result.Items.Count > 0 && progress != null && (indexed || everything != null)) progress(result.Items.ToArray());
+            int localCount = result.Items.Count;
+            if (everything != null)
+            {
+                try { add(Everything(everything, query, limit, cancel)); }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception) { result.Note = "Everything 不可用"; }
+            }
+            cancel.ThrowIfCancellationRequested();
+            if (indexed && result.Items.Count == localCount && result.Items.Count < limit)
+            {
+                try { add(Windows(query, limit)); }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception) { result.Note = "索引不可用，已保留本地结果"; }
+            }
+            return result;
         }
 
         private static IEnumerable<string> ReadDirectory(string folder)
@@ -73,7 +110,7 @@ namespace SoulDesk.DesktopGrid
                 }
         }
 
-        private static List<string> Windows(string query)
+        private static List<string> Windows(string query, int limit)
         {
             string escaped = query.Replace("'", "''").Replace("[", "[[]").Replace("%", "[%]").Replace("_", "[_]");
             var result = new List<string>();
@@ -83,7 +120,7 @@ namespace SoulDesk.DesktopGrid
                 using (var command = connection.CreateCommand())
                 {
                     command.CommandTimeout = 4;
-                    command.CommandText = "SELECT TOP 100 System.ItemPathDisplay FROM SYSTEMINDEX WHERE System.ItemNameDisplay LIKE '%" +
+                    command.CommandText = "SELECT TOP " + limit + " System.ItemPathDisplay FROM SYSTEMINDEX WHERE System.ItemNameDisplay LIKE '%" +
                         escaped + "%' OR System.ItemPathDisplay LIKE '%" + escaped + "%'";
                     using (var rows = command.ExecuteReader())
                         while (rows.Read())
@@ -93,7 +130,7 @@ namespace SoulDesk.DesktopGrid
             return result;
         }
 
-        private static string[] Everything(string executable, string query)
+        private static string[] Everything(string executable, string query, int limit, System.Threading.CancellationToken cancel)
         {
             if (!File.Exists(executable)) throw new FileNotFoundException();
             if (query.IndexOfAny(new[] { '"', '\r', '\n', '<', '>', '|', ':' }) >= 0 ||
@@ -103,21 +140,25 @@ namespace SoulDesk.DesktopGrid
             string output = Path.Combine(Path.GetTempPath(), "SoulDesk-ES-" + Guid.NewGuid().ToString("N") + ".txt");
             try
             {
-                string args = "-n 100 -export-txt \"" + output + "\" \"" + query.Replace("\\", "\\\\") + "\"";
+                string args = "-n " + limit + " -export-txt \"" + output + "\" \"" + query.Replace("\\", "\\\\") + "\"";
                 using (var process = Process.Start(new ProcessStartInfo(executable, args)
                 {
                     CreateNoWindow = true, UseShellExecute = false
                 }))
                 {
-                    if (!process.WaitForExit(2800))
+                    var timer = Stopwatch.StartNew();
+                    while (!process.WaitForExit(100))
                     {
+                        if (!cancel.IsCancellationRequested && timer.ElapsedMilliseconds < 2800) continue;
                         process.Kill();
+                        process.WaitForExit(500);
+                        cancel.ThrowIfCancellationRequested();
                         throw new TimeoutException();
                     }
                     if (process.ExitCode != 0)
                         throw new IOException();
                 }
-                return File.ReadAllLines(output, System.Text.Encoding.UTF8)
+                return File.ReadLines(output, System.Text.Encoding.UTF8).Take(limit)
                     .Where(line => line.Length != 0).Select(line => line.Trim('"')).ToArray();
             }
             finally

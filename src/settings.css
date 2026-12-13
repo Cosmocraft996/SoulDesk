@@ -201,6 +201,117 @@
 .desktop-grid-settings input[type="text"] { max-width: min(205px, 29vw); }
 .desktop-grid-settings .settings-item-actions select { max-width: min(205px, 29vw); }
 .desktop-grid-settings .settings-item p { overflow-wrap: anywhere; }
+.desktop-grid-settings { container-type: inline-size; }
+.desktop-grid-settings :is(.settings-item, .grid-bar, .grid-fold) { min-width: 0; }
+.desktop-grid-settings .settings-item-actions { max-width: 59cqw; }
+.desktop-grid-settings .settings-item-actions :is(input, select):not([type="checkbox"]) { font-size: 12px; }
+.desktop-grid-settings input[type="color"] { width: 42px; height: 30px; padding: 2px; cursor: pointer; }
+.desktop-grid-settings input[type="text"].grid-rule { width: 31cqw; max-width: 310px; }
+.desktop-grid-settings .notice.error { position: sticky; top: 4px; z-index: 2; background: var(--app-card); }
+.desktop-grid-settings :is(.grid-fold, .grid-collection, .grid-empty p):focus { outline: 2px solid var(--app-focus); outline-offset: 2px; }
+.grid-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.grid-bar :is(h2, span) { margin-inline-end: auto; }
+.grid-bar h2 { font-size: 14px; }
+.grid-bar h2 small { padding: 2px 6px; background: var(--app-control); border-radius: 10px; }
+.grid-bar button, .grid-themes button, .grid-tabs button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 6px 10px; font-size: 12px;
+}
+.grid-collection { margin: 18px 0 14px; }
+.grid-boxes {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 185px), 1fr));
+  gap: 8px; max-height: 210px; overflow: auto; margin: 8px -3px -3px; padding: 3px;
+}
+.grid-boxes > button {
+  display: flex; gap: 11px; align-items: center; padding: 12px; border-radius: 10px;
+  text-align: left; background: var(--app-card); border-color: var(--app-line); min-width: 0;
+}
+.grid-boxes > button:hover, .grid-fold > summary:hover { background: var(--app-hover); }
+.grid-boxes > button[aria-pressed="true"] {
+  border-color: var(--app-accent); background: var(--app-selected); box-shadow: inset 0 0 0 1px var(--app-accent);
+}
+.grid-box-icon {
+  width: 34px; height: 34px; flex: none; overflow: hidden; display: grid; place-items: center;
+  border-radius: 9px; color: var(--app-accent); background: var(--app-control); font-size: 18px;
+}
+.grid-boxes button > span:nth-child(2), .grid-file-list label > span { min-width: 0; flex: 1; }
+.grid-boxes :is(strong, small), .grid-file-list :is(b, small) {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.grid-boxes strong, .grid-file-list b { font-weight: 600; }
+.grid-boxes small, .grid-file-list small { margin-top: 3px; color: var(--app-muted); }
+.grid-empty {
+  padding: 28px 20px; margin: 10px 0; border: 1px dashed var(--app-control-border);
+  border-radius: 11px; text-align: center; background: var(--app-card);
+}
+.grid-empty strong { display: block; margin: 8px 0 4px; font-size: 15px; }
+.grid-empty p, .grid-explain, .grid-file-list p, .grid-bar span { font-size: 12px; color: var(--app-muted); }
+.grid-explain, .grid-file-list p { padding: 10px 14px; }
+.grid-edit { padding: 12px; background: var(--app-control); border-radius: 8px; }
+.grid-collection .grid-edit { margin-top: 10px; }
+.grid-edit input { flex: 1 1 130px; }
+.grid-edit input + input { flex-grow: 2; }
+.grid-tabs, .grid-themes { display: flex; flex-wrap: wrap; gap: 4px; }
+.grid-tabs { margin-bottom: 8px; }
+.grid-tabs button { overflow-wrap: anywhere; }
+.grid-tabs button, .grid-themes button { border-color: transparent; background: transparent; }
+.grid-tabs button[aria-pressed="true"], .grid-themes button[aria-pressed="true"] {
+  background: var(--app-selected); border-color: var(--app-accent); color: var(--app-accent);
+}
+.grid-common { margin-bottom: 10px; }
+.grid-fold { margin-bottom: 8px; border-radius: 10px; border: 1px solid var(--app-line); background: var(--app-card); }
+.grid-fold > summary {
+  display: flex; gap: 12px; align-items: center; padding: 14px 16px; border-radius: inherit;
+  cursor: pointer; list-style: none; user-select: none;
+}
+.grid-fold > summary strong { font-size: 13px; font-weight: 600; }
+.grid-fold > summary span { margin-inline-start: auto; font-size: 12px; }
+.grid-fold > summary :is(svg, span) { color: var(--app-muted); }
+.grid-fold[open] > summary svg:last-child { transform: rotate(180deg); }
+.grid-fold > div { border-top: 1px solid var(--app-line); }
+.grid-fold .settings-item { grid-template-columns: minmax(0, 1fr) auto; padding-left: 45px; min-height: 50px; }
+.grid-fold .settings-item-icon { display: none; }
+.grid-fold .settings-item strong { font-weight: 500; }
+.grid-remove { justify-content: space-between; padding: 8px 0; }
+.grid-remove span { max-width: 65%; overflow-wrap: anywhere; }
+.grid-remove button { background: transparent; border-color: transparent; }
+.grid-remove button:hover { border-color: var(--app-line); background: var(--app-card); }
+.grid-remove .grid-danger { margin-inline-start: auto; color: var(--app-danger); }
+.grid-picker { padding: 12px; border-block: 1px solid var(--app-line); background: var(--app-rail); }
+.grid-picker .grid-bar strong { margin-right: auto; }
+.grid-picker input[type="search"] { font-size: 12px; padding: 6px 9px; width: min(220px, 50%); }
+.grid-file-list { max-height: 245px; overflow: auto; margin: 10px 0; border-radius: 7px; background: var(--app-card); }
+.grid-file-list label { display: flex; align-items: center; gap: 10px; padding: 8px 12px; cursor: pointer; }
+.grid-file-list label:hover { background: var(--app-hover); }
+.grid-file-list label:has(input:checked) { background: var(--app-selected); }
+.grid-file-list label > small { max-width: 32%; }
+.grid-categories { margin-top: 10px; display: grid; gap: 6px; }
+.grid-categories > div, .grid-categories label, .grid-key { display: flex; align-items: center; gap: 8px; }
+.grid-categories > div { flex-wrap: wrap; justify-content: space-between; }
+.grid-categories select { max-width: 50%; font-size: 12px; }
+.grid-categories small, .grid-key small, .grid-displays p { color: var(--app-muted); font-size: 12px; }
+.grid-key { flex-wrap: wrap; justify-content: flex-end; }
+.grid-key button[aria-pressed="true"] { outline: 2px solid var(--app-focus); }
+.grid-key small { max-width: 100%; text-align: right; }
+.grid-displays { text-align: center; padding: 16px 12px; overflow-wrap: anywhere; }
+.grid-displays p { margin: 4px 0 0; }
+.grid-screen-map { max-width: 100%; position: relative; margin: 0 auto 12px; }
+.grid-screen-map button {
+  position: absolute; display: grid; place-items: center; min-width: 0; min-height: 0; overflow: hidden;
+  padding: 0; border: 2px solid var(--app-line); background: var(--app-rail); font-size: 16px;
+}
+.grid-screen-map button[aria-pressed="true"] { border-color: var(--app-accent); background: var(--app-selected); }
+.grid-screen-map i { position: absolute; border: 1px solid var(--app-accent); background: var(--app-accent); opacity: .3; border-radius: 2px; }
+.grid-screen-map b { position: relative; }
+@container (max-width: 490px) {
+  .desktop-grid-settings .settings-item { grid-template-columns: minmax(0, 1fr) auto; padding: 11px; }
+  .desktop-grid-settings .settings-item-icon { display: none; }
+  .desktop-grid-settings .settings-item-actions { max-width: 49cqw; }
+  .desktop-grid-settings .settings-item-actions :is(select, input[type="text"]) { max-width: 46cqw; }
+  .desktop-grid-settings .settings-item:has(.grid-themes, .grid-rule) { grid-template-columns: 1fr; }
+  .desktop-grid-settings .settings-item-actions:has(.grid-themes, .grid-rule) { max-width: none; justify-content: start; }
+  .desktop-grid-settings .settings-item-actions input.grid-rule { max-width: none; width: 100%; }
+  .grid-fold > summary { padding: 12px; gap: 8px; }
+}
 .settings-switch { display: inline-grid; align-items: center; position: relative; }
 .settings-switch input {
   appearance: none;

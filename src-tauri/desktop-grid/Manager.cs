@@ -31,6 +31,13 @@ namespace SoulDesk.DesktopGrid
         internal GridManager(GridApplication app)
         {
             this.app = app;
+            // 正式宿主只需要一个消息窗口调度操作、托管文件选择器，管理界面在 SoulDesk 设置中。
+            if (app.Hosted)
+            {
+                ShowInTaskbar = false;
+                CreateHandle();
+                return;
+            }
             Text = "SoulDesk · 桌面格子";
             ClientSize = new Size(860, 610);
             MinimumSize = new Size(690, 450);
@@ -102,7 +109,7 @@ namespace SoulDesk.DesktopGrid
                 }));
                 gridMenu.Items.Add(app.MenuItem("底色与透明度", () => EditAppearance(app, this, box.Id)));
                 gridMenu.Items.Add(BindingMenu(box));
-                gridMenu.Items.Add(app.MenuItem("整理规则", () => EditRules(app, this, tab.Id)));
+                if (tab.AcceptsReferences) gridMenu.Items.Add(app.MenuItem("整理规则", () => EditRules(app, this, tab.Id)));
                 if (tab.Folder != null)
                     gridMenu.Items.Add(app.MenuItem("在资源管理器打开映射目录", () => app.Open(tab.Folder)));
                 gridMenu.Items.Add(new ToolStripSeparator());
@@ -117,7 +124,7 @@ namespace SoulDesk.DesktopGrid
             {
                 if (!refreshing) UpdateSelection();
                 var row = list.SelectedItem as GridRow;
-                addItems.Enabled = row != null && row.Tab.Folder == null;
+                addItems.Enabled = row != null && row.Tab.AcceptsReferences;
                 more.Enabled = row != null;
             };
 
@@ -139,9 +146,7 @@ namespace SoulDesk.DesktopGrid
             var organizeRows = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
                 WrapContents = false, AutoScroll = true };
             organizeRows.Controls.Add(SettingRow("一键整理", "按格子的归类规则预览待整理的桌面项目。",
-                ActionButton("预览整理", () => Categorize(false), true)));
-            organizeRows.Controls.Add(SettingRow("搬移原文件", "同盘内移动到格子的文件夹，整理历史可撤回。",
-                ActionButton("预览搬移", () => Categorize(true))));
+                ActionButton("预览整理", Categorize, true)));
             organizeRows.Controls.Add(SettingRow("整理历史", "查看原路径、目标和结果，或将项目恢复到原路径。",
                 ActionButton("查看历史", ShowOrganizationHistory)));
             organizeRows.Controls.Add(SettingRow("撤销整理", "恢复上一次可撤销的布局变更。", undo));
@@ -152,8 +157,7 @@ namespace SoulDesk.DesktopGrid
                 foreach (Control row in organizeRows.Controls) row.Width = Math.Max(0, organizeRows.ClientSize.Width - 4);
             };
 
-            Control[] pages = app.Hosted ? new Control[] { grids, organize } :
-                new Control[] { grids, organize, CreateSettingsPage() };
+            Control[] pages = { grids, organize, CreateSettingsPage() };
             var names = new[] { "桌面格子", "桌面整理", "设置" };
             var tabs = new Button[pages.Length];
             selectPage = index =>
@@ -180,8 +184,6 @@ namespace SoulDesk.DesktopGrid
                 nav.Controls.Add(button);
                 content.Controls.Add(pages[i]);
             }
-            if (app.Hosted)
-                nav.Controls.Add(ActionButton("桌面格子设置", () => app.ShowSettings()));
             content.Controls.Add(status);
             content.Controls.Add(header);
             layout.Controls.Add(nav, 0, 0);
@@ -202,6 +204,7 @@ namespace SoulDesk.DesktopGrid
 
         internal void RefreshState()
         {
+            if (app.Hosted) return;
             status.Text = app.Status + (!app.Isolated && !app.Hotkey ? " · 搜索快捷键未注册，可从菜单进入" : "");
             toggle.Text = app.Active ? "暂停格子" : "启用格子";
             undo.Enabled = app.Store.CanUndo;
@@ -239,7 +242,7 @@ namespace SoulDesk.DesktopGrid
         private void PickSelected()
         {
             var row = list.SelectedItem as GridRow;
-            if (row != null && row.Tab.Folder == null) PickItems(app, this, row.Tab.Id);
+            if (row != null && row.Tab.AcceptsReferences) PickItems(app, this, row.Tab.Id);
         }
 
         private static Button ActionButton(string text, Action action, bool primary = false)
@@ -299,8 +302,11 @@ namespace SoulDesk.DesktopGrid
                 }
                 if (!app.TestPath(folder)) { app.Report("请选择可访问的本地目录。"); return; }
             }
-            string name = GridLook.Prompt(owner, mapped ? "映射目录" : "新建格子", "输入格子名称",
-                mapped ? new DirectoryInfo(folder).Name : "新格子", 64);
+            string name = mapped ? new DirectoryInfo(folder).Name : "新格子";
+            if (app.Hosted)
+                name = name.Substring(0, Math.Min(64, name.Length));
+            else
+                name = GridLook.Prompt(owner, mapped ? "映射目录" : "新建格子", "输入格子名称", name, 64);
             if (!string.IsNullOrWhiteSpace(name))
                 app.Edit(state =>
                 {
@@ -312,25 +318,30 @@ namespace SoulDesk.DesktopGrid
 
         internal void OpenGridAction(string action, string tabId)
         {
-            if (action == "settings" || action == "file-settings" || action == "feature-settings")
-            {
-                string page = action == "file-settings" ? "FileDisplaySettings" :
-                    action == "feature-settings" ? "FeatureWidgets" : null;
-                if (!app.ShowSettings(page))
-                {
-                    app.ShowManager();
-                    selectPage(app.Hosted ? 0 : 2);
-                }
-                return;
-            }
             if (action == "search")
             {
                 app.ShowSearch();
                 return;
             }
+            if (app.Hosted)
+            {
+                if (action == "map") CreateGrid(app, this, true);
+                else app.ShowSettings(action, tabId);
+                return;
+            }
+            if (action == "settings" || action == "file-settings" || action == "search-settings")
+            {
+                string page = action == "file-settings" ? "FileDisplaySettings" : action == "search-settings" ? "SearchSettings" : null;
+                if (!app.ShowSettings(page))
+                {
+                    app.ShowManager();
+                    selectPage(2);
+                }
+                return;
+            }
             app.ShowManager();
             if (action == "organization") selectPage(1);
-            else if (action == "stack-rules" && !app.Hosted)
+            else if (action == "stack-rules")
             {
                 selectPage(2);
                 selectSettingsSection(2);
@@ -346,8 +357,7 @@ namespace SoulDesk.DesktopGrid
                 case "rules": EditRules(app, this, tabId); break;
                 case "appearance": if (row != null) EditAppearance(app, this, row.Box.Id); break;
                 case "stack-rules": StackRules(); break;
-                case "preview-organize": selectPage(1); Categorize(false); break;
-                case "preview-move": selectPage(1); Categorize(true); break;
+                case "preview-organize": selectPage(1); Categorize(); break;
             }
         }
 
@@ -361,17 +371,18 @@ namespace SoulDesk.DesktopGrid
                     OpenGridAction(action, null);
                     break;
                 case "organization-history":
-                    OpenGridAction("organization", null);
+                    if (!app.Hosted) OpenGridAction("organization", null);
                     ShowOrganizationHistory();
                     break;
                 case "organization-rule":
+                    if (app.Hosted) { app.ShowSettings("organization"); break; }
                     OpenGridAction("manager", null);
                     var row = list.SelectedItem as GridRow;
                     if (row != null) EditRules(app, this, row.Tab.Id);
                     else app.Report("请先选择要修改归类规则的格子。");
                     break;
                 case "capsule-overrides-reset":
-                    app.ShowManager();
+                    if (!app.Hosted) app.ShowManager();
                     if (MessageBox.Show(this, "让所有格子的展开方式、方向和胶囊宽度恢复跟随全局设置？",
                         "恢复全局设置", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
                         app.Edit(state =>
@@ -385,11 +396,11 @@ namespace SoulDesk.DesktopGrid
                         }, true);
                     break;
                 case "display-move-all":
-                    app.ShowManager();
+                    if (!app.Hosted) app.ShowManager();
                     ChooseDisplayForAll();
                     break;
                 case "background-clear-overrides":
-                    app.ShowManager();
+                    if (!app.Hosted) app.ShowManager();
                     if (MessageBox.Show(this, "清除所有格子的独立背景，让它们恢复跟随全局设置？",
                         "清除独立背景", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
                         app.Edit(state =>
@@ -405,12 +416,12 @@ namespace SoulDesk.DesktopGrid
                     break;
                 case "backup-export":
                 case "backup-import":
-                    app.ShowManager();
+                    if (!app.Hosted) app.ShowManager();
                     Transfer(action == "backup-export");
                     break;
                 case "everything-pick":
                     if (app.Isolated) return;
-                    app.ShowManager();
+                    if (!app.Hosted) app.ShowManager();
                     using (var picker = new OpenFileDialog { FileName = "es.exe", Filter = "Everything CLI (es.exe)|es.exe" })
                         if (picker.ShowDialog(this) == DialogResult.OK)
                         {
@@ -528,7 +539,7 @@ namespace SoulDesk.DesktopGrid
         internal static void EditRules(GridApplication app, IWin32Window owner, string tabId)
         {
             var tab = app.Store.State.Tabs().SingleOrDefault(item => item.Id == tabId);
-            if (tab == null) return;
+            if (tab == null || !tab.AcceptsReferences) return;
             string rule = GridLook.Prompt(owner, "自动归类规则", "用分号分隔规则，例如 *.lnk;报告*.pdf", tab.Rules, 512);
             if (rule != null)
                 app.Edit(state => state.Tabs().Single(item => item.Id == tabId).Rules = rule, true);
@@ -566,36 +577,31 @@ namespace SoulDesk.DesktopGrid
                 app.Edit(state => state.RemoveTab(box, tab), true);
         }
 
-        private void Categorize(bool move)
+        private void Categorize()
         {
-            var changes = app.ProposeDesktopOrganization(move);
+            var changes = app.ProposeDesktopOrganization();
             if (changes == null) return;
             if (changes.Count == 0)
             {
                 app.Report("没有匹配项。可从格子菜单设置自动归类规则。");
                 return;
             }
-            var rows = move ? app.Organization.Plan(changes).Select(item =>
-                item.Source + "  →  " + item.Destination).ToArray() :
-                changes.Select(change => change.Key.Name + "  →  " + change.Value.Name).ToArray();
-            using (var dialog = Selection(move ? "搬移预览 · 保留整理历史" : "一键整理预览", rows, checkboxes: true))
+            var rows = changes.Select(change => change.Key.Name + "  →  " + change.Value.Name).ToArray();
+            using (var dialog = Selection("一键整理预览", rows, checkboxes: true))
             {
                 var checkedRows = (CheckedListBox)dialog.Pick;
                 for (int i = 0; i < rows.Length; i++) checkedRows.SetItemChecked(i, true);
-                dialog.Confirm.Text = move ? "搬移勾选的原文件" : "应用分组";
+                dialog.Confirm.Text = "应用分组";
                 if (dialog.ShowDialog(this) == DialogResult.OK)
                 {
                     var selected = checkedRows.CheckedIndices.Cast<int>().Select(index => changes[index])
                         .ToDictionary(change => change.Key.Id, change => change.Value.Id, StringComparer.OrdinalIgnoreCase);
-                    var refreshed = app.ProposeDesktopOrganization(move);
+                    var refreshed = app.ProposeDesktopOrganization();
                     if (refreshed == null) return;
                     var current = refreshed.Where(change =>
                         selected.ContainsKey(change.Key.Id) && selected[change.Key.Id] == change.Value.Id).ToList();
                     if (current.Count > 0)
-                    {
-                        if (move) app.MoveOriginals(current);
-                        else app.Edit(state => GridApplication.Apply(state, current), true);
-                    }
+                        app.Edit(state => GridApplication.Apply(state, current), true);
                     else app.Report("所选项目已变更，请重新预览。");
                 }
             }
@@ -723,7 +729,7 @@ namespace SoulDesk.DesktopGrid
             if (disposing && !resourcesDisposed)
             {
                 resourcesDisposed = true;
-                Font.Dispose();
+                if (!app.Hosted) Font.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -743,127 +749,11 @@ namespace SoulDesk.DesktopGrid
                 get
                 {
                     return (Box.Hidden ? "已隐藏  ·  " : "") + (Box.Tabs.Count > 1 ? "格子组  ·  " : "") +
-                        (Tab.Folder == null ? Tab.Items.Count + " 个项目" : Tab.Folder);
+                        (Tab.Search ? "搜索格子" : Tab.Folder == null ? Tab.Items.Count + " 个项目" : Tab.Folder);
                 }
             }
             public override string ToString() { return Tab.Name + "  ·  " + Description; }
         }
     }
 
-    internal sealed class GridSearch : Form
-    {
-        private readonly GridApplication app;
-        private readonly TextBox query;
-        private readonly ListBox results;
-        private readonly Label status;
-        private readonly Timer delay;
-        private int generation;
-        private bool searching;
-
-        internal GridSearch(GridApplication app)
-        {
-            this.app = app;
-            Text = "SoulDesk · 全局搜索";
-            ClientSize = new Size(680, 440);
-            MinimumSize = new Size(450, 220);
-            StartPosition = FormStartPosition.CenterScreen;
-            BackColor = GridLook.Canvas;
-            ForeColor = GridLook.Text;
-            Font = GridLook.Font(11);
-            query = new TextBox { AccessibleName = "搜索文件或快捷方式", BorderStyle = BorderStyle.FixedSingle,
-                Dock = DockStyle.Fill, BackColor = GridLook.Panel, ForeColor = GridLook.Text, MaxLength = 120 };
-            var top = new Panel { Dock = DockStyle.Top, Height = 54, Padding = new Padding(15, 14, 15, 8) };
-            top.Controls.Add(query);
-            status = new Label { Dock = DockStyle.Bottom, Height = 34, Padding = new Padding(15, 7, 6, 0), ForeColor = GridLook.Muted,
-                Text = "输入文件名或路径。Enter 打开，Esc 关闭。" };
-            results = new ListBox { Dock = DockStyle.Fill, BackColor = GridLook.Panel, ForeColor = GridLook.Text,
-                BorderStyle = BorderStyle.None, HorizontalScrollbar = true };
-            var body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(15, 0, 15, 0) };
-            body.Controls.Add(results);
-            Controls.Add(body);
-            Controls.Add(status);
-            Controls.Add(top);
-            delay = new Timer { Interval = 235 };
-            delay.Tick += (sender, args) => { delay.Stop(); Search(); };
-            query.TextChanged += (sender, args) => { generation++; delay.Stop(); delay.Start(); };
-            query.KeyDown += Navigate;
-            results.KeyDown += Navigate;
-            results.DoubleClick += (sender, args) => OpenResult();
-            Shown += (sender, args) => query.Focus();
-        }
-
-        private void Navigate(object sender, KeyEventArgs args)
-        {
-            switch (args.KeyCode)
-            {
-                case Keys.Escape: Close(); break;
-                case Keys.Enter: OpenResult(); break;
-                case Keys.Down: if (results.Items.Count != 0) results.SelectedIndex = Math.Min(results.Items.Count - 1, results.SelectedIndex + 1); break;
-                case Keys.Up: if (results.SelectedIndex > 0) results.SelectedIndex--; break;
-                default: return;
-            }
-            args.Handled = true;
-            args.SuppressKeyPress = true;
-        }
-
-        private void OpenResult()
-        {
-            var item = results.SelectedItem as SearchResult;
-            if (item != null) app.Open(item.Path);
-        }
-
-        private async void Search()
-        {
-            string term = query.Text.Trim();
-            int request = generation;
-            if (searching)
-            {
-                delay.Start();
-                return;
-            }
-            results.Items.Clear();
-            if (term.Length == 0)
-            {
-                status.Text = "输入文件名或路径。Enter 打开，Esc 关闭。";
-                return;
-            }
-            status.Text = "正在搜索…";
-            var local = app.DesktopItems().Select(item => item.Id).Concat(app.Store.State.Tabs()
-                .SelectMany(tab => tab.Items.Concat(tab.Folder == null ? new string[0] : new[] { tab.Folder })))
-                .Where(app.TestPath).ToArray();
-            bool isolated = app.Isolated;
-            bool indexed = !isolated && app.Store.State.SearchIndexed;
-            string everything = isolated ? null : app.Store.State.EverythingCli;
-            searching = true;
-            SearchBatch search;
-            try { search = await Task.Run(() => SearchIndex.Find(term, local, isolated, indexed, everything)); }
-            finally { searching = false; }
-            if (IsDisposed || request != generation) return;
-            results.Items.AddRange(search.Items.ToArray());
-            if (results.Items.Count > 0) results.SelectedIndex = 0;
-            status.Text = results.Items.Count + " 项" + (string.IsNullOrEmpty(search.Note) ? "" : "  ·  " + search.Note);
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                delay.Dispose();
-                Font.Dispose();
-            }
-            base.Dispose(disposing);
-        }
-    }
-
-    internal sealed class SearchResult
-    {
-        internal string Path;
-        public override string ToString() { return System.IO.Path.GetFileName(Path) + "  ·  " + Path; }
-    }
-
-    internal sealed class SearchBatch
-    {
-        internal readonly List<SearchResult> Items = new List<SearchResult>();
-        internal string Note;
-    }
 }

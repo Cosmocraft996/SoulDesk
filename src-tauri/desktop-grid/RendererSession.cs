@@ -11,6 +11,8 @@ namespace SoulDesk.DesktopGrid
     {
         public GridBox Box;
         public int X, Y, Width, Height, LogicalWidth, LogicalHeight;
+        internal GridDisplayInfo Display;
+        internal bool Offline;
 
         internal static GridRenderBox At(GridBox box, Rectangle bounds, Size? logicalSize = null)
         {
@@ -41,6 +43,7 @@ namespace SoulDesk.DesktopGrid
         public string DefaultCollapseMode = GridBox.Smart;
         public GridDisplayInfo[] Displays = new GridDisplayInfo[0];
         public string CapsuleBar;
+        public string[] CapsuleOrder = new string[0];
         public int CapsuleSpacing = 8;
         public bool CoordinatedMove = true;
         public GridStackRule[] StackRules = new GridStackRule[0];
@@ -49,6 +52,7 @@ namespace SoulDesk.DesktopGrid
         public GridRenderBox[] Boxes = new GridRenderBox[0];
         public string[] Files = new string[0];
         public string Completed;
+        public string LastAction;
         public string[] Accepted = new string[0];
         public string Error;
     }
@@ -57,6 +61,12 @@ namespace SoulDesk.DesktopGrid
     {
         public string Id, Name;
         public bool Primary;
+        public int X, Y, Width, Height, Scale = 100;
+        internal Rectangle Work;
+        internal System.Windows.Forms.Screen Screen;
+
+        internal int Pixels(int units) { return (int)Math.Round(units * Scale / 100.0); }
+        internal int Logical(int pixels) { return (int)Math.Round(pixels * 100.0 / Scale); }
     }
 
     public sealed class GridRendererPulse
@@ -79,6 +89,7 @@ namespace SoulDesk.DesktopGrid
         public string Before;
         public string Target;
         public string[] ExpectedTabs;
+        public string[] CapsuleOrder;
         public string[] Paths;
         public string[] DisplayOrder;
         public bool? Collapsed;
@@ -181,13 +192,14 @@ namespace SoulDesk.DesktopGrid
             lease.RendererImage = renderer.MainModule.FileName;
         }
 
-        internal void SetVisible()
+        internal void SetVisible(bool visible = true)
         {
-            if (state.Visible)
+            if (state.Visible == visible)
                 return;
-            state.Visible = true;
+            state.Visible = visible;
             state.Revision++;
-            LocalJson.Write(stateFile, state);
+            try { LocalJson.Write(stateFile, state); }
+            catch { state.Visible = !visible; state.Revision--; throw; }
         }
 
         internal void PublishSettings(GridState preferences, bool isolated, bool focus = false, string page = null,
@@ -227,7 +239,7 @@ namespace SoulDesk.DesktopGrid
         internal void Publish(IEnumerable<GridRenderBox> boxes, IEnumerable<string> files, bool visible,
             string defaultCollapseMode = GridBox.Smart, GridDisplayInfo[] displays = null,
             string capsuleBar = null, int capsuleSpacing = 8, bool coordinatedMove = true, GridStackRule[] stackRules = null,
-            Dictionary<string, string> preferences = null)
+            Dictionary<string, string> preferences = null, string[] capsuleOrder = null)
         {
             state.Boxes = boxes.ToArray();
             state.Files = files.Where(References.IsLocalPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -235,6 +247,7 @@ namespace SoulDesk.DesktopGrid
             state.DefaultCollapseMode = defaultCollapseMode;
             state.Displays = displays ?? new GridDisplayInfo[0];
             state.CapsuleBar = capsuleBar;
+            state.CapsuleOrder = capsuleOrder ?? new string[0];
             state.CapsuleSpacing = capsuleSpacing;
             state.CoordinatedMove = coordinatedMove;
             state.StackRules = stackRules ?? new GridStackRule[0];
@@ -248,13 +261,14 @@ namespace SoulDesk.DesktopGrid
         {
             // 连续替换可能具有相同的写入时间。操作请求只按会话和唯一编号去重。
             if (!File.Exists(requestFile)) return false;
-            var request = LocalJson.TryRead<GridRenderRequest>(requestFile);
+            var request = LocalJson.TryRead<GridRenderRequest>(requestFile, consume: true);
             Guid requestId;
             if (request == null || request.Version != state.Version || request.Session != state.Session ||
                 !Guid.TryParseExact(request.Id, "N", out requestId) || request.Id == state.Completed)
                 return false;
 
             state.Completed = request.Id;
+            state.LastAction = request.Action != null && request.Action.Length < 32 ? request.Action : null;
             state.Accepted = new string[0];
             state.Error = null;
             try
@@ -263,6 +277,7 @@ namespace SoulDesk.DesktopGrid
                     return true;
             }
             catch (IOException error) { state.Error = error.Message; }
+            catch (InvalidDataException error) { state.Error = error.Message; }
             catch (UnauthorizedAccessException error) { state.Error = error.Message; }
             catch (InvalidOperationException error) { state.Error = error.Message; }
             LocalJson.Write(stateFile, state);
@@ -276,6 +291,13 @@ namespace SoulDesk.DesktopGrid
                 throw new InvalidOperationException("格子已更新，请重新操作。");
             if (state.SettingsOnly)
                 return ApplySettingsRequest(store, request, state.Isolated, state.Displays, show);
+            if (request.Action == "capsule-order")
+            {
+                if (request.CapsuleOrder == null || !request.CapsuleOrder.Contains(request.Box))
+                    throw new InvalidOperationException("胶囊排列缺少拖动来源。");
+                store.Change(next => next.OrderCapsules(request.CapsuleOrder), true);
+                return true;
+            }
             if (request.Action == "activate" || request.Action == "collapse" || request.Action == "detach" ||
                 request.Action == "merge" || request.Action == "reorder" || request.Action == "collapse-mode")
                 return ApplyBox(store, request);
@@ -291,7 +313,7 @@ namespace SoulDesk.DesktopGrid
                     request.Setting == "new" || request.Setting == "map" ||
                     request.Setting == "rules" || request.Setting == "pick" || request.Setting == "appearance" ||
                     request.Setting == "organization" || request.Setting == "stack-rules" || request.Setting == "settings" ||
-                    request.Setting == "file-settings" || request.Setting == "feature-settings";
+                    request.Setting == "file-settings" || request.Setting == "search-settings" || request.Setting == "layout";
                 if (!known || !state.Boxes.Any(box => box.Box.Id == request.Box &&
                     box.Box.Tabs.Any(tab => tab.Id == request.Tab)))
                     throw new InvalidOperationException("格子菜单入口已失效。");
@@ -407,6 +429,9 @@ namespace SoulDesk.DesktopGrid
             {
                 var current = next.Boxes.Single(item => item.Id == request.Box);
                 var tab = current.Tabs.Single(item => item.Id == request.Tab);
+                if (tab.Search && (request.Setting == "list" || request.Setting == "sort" || request.Setting == "icon-size" ||
+                    request.Setting == "stack" || request.Setting == "stack-settings" || request.Setting == "folder-open"))
+                    throw new InvalidOperationException("搜索格子不支持文件设置。");
                 switch (request.Setting)
                 {
                     case "name":
@@ -565,11 +590,11 @@ namespace SoulDesk.DesktopGrid
         private static string[] ApplyMembers(GridStore store, GridRenderRequest request, string[] allowedFiles)
         {
             var tab = store.State.Tabs().SingleOrDefault(item => item.Id == request.Tab);
-            if (tab == null || tab.Folder != null || request.Paths == null ||
+            if (tab == null || !tab.AcceptsReferences || request.Paths == null ||
                 request.Paths.Length == 0 || request.Paths.Length > 4096)
                 throw new InvalidOperationException("格子或项目无效。");
 
-            var allowed = new HashSet<string>(request.Action == "release" ? tab.Items : allowedFiles.AsEnumerable(),
+            var allowed = new HashSet<string>(request.Action == "group" ? allowedFiles.AsEnumerable() : tab.Items,
                 StringComparer.OrdinalIgnoreCase);
             var items = request.Paths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (items.Any(item => !allowed.Contains(item)))
@@ -579,26 +604,18 @@ namespace SoulDesk.DesktopGrid
                 if (items.Any(item => !File.Exists(item) && !Directory.Exists(item)) ||
                     (request.Before != null && !tab.Items.Contains(request.Before, StringComparer.OrdinalIgnoreCase)))
                     throw new InvalidOperationException("原文件或放置位置已经改变。");
-                var order = request.DisplayOrder;
-                if (order != null)
-                {
-                    var existing = new HashSet<string>(tab.Items, StringComparer.OrdinalIgnoreCase);
-                    if (order.Length > existing.Count || order.Distinct(StringComparer.OrdinalIgnoreCase).Count() != order.Length ||
-                        order.Any(path => !existing.Contains(path)))
-                        throw new InvalidOperationException("格子显示顺序已变更，请重新拖动。");
-                }
-                if (items.Contains(request.Before, StringComparer.OrdinalIgnoreCase))
-                    return items;
-                store.Change(next =>
-                {
-                    if (order != null)
-                    {
-                        var target = next.Tabs().Single(entry => entry.Id == request.Tab);
-                        target.Items = order.Concat(target.Items).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                        target.ChangeSort("manual");
-                    }
-                    next.Attach(request.Tab, items, request.Before);
-                }, true);
+                if (!items.Contains(request.Before, StringComparer.OrdinalIgnoreCase))
+                    store.Change(next => next.Attach(request.Tab, items, request.Before, request.DisplayOrder), true);
+            }
+            else if (request.Action == "transfer")
+            {
+                var destination = store.State.Boxes.Where(box => !box.Hidden).SelectMany(box => box.Tabs)
+                    .FirstOrDefault(target => target.Id == request.Target && target.Id != tab.Id && target.AcceptsReferences);
+                var available = new HashSet<string>(allowedFiles, StringComparer.OrdinalIgnoreCase);
+                if (destination == null || items.Any(path => !available.Contains(path) ||
+                    (!File.Exists(path) && !Directory.Exists(path))))
+                    throw new InvalidOperationException("文件或目标格子已经改变。");
+                store.Change(next => next.Attach(destination.Id, items), true);
             }
             else if (request.Action == "release")
                 store.Change(next => next.Release(items), true);

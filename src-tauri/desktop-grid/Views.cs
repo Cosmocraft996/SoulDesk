@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Linq;
@@ -140,14 +141,14 @@ namespace SoulDesk.DesktopGrid
 
     internal sealed class LooseSurface : DesktopSurface
     {
+        internal static readonly Color TransparentBackground = Color.FromArgb(1, 2, 3);
         private readonly GridApplication app;
         private readonly Dictionary<string, GridFile> files = new Dictionary<string, GridFile>(StringComparer.OrdinalIgnoreCase);
 
         internal LooseSurface(GridApplication app)
         {
             this.app = app;
-            BackColor = Color.Fuchsia;
-            TransparencyKey = Color.Fuchsia;
+            BackColor = TransparencyKey = TransparentBackground;
         }
 
         internal void SetItems(Point screenOrigin, List<DesktopItem> items)
@@ -205,10 +206,12 @@ namespace SoulDesk.DesktopGrid
 
         private readonly GridApplication app;
         private readonly DesktopItem item;
+        internal string ItemId { get { return item.Id; } }
         private readonly bool list, loose;
         private readonly Action open;
         private readonly ContextMenuStrip menu;
         private readonly Font labelFont;
+        private Bitmap desktopIcon;
         private Bitmap icon;
         private Point down;
         private bool selected, hover, dragging;
@@ -246,7 +249,7 @@ namespace SoulDesk.DesktopGrid
                     {
                         foreach (ToolStripItem previous in targets.DropDownItems.Cast<ToolStripItem>().ToArray())
                             previous.Dispose();
-                        foreach (var tab in app.Store.State.Tabs().Where(tab => tab.Folder == null))
+                        foreach (var tab in app.Store.State.Tabs().Where(tab => tab.AcceptsReferences))
                         {
                             string id = tab.Id;
                             targets.DropDownItems.Add(app.MenuItem(tab.Name, () => app.Group(id, new[] { item.Id })));
@@ -311,7 +314,7 @@ namespace SoulDesk.DesktopGrid
         }
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.SmoothingMode = loose ? SmoothingMode.None : SmoothingMode.AntiAlias;
             if (hover || selected)
             {
                 using (var brush = new SolidBrush(GridLook.Accent))
@@ -319,7 +322,16 @@ namespace SoulDesk.DesktopGrid
                     e.Graphics.FillPath(brush, shape);
             }
             int size = list ? Math.Min(22, Height - 4) : Math.Min(Math.Min(Width - 6, Height / 2 + 6), loose ? 52 : 36);
-            if (icon != null && size > 0)
+            if (loose && icon != null && size > 0)
+            {
+                if (desktopIcon == null || desktopIcon.Width != size)
+                {
+                    if (desktopIcon != null) desktopIcon.Dispose();
+                    desktopIcon = PrepareDesktopIcon(icon, size);
+                }
+                e.Graphics.DrawImageUnscaled(desktopIcon, (Width - size) / 2, 3);
+            }
+            else if (icon != null && size > 0)
                 e.Graphics.DrawImage(icon, list ? 8 : (Width - size) / 2, list ? (Height - size) / 2 : 3, size, size);
             var text = list ? new Rectangle(38, 0, Width - 44, Height) :
                 new Rectangle(2, size + 4, Width - 4, Math.Max(0, Height - size - 5));
@@ -332,9 +344,35 @@ namespace SoulDesk.DesktopGrid
                 TextRenderer.DrawText(e.Graphics, Text, Font, text, ForeColor, flags);
         }
 
+        // 透明色键只能识别完全相同的像素。先在透明画布缩放，再生成二值蒙版，避免边缘混入底色。
+        internal static Bitmap PrepareDesktopIcon(Bitmap source, int size)
+        {
+            var result = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            var area = new Rectangle(0, 0, size, size);
+            using (var graphics = Graphics.FromImage(result))
+            using (var attributes = new ImageAttributes())
+            {
+                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                attributes.SetWrapMode(WrapMode.TileFlipXY);
+                graphics.DrawImage(source, area, 0, 0, source.Width, source.Height, GraphicsUnit.Pixel, attributes);
+            }
+            var data = result.LockBits(area, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            try
+            {
+                var pixels = new int[size * size];
+                Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+                for (int i = 0; i < pixels.Length; i++)
+                    pixels[i] = ((uint)pixels[i] >> 24) >= 128 ? pixels[i] | unchecked((int)0xff000000) : 0;
+                Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
+            }
+            finally { result.UnlockBits(data); }
+            return result;
+        }
+
         internal static void DrawDesktopLabel(Graphics graphics, string name, Font font, Rectangle bounds)
         {
-            // 色键只能隐藏纯洋红，文字边缘不能与洋红背景混色。
+            // 文字边缘同样不能与透明色键混色。
             var hint = graphics.TextRenderingHint;
             graphics.TextRenderingHint = TextRenderingHint.SingleBitPerPixelGridFit;
             using (var format = new StringFormat { Alignment = StringAlignment.Center,
@@ -352,6 +390,7 @@ namespace SoulDesk.DesktopGrid
             if (disposing)
             {
                 if (icon != null) icon.Dispose();
+                if (desktopIcon != null) desktopIcon.Dispose();
                 if (!IsDisposed)
                 {
                     ContextMenuStrip = null;
@@ -652,7 +691,7 @@ namespace SoulDesk.DesktopGrid
 
         private void AddDrop(Control control, string before = null)
         {
-            if (tab.Folder != null) return;
+            if (!tab.AcceptsReferences) return;
             control.AllowDrop = true;
             DragEventHandler accept = (sender, args) =>
             {
@@ -668,8 +707,10 @@ namespace SoulDesk.DesktopGrid
             {
                 ShowDrop(false);
                 var paths = args.Data.GetData(DataFormats.FileDrop) as string[];
-                if (paths != null && args.Effect != DragDropEffects.None)
-                    app.Post(() => app.Group(tab.Id, paths, before));
+                if (paths == null || args.Effect == DragDropEffects.None) return;
+                var order = before != null || paths.Intersect(tab.Items, StringComparer.OrdinalIgnoreCase).Any()
+                    ? body.Controls.OfType<GridFile>().Select(file => file.ItemId).ToArray() : null;
+                app.Post(() => app.Group(tab.Id, paths, before, order));
             };
         }
 
@@ -689,6 +730,11 @@ namespace SoulDesk.DesktopGrid
 
         private void Content()
         {
+            if (tab.Search)
+            {
+                body.Controls.Add(GridLook.Button("搜索文件和应用", app.ShowSearch));
+                return;
+            }
             var entries = new List<DesktopItem>();
             if (folder != null)
             {
@@ -746,7 +792,7 @@ namespace SoulDesk.DesktopGrid
             Action openFolder = folder != null && Directory.Exists(item.Id) ? (Action)(() => app.Post(() => SetFolder(item.Id))) : null;
             var tile = new GridFile(app, item, tab.List, false, openFolder) { Size = tab.List ? new Size(180, 32) : new Size(72, 77),
                 Margin = new Padding(2) };
-            AddDrop(tile, tab.Sort == "manual" ? item.Id : null);
+            AddDrop(tile, item.Id);
             body.Controls.Add(tile);
         }
 
@@ -794,6 +840,12 @@ namespace SoulDesk.DesktopGrid
                 string name = GridLook.Prompt(this, "格子名称", "输入名称", tab.Name, 64);
                 if (!string.IsNullOrWhiteSpace(name)) ChangeTab(copy => copy.Name = name);
             }));
+            if (tab.Search)
+            {
+                menu.Items.Add(app.MenuItem("搜索文件和应用", app.ShowSearch));
+                menu.Items.Add(app.MenuItem("管理桌面格子", app.ShowManager));
+                return menu;
+            }
             if (tab.Folder == null)
             {
                 menu.Items.Add(app.MenuItem("添加桌面项目", () => GridManager.PickItems(app, this, tab.Id)));

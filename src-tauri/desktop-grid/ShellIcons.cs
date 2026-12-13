@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 
 namespace SoulDesk.DesktopGrid
@@ -144,6 +145,36 @@ namespace SoulDesk.DesktopGrid
             }
         }
 
+        // 接管后原生列表不可见，仍可从同一个 Shell 视图读取项目标识和坐标。
+        // 沿用接管时测得的点击区域，新增图标以 Shell 中心点定位，不按文件名猜测身份。
+        internal static List<DesktopItem> Refresh(IList<IconPosition> before, IList<IconPosition> after,
+            IDictionary<string, DesktopItem> allowed, IList<DesktopItem> previous)
+        {
+            var known = previous.ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
+            var bounds = new List<DesktopItem>(before.Count);
+            foreach (var row in before)
+            {
+                if (string.IsNullOrEmpty(row.Id)) throw new InvalidOperationException("桌面项目身份缺失。");
+                DesktopItem prior;
+                if (!known.TryGetValue(row.Id, out prior))
+                    prior = previous.FirstOrDefault(item => item.ShellCenter == row.Center) ?? previous.FirstOrDefault();
+                Rectangle area;
+                if (prior != null)
+                {
+                    area = prior.NativeBounds;
+                    area.Offset(row.Center.X - prior.ShellCenter.X, row.Center.Y - prior.ShellCenter.Y);
+                }
+                else
+                {
+                    // 从空桌面开始时没有样本，按图标大小给名称留出空间。
+                    int size = Math.Max(16, (row.Center.X - row.Anchor.X) * 2);
+                    area = new Rectangle(row.Anchor.X - 10, row.Anchor.Y, size + 20, size + 26);
+                }
+                bounds.Add(new DesktopItem { Name = row.Label, NativeBounds = area });
+            }
+            return Bind(before, bounds, after, allowed);
+        }
+
         // 界面边界由两次 Shell 身份快照夹住。标签仅作交叉核对。
         internal static List<DesktopItem> Bind(IList<IconPosition> before, IList<DesktopItem> bounds,
             IList<IconPosition> after, IDictionary<string, DesktopItem> allowed)
@@ -179,7 +210,8 @@ namespace SoulDesk.DesktopGrid
                 if (hit == null || hit.Name != row.Label || !usedBounds.Add(hit.NativeBounds) ||
                     hit.NativeBounds.Width < 5 || hit.NativeBounds.Height < 5)
                     throw new InvalidOperationException("无法核对桌面项目的可见边界。");
-                result.Add(new DesktopItem { Id = source.Id, Name = hit.Name, Shared = source.Shared, NativeBounds = hit.NativeBounds });
+                result.Add(new DesktopItem { Id = source.Id, Name = hit.Name, Shared = source.Shared,
+                    NativeBounds = hit.NativeBounds, ShellCenter = row.Center });
             }
             return result;
         }

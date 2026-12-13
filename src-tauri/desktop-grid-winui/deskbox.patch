@@ -27,7 +27,7 @@ diff --git a/src/DeskBox/App.xaml.cs b/src/DeskBox/App.xaml.cs
          {
              Log("OnLaunched skipped: already launched");
 diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs
-index 3e8d1af..19f0853 100644
+index 3e8d1af..95944a5 100644
 --- a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs
 +++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs
 @@ -335,6 +335,15 @@ public sealed partial class FileSurfaceContent :
@@ -37,7 +37,7 @@ index 3e8d1af..19f0853 100644
 +#if SOULDESK_GRID_PREVIEW
 +        if (ReferenceGridPreview.Current?.Renderer is not null && ViewModel.MappedFolderPath is null)
 +        {
-+            await ViewModel.RefreshReferenceGridAsync();
++            await ViewModel.RefreshReferenceGridAsync(reuseItems: true, checkFiles: true);
 +            _lastDiskReconciliationUtc = DateTime.UtcNow;
 +            UpdateEmptyState();
 +            return;
@@ -83,7 +83,37 @@ index 3e8d1af..19f0853 100644
          _sourceDragSession.Begin(_activeDragSessionId);
          MaybeShowDragOutModifierTip(e.AllowedOperations);
          // The OLE IDataObject cannot expose the in-app token to our own
-@@ -2555,6 +2578,14 @@ public sealed partial class FileSurfaceContent :
+@@ -1606,6 +1629,9 @@
+         // is resolved here instead: the shortcut owns the gesture, the files
+         // stay in the grid, and no reorder commits.
+         bool launchedFromCompletedDrag =
++#if SOULDESK_GRID_PREVIEW
++            ReferenceGridPreview.Current is null &&
++#endif
+             !_isDisposed &&
+             ShouldLaunchFromCompletedInternalDrag(dropResult, fromStackPopover) &&
+             !WasLaunchConsumedRecently() &&
+@@ -1635,6 +1661,9 @@
+                 handledAsStackMembership = true;
+             }
+
++#if SOULDESK_GRID_PREVIEW
++            if (ReferenceGridPreview.Current is not null) return;
++#endif
+             ExternalDragObservation observation = ResolveExternalDragObservation(
+                 dropResult,
+                 hasStorageItems,
+@@ -1947,6 +1976,9 @@
+
+     private async Task RenameItemAsync(WidgetItem item)
+     {
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is not null && ViewModel.MappedFolderPath is null) return;
++#endif
+         if (TryBlockTransferMutation([item]))
+         {
+             return;
+@@ -2555,6 +2587,14 @@ public sealed partial class FileSurfaceContent :
  
      private void Root_DragOver(object sender, DragEventArgs e)
      {
@@ -98,7 +128,7 @@ index 3e8d1af..19f0853 100644
          ApplySurfaceDragOverFeedback(
              e,
              allowInternalReorderPreview: true);
-@@ -2562,6 +2593,14 @@ public sealed partial class FileSurfaceContent :
+@@ -2562,6 +2602,14 @@ public sealed partial class FileSurfaceContent :
  
      internal void ApplyHostEdgeDragOverFeedback(DragEventArgs e)
      {
@@ -113,7 +143,7 @@ index 3e8d1af..19f0853 100644
          ApplySurfaceDragOverFeedback(
              e,
              allowInternalReorderPreview: false);
-@@ -3048,6 +3087,13 @@ public sealed partial class FileSurfaceContent :
+@@ -3048,6 +3096,13 @@ public sealed partial class FileSurfaceContent :
      private async void Root_Drop(object sender, DragEventArgs e)
      {
          e.Handled = true;
@@ -127,6 +157,74 @@ index 3e8d1af..19f0853 100644
          // Rebuilding an item projection can reenter WinUI. Revoke DragOver's
          // provisional Move before any projection or target state can change.
          e.AcceptedOperation = DataPackageOperation.None;
+@@ -5206,6 +5261,13 @@
+             return;
+         }
+
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is not null && ViewModel.MappedFolderPath is null && _surfaceReorderPaths.Length > 0)
++        {
++            _ = SaveReferenceOrderAsync(position);
++            return;
++        }
++#endif
+         ApplySurfaceReorder(position);
+         if (string.IsNullOrWhiteSpace(_surfaceReorderStackKey))
+         {
+@@ -5269,6 +5331,15 @@
+         CoreVirtualKeyStates menuState =
+             InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu);
+         bool alt = menuState.HasFlag(CoreVirtualKeyStates.Down);
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current?.Renderer is not null && ViewModel.MappedFolderPath is null && !alt &&
++            control && shift && e.Key is VirtualKey.Home or VirtualKey.End)
++        {
++            e.Handled = true;
++            await ChangeReferencesAsync(e.Key == VirtualKey.Home ? "first" : "last", GetSelectedItems());
++            return;
++        }
++#endif
+         if (alt && e.Key == VirtualKey.Up && ViewModel.CanNavigateUp)
+         {
+             e.Handled = true;
+@@ -5755,6 +5826,9 @@
+
+     private async Task CopySelectionToClipboardAsync(bool cut)
+     {
++#if SOULDESK_GRID_PREVIEW
++        if (cut && ReferenceGridPreview.Current is not null) return;
++#endif
+         if (TryBlockTransferClipboard(GetSelectedItems(), cut))
+         {
+             return;
+@@ -5814,6 +5888,13 @@
+
+     private async Task PasteFromClipboardAsync()
+     {
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is { } workspace)
++        {
++            if (ViewModel.MappedFolderPath is null) await PasteReferencesAsync(workspace);
++            return;
++        }
++#endif
+         if (_isDisposed ||
+             _isImportBusy ||
+             TryBlockTransferMutation(ViewModel.CurrentFolderPath))
+@@ -6019,6 +6100,13 @@
+         IReadOnlyList<WidgetItem> items,
+         bool permanently = false)
+     {
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is not null)
++        {
++            if (!permanently && ViewModel.MappedFolderPath is null) await ChangeReferencesAsync("release", items);
++            return;
++        }
++#endif
+         if (items.Count == 0 || TryBlockTransferMutation(items))
+         {
+             return;
 diff --git a/src/DeskBox/Controls/WidgetShell.xaml.cs b/src/DeskBox/Controls/WidgetShell.xaml.cs
 --- a/src/DeskBox/Controls/WidgetShell.xaml.cs
 +++ b/src/DeskBox/Controls/WidgetShell.xaml.cs
@@ -560,6 +658,7 @@ index ae01bba..dff044f 100644
              }
  
 diff --git a/src/DeskBox/Views/ContentWidgetWindow.ContentSwitching.cs b/src/DeskBox/Views/ContentWidgetWindow.ContentSwitching.cs
+index 775ea59..97d1be5 100644
 --- a/src/DeskBox/Views/ContentWidgetWindow.ContentSwitching.cs
 +++ b/src/DeskBox/Views/ContentWidgetWindow.ContentSwitching.cs
 @@ -8,6 +8,20 @@
@@ -569,7 +668,7 @@ diff --git a/src/DeskBox/Views/ContentWidgetWindow.ContentSwitching.cs b/src/Des
 +#if SOULDESK_GRID_PREVIEW
 +    internal void RefreshReferenceGroupTabs() => RefreshWidgetGroupPresentation();
 +
-+    internal async Task SwitchReferenceGroupAsync(WidgetConfig config, FileWidgetContentAdapter content,
++    internal async Task SwitchReferenceGroupAsync(WidgetConfig config, IWidgetContent content,
 +        WidgetContentDescriptor descriptor)
 +    {
 +        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -584,7 +683,7 @@ diff --git a/src/DeskBox/Views/ContentWidgetWindow.ContentSwitching.cs b/src/Des
  
      internal int CachedGroupContentCount => _cachedGroupContents.Count;
 diff --git a/src/DeskBox/Views/ContentWidgetWindow.NativeDragDrop.cs b/src/DeskBox/Views/ContentWidgetWindow.NativeDragDrop.cs
-index 9549021..2cce823 100644
+index 9549021..8971ce6 100644
 --- a/src/DeskBox/Views/ContentWidgetWindow.NativeDragDrop.cs
 +++ b/src/DeskBox/Views/ContentWidgetWindow.NativeDragDrop.cs
 @@ -64,6 +64,10 @@ public sealed partial class ContentWidgetWindow
@@ -605,7 +704,7 @@ index 9549021..2cce823 100644
 +#if SOULDESK_GRID_PREVIEW
 +        // 内容或边缘都可能在胶囊展开时失去 Drop。根窗口使用同一处理器，事件只消费一次。
 +        if (ReferenceGridPreview.Current?.Renderer is not null && CurrentContent is FileWidgetContentAdapter file)
-+            _ = FileSurfaceContent.ApplyReferenceHostDropAsync(file.ViewModel, e);
++            _ = FileSurfaceContent.ApplyReferenceHostDropAsync(file, e);
 +#endif
      }
  
@@ -626,19 +725,19 @@ index 9549021..2cce823 100644
                  file.SetHostWindowHandle(HWnd);
                  bool containsTemporaryFiles = batch.Files.Any(
                      droppedFile => droppedFile.ForceManagedCopy);
-@@ -655,6 +673,10 @@ public sealed partial class ContentWidgetWindow
+@@ -654,6 +672,10 @@
+                     batch.Files.Select(droppedFile => droppedFile.Path).ToArray(),
                      containsTemporaryFiles);
              }
-         }
++        }
 +        catch (Exception error)
 +        {
 +            App.Log($"[DropDiagnostic] Group drop import failed: {error.Message}");
-+        }
+         }
          finally
          {
-             batch.Dispose();
 diff --git a/src/DeskBox/Views/ContentWidgetWindow.WindowInteraction.cs b/src/DeskBox/Views/ContentWidgetWindow.WindowInteraction.cs
-index 1ac39ca..ebbd346 100644
+index 1ac39ca..7696a5a 100644
 --- a/src/DeskBox/Views/ContentWidgetWindow.WindowInteraction.cs
 +++ b/src/DeskBox/Views/ContentWidgetWindow.WindowInteraction.cs
 @@ -33,6 +33,13 @@ public sealed partial class ContentWidgetWindow
@@ -662,7 +761,7 @@ index 1ac39ca..ebbd346 100644
 +#if SOULDESK_GRID_PREVIEW
 +            if (ReferenceGridPreview.Current is not null)
 +            {
-+                await FileSurfaceContent.ApplyReferenceHostDropAsync(file.ViewModel, e);
++                await FileSurfaceContent.ApplyReferenceHostDropAsync(file, e);
 +                return;
 +            }
 +#endif
@@ -708,7 +807,7 @@ index 1ac39ca..ebbd346 100644
      {
          AppWindow.Show();
 diff --git a/src/DeskBox/Views/ContentWidgetWindow.xaml.cs b/src/DeskBox/Views/ContentWidgetWindow.xaml.cs
-index debda75..6a1818a 100644
+index debda75..b3e4aed 100644
 --- a/src/DeskBox/Views/ContentWidgetWindow.xaml.cs
 +++ b/src/DeskBox/Views/ContentWidgetWindow.xaml.cs
 @@ -106,7 +106,12 @@ public sealed partial class ContentWidgetWindow : WidgetWindowBase, IDesktopWidg
@@ -725,7 +824,17 @@ index debda75..6a1818a 100644
      protected override FrameworkElement RootElement => RootGrid;
      protected override WidgetShell WidgetShellControl => ContentWidgetShell;
      protected override string LogPrefix => "Content";
-@@ -638,7 +643,7 @@ public sealed partial class ContentWidgetWindow : WidgetWindowBase, IDesktopWidg
+@@ -545,6 +550,9 @@
+     {
+         if (CurrentContent is SearchWidgetContentAdapter)
+         {
++#if SOULDESK_GRID_PREVIEW
++            if (SubmitReferenceGridSetting("search", action: "show")) return;
++#endif
+             App.Current.OpenSearchPopup();
+             return;
+         }
+@@ -638,7 +646,7 @@ public sealed partial class ContentWidgetWindow : WidgetWindowBase, IDesktopWidg
      protected override void ApplySurfaceStyle()
      {
          bool isDark = RootGrid.ActualTheme == ElementTheme.Dark;
@@ -734,7 +843,7 @@ index debda75..6a1818a 100644
          var accentColor = App.Current.ThemeService?.GetEffectiveAccentColor()
              ?? AccentColorHelper.DefaultAccentColor;
          string materialType = WindowsCompatibilityService.ResolveWidgetMaterialType(
-@@ -701,6 +706,10 @@ public sealed partial class ContentWidgetWindow : WidgetWindowBase, IDesktopWidg
+@@ -701,6 +709,10 @@ public sealed partial class ContentWidgetWindow : WidgetWindowBase, IDesktopWidg
      protected override void OnRootElementLoaded()
      {
          RootGrid.Focus(FocusState.Programmatic);
@@ -892,7 +1001,7 @@ index 08cb9a3..7af9a69 100644
          {
              return true;
 diff --git a/src/DeskBox/Views/WidgetWindowBase.Collapse.cs b/src/DeskBox/Views/WidgetWindowBase.Collapse.cs
-index 1c50d67..78e1dd7 100644
+index 1c50d67..6428886 100644
 --- a/src/DeskBox/Views/WidgetWindowBase.Collapse.cs
 +++ b/src/DeskBox/Views/WidgetWindowBase.Collapse.cs
 @@ -222,6 +222,28 @@ public abstract partial class WidgetWindowBase
@@ -924,7 +1033,33 @@ index 1c50d67..78e1dd7 100644
      public void ApplyCompactArrangement(RectInt32 bounds, bool constrainSize)
      {
          if (!DispatcherQueue.HasThreadAccess)
-@@ -440,6 +462,13 @@ public abstract partial class WidgetWindowBase
+@@ -290,6 +312,11 @@
+
+     protected bool BeginCompactArrangementDrag()
+     {
++#if SOULDESK_GRID_PREVIEW
++        if (IsCompactBoundsStateActive && !IsCompactTransitionActive && !WidgetShellControl.IsCompactMoveHandlePress &&
++            App.Current?.BeginReferenceCapsuleDrag(HWnd) == true)
++            return IsCompactArrangementDragActive = true;
++#endif
+         IsCompactArrangementDragActive = IsCompactBoundsStateActive &&
+             !IsCompactTransitionActive &&
+             App.Current?.WidgetManager?.BeginCapsuleBarDrag(
+@@ -302,6 +329,13 @@
+         RectInt32 proposedBounds,
+         out RectInt32 resolvedBounds)
+     {
++#if SOULDESK_GRID_PREVIEW
++        if (IsCompactArrangementDragActive && App.Current?.PreviewReferenceCapsuleDrag(HWnd, proposedBounds) == true)
++        {
++            resolvedBounds = GetActualWindowBounds();
++            return true;
++        }
++#endif
+         if (App.Current?.WidgetManager is { } manager)
+         {
+             return manager.TryMoveCapsuleBar(Config.Id, proposedBounds, out resolvedBounds);
+@@ -440,6 +474,13 @@ public abstract partial class WidgetWindowBase
  
      protected void SetCollapseBehaviorOverride(WidgetCollapseBehavior behavior)
      {
@@ -938,7 +1073,7 @@ index 1c50d67..78e1dd7 100644
          WidgetCollapseBehaviorNames.SetOverride(Config, behavior);
          SettingsService.UpdateWidget(Config, notifySubscribers: false);
          SettingsService.SaveDebounced(notifySubscribers: false);
-@@ -450,6 +479,26 @@ public abstract partial class WidgetWindowBase
+@@ -450,6 +491,26 @@ public abstract partial class WidgetWindowBase
          App.Current?.WidgetManager?.RefreshCapsuleBarLayout();
      }
  
@@ -965,7 +1100,7 @@ index 1c50d67..78e1dd7 100644
      /// <summary>
      /// Per-widget expansion direction override. Null restores "follow global".
      /// Direction is a transient expansion constraint: it takes effect on the
-@@ -457,12 +506,27 @@ public abstract partial class WidgetWindowBase
+@@ -457,11 +518,26 @@ public abstract partial class WidgetWindowBase
      /// </summary>
      protected void SetCompactExpansionDirectionOverride(string? direction)
      {
@@ -981,7 +1116,7 @@ index 1c50d67..78e1dd7 100644
          SettingsService.SaveDebounced(notifySubscribers: false);
          ApplyCompactExpansionDirectionChange();
      }
- 
++
 +#if SOULDESK_GRID_PREVIEW
 +    internal void ApplyReferenceExpansionDirection(string? direction)
 +    {
@@ -989,15 +1124,19 @@ index 1c50d67..78e1dd7 100644
 +        ApplyCompactExpansionDirectionChange();
 +    }
 +#endif
-+
+
      private void ApplyCompactExpansionDirectionChange()
      {
-         _compactExpansionAnchor = null;
-@@ -547,12 +611,28 @@ public abstract partial class WidgetWindowBase
+@@ -547,12 +623,28 @@ public abstract partial class WidgetWindowBase
  
      protected void ResetCompactWidthOverride()
      {
 -        if (_isDisplayTopologyTransitionActive || Config.CompactWidth is null)
+-        {
+-            return;
+-        }
+-
+-        Config.CompactWidth = null;
 +#if SOULDESK_GRID_PREVIEW
 +        if (ReferenceGridPreview.Current?.SubmitSettingAsync(Config, "reset-width") is { } reference)
 +        {
@@ -1015,16 +1154,15 @@ index 1c50d67..78e1dd7 100644
 +    private void ApplyCompactWidthOverride(double? width)
 +    {
 +        if (_isDisplayTopologyTransitionActive || Config.CompactWidth == width)
-         {
-             return;
-         }
- 
--        Config.CompactWidth = null;
++        {
++            return;
++        }
++
 +        Config.CompactWidth = width;
          _stableCompactBounds = null;
          ObserveCompactOverrides();
          SettingsService.UpdateWidget(Config, notifySubscribers: false);
-@@ -3133,6 +3213,10 @@ public abstract partial class WidgetWindowBase
+@@ -3133,6 +3225,10 @@ public abstract partial class WidgetWindowBase
          if (persistManualState && Config.IsCollapsed != collapsed)
          {
              Config.IsCollapsed = collapsed;
@@ -1035,7 +1173,7 @@ index 1c50d67..78e1dd7 100644
              // Manual expand/collapse ends disconnect-collapse tracking
              // (spec 5.7): reconnect must not auto-expand a surface the
              // user touched while its home display was away.
-@@ -3278,6 +3362,10 @@ public abstract partial class WidgetWindowBase
+@@ -3278,6 +3374,10 @@ public abstract partial class WidgetWindowBase
  
      private RectInt32 ResolvePersistedExpandedHostBounds()
      {
@@ -1046,7 +1184,7 @@ index 1c50d67..78e1dd7 100644
          RectInt32 persistedContentBounds =
              WidgetPositioningService.ResolveBoundsForCurrentTopology(Config);
          return ExpandContentBoundsToHost(persistedContentBounds);
-@@ -3771,6 +3859,10 @@ public abstract partial class WidgetWindowBase
+@@ -3771,6 +3871,10 @@ public abstract partial class WidgetWindowBase
                  Config.CompactWidth = normalizedWidth;
              }
              CaptureCompactPlacement(bounds, persist: false);
@@ -1057,7 +1195,7 @@ index 1c50d67..78e1dd7 100644
              SettingsService.UpdateWidget(Config, notifySubscribers: false);
              SettingsService.SaveDebounced(notifySubscribers: false);
              SynchronizeWidgetGroupLayout();
-@@ -3816,6 +3908,10 @@ public abstract partial class WidgetWindowBase
+@@ -3816,6 +3920,10 @@ public abstract partial class WidgetWindowBase
              bounds.Width,
              bounds.Height,
              persist: true);
@@ -1068,7 +1206,7 @@ index 1c50d67..78e1dd7 100644
          // Resize keeps its specialized anchor capture above; this commit only
          // updates the surface home / entry authority (usually a no-op for
          // home since a resize rarely crosses displays).
-@@ -4122,10 +4218,16 @@ public abstract partial class WidgetWindowBase
+@@ -4122,10 +4230,16 @@ public abstract partial class WidgetWindowBase
  
      protected RectInt32 ResolveWidgetBoundsForCurrentState(out bool placementFellBack)
      {
@@ -1159,7 +1297,7 @@ diff --git a/src/DeskBox/Views/WidgetWindowBase.Grouping.cs b/src/DeskBox/Views/
              {
                  succeeded = await manager.ReorderWidgetGroupMemberAsync(
 diff --git a/src/DeskBox/Views/WidgetWindowBase.Interaction.cs b/src/DeskBox/Views/WidgetWindowBase.Interaction.cs
-index 6bb1355..477ad36 100644
+index 6bb1355..2137dd6 100644
 --- a/src/DeskBox/Views/WidgetWindowBase.Interaction.cs
 +++ b/src/DeskBox/Views/WidgetWindowBase.Interaction.cs
 @@ -288,6 +288,29 @@ public abstract partial class WidgetWindowBase
@@ -1203,7 +1341,7 @@ index 6bb1355..477ad36 100644
          {
              Win32Helper.GetCursorPos(out InitialPointerPt);
          }
-@@ -307,7 +332,11 @@ public abstract partial class WidgetWindowBase
+@@ -307,7 +332,15 @@ public abstract partial class WidgetWindowBase
          InitialWindowSize = new SizeInt32(initialBounds.Width, initialBounds.Height);
          _isCoordinatedMoveDrag =
              Win32Helper.IsKeyPressed(Windows.System.VirtualKey.Control) &&
@@ -1213,10 +1351,14 @@ index 6bb1355..477ad36 100644
 +                || App.Current?.BeginReferenceCoordinatedMove(HWnd) == true
 +#endif
 +            );
++#if SOULDESK_GRID_PREVIEW
++        if (!_isCoordinatedMoveDrag && IsCompactBoundsStateActive && WidgetShellControl.IsCompactMoveHandlePress)
++            _isCoordinatedMoveDrag = App.Current?.BeginReferenceCoordinatedMove(HWnd, onlyBar: true) == true;
++#endif
          if (!_isCoordinatedMoveDrag)
          {
              ElevateForInteraction();
-@@ -315,7 +344,22 @@ public abstract partial class WidgetWindowBase
+@@ -315,7 +348,22 @@ public abstract partial class WidgetWindowBase
  
          bool movesCapsuleBar = !_isCoordinatedMoveDrag && BeginCompactArrangementDrag();
          DragCaptureElement = captureElement;
@@ -1239,7 +1381,7 @@ index 6bb1355..477ad36 100644
          e.Handled = true;
  
          if (!movesCapsuleBar && !_isCoordinatedMoveDrag)
-@@ -331,12 +375,15 @@ public abstract partial class WidgetWindowBase
+@@ -331,12 +379,15 @@ public abstract partial class WidgetWindowBase
              return;
          }
  
@@ -1261,7 +1403,7 @@ index 6bb1355..477ad36 100644
          int deltaX = currentPt.X - InitialPointerPt.X;
          int deltaY = currentPt.Y - InitialPointerPt.Y;
          int dragDistanceSquared = (deltaX * deltaX) + (deltaY * deltaY);
-@@ -344,17 +391,17 @@ public abstract partial class WidgetWindowBase
+@@ -344,17 +395,17 @@ public abstract partial class WidgetWindowBase
          if (!HasMovedTitleBarDrag)
          {
              if (dragDistanceSquared < 16)
@@ -1284,26 +1426,28 @@ index 6bb1355..477ad36 100644
      }
  
      private void QueueTitleBarDragFrame(int deltaX, int deltaY)
-@@ -374,10 +421,16 @@ public abstract partial class WidgetWindowBase
+@@ -374,10 +425,16 @@ public abstract partial class WidgetWindowBase
  
      private void ApplyPendingTitleBarDragFrame()
      {
 -        if (!IsDragging || _pendingTitleBarDragFrame is not { } frame)
 -        {
+-            return;
+-        }
 +        if (!IsDragging)
-             return;
++            return;
 +        if (_sampleReferenceGridMouse && Win32Helper.GetCursorPos(out var cursor) &&
 +            (cursor.X != _lastReferenceGridPointer.X || cursor.Y != _lastReferenceGridPointer.Y))
 +        {
 +            _lastReferenceGridPointer = cursor;
 +            QueueTitleBarDragFromPointer(cursor);
-         }
++        }
 +        if (_pendingTitleBarDragFrame is not { } frame)
 +            return;
  
          // PointerMoved may arrive much faster than DWM can present frames,
          // especially on Win10 with several Acrylic HWNDs. Consume only the
-@@ -401,6 +454,10 @@ public abstract partial class WidgetWindowBase
+@@ -401,6 +458,10 @@ public abstract partial class WidgetWindowBase
      {
          if (_isCoordinatedMoveDrag)
          {
@@ -1314,7 +1458,7 @@ index 6bb1355..477ad36 100644
              App.Current?.WidgetManager?.UpdateCoordinatedMove(
                  HWnd,
                  frame.DeltaX,
-@@ -439,6 +496,7 @@ public abstract partial class WidgetWindowBase
+@@ -439,6 +500,7 @@ public abstract partial class WidgetWindowBase
  
      private void CancelPendingTitleBarDragFrame()
      {
@@ -1322,7 +1466,7 @@ index 6bb1355..477ad36 100644
          _pendingTitleBarDragFrame = null;
          _titleBarDragFrameRegistration?.Dispose();
          _titleBarDragFrameRegistration = null;
-@@ -455,18 +513,29 @@ public abstract partial class WidgetWindowBase
+@@ -455,18 +517,29 @@ public abstract partial class WidgetWindowBase
          _deferTitleBarDragConfigUpdates = false;
          IsDragging = false;
          bool hasMoved = HasMovedTitleBarDrag;
@@ -1355,7 +1499,22 @@ index 6bb1355..477ad36 100644
                  "coordinated-drag-ended");
              e.Handled = true;
              return;
-@@ -746,12 +815,16 @@ public abstract partial class WidgetWindowBase
+@@ -474,6 +547,14 @@
+
+         _isCoordinatedMoveDrag = false;
+
++#if SOULDESK_GRID_PREVIEW
++        if (App.Current?.EndReferenceCapsuleDrag(HWnd, hasMoved) == true)
++        {
++            IsCompactArrangementDragActive = false;
++            _suppressHoverExpansionAfterDragUntilPointerExit = hasMoved;
++        }
++        else
++#endif
+         if (hasMoved)
+         {
+             CompleteCompactArrangementDrag();
+@@ -746,18 +827,30 @@ public abstract partial class WidgetWindowBase
          App.Current?.ResizeGuideOverlay.EndDrag();
  
          if (_isCoordinatedMoveDrag &&
@@ -1375,13 +1534,28 @@ index 6bb1355..477ad36 100644
                  "coordinated-drag-capture-lost");
              e.Handled = true;
              return;
+         }
+
+         _isCoordinatedMoveDrag = false;
++#if SOULDESK_GRID_PREVIEW
++        if (App.Current?.EndReferenceCapsuleDrag(HWnd, hasMoved) == true)
++        {
++            IsCompactArrangementDragActive = false;
++            _suppressHoverExpansionAfterDragUntilPointerExit = hasMoved;
++        }
++        else
++#endif
+         if (hasMoved)
+         {
+             CompleteCompactArrangementDrag();
 diff --git a/src/DeskBox/App.ReferenceGridPreview.cs b/src/DeskBox/App.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..8bbfda6
+index 0000000..d1654a8
 --- /dev/null
 +++ b/src/DeskBox/App.ReferenceGridPreview.cs
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,557 @@
 +#if SOULDESK_GRID_PREVIEW
++using DeskBox.Contracts;
 +using DeskBox.Controls.WidgetContents;
 +using DeskBox.Models;
 +using DeskBox.Services;
@@ -1399,7 +1573,7 @@ index 0000000..8bbfda6
 +{
 +    private ReferenceGridPreview? _referenceGrid;
 +    private Mutex? _referenceGridMutex;
-+    private readonly List<(ContentWidgetWindow Window, FileWidgetContentAdapter Content)> _referenceWindows = [];
++    private readonly List<(ContentWidgetWindow Window, IWidgetContent Content)> _referenceWindows = [];
 +    private ReferenceWindow[] _referenceDefinitions = [];
 +    private bool _replacingReferenceWindows;
 +    private bool _pollingReferenceRenderer;
@@ -1425,6 +1599,7 @@ index 0000000..8bbfda6
 +
 +        SettingsService = new SettingsService();
 +        DeskBox.Services.SettingsService.ApplyDefaultPreferences(SettingsService.Settings);
++        SettingsService.Settings.SearchHotkeyEnabled = false;
 +        SettingsService.Settings.DefaultManagedStorageRootPath = _referenceGrid.FixtureRoot;
 +        if (_referenceGrid.Renderer is not null)
 +        {
@@ -1480,8 +1655,8 @@ index 0000000..8bbfda6
 +            {
 +                string path = Path.Combine(preview.FixtureRoot, "会议记录.md");
 +                byte[] before = File.ReadAllBytes(path);
-+                var first = _referenceWindows[0].Content.ViewModel;
-+                var second = _referenceWindows[1].Content.ViewModel;
++                var first = ((FileWidgetContentAdapter)_referenceWindows[0].Content).ViewModel;
++                var second = ((FileWidgetContentAdapter)_referenceWindows[1].Content).ViewModel;
 +                var accepted = await second.ImportPathsAsync([path], preferredManualIndex: 0);
 +                await first.RefreshReferenceGridAsync();
 +                await second.RefreshReferenceGridAsync();
@@ -1489,6 +1664,14 @@ index 0000000..8bbfda6
 +                    second.Items.FirstOrDefault()?.Path == path && before.SequenceEqual(File.ReadAllBytes(path));
 +                if (!importPassed)
 +                    throw new InvalidOperationException("原地分组界面探针失败。");
++            }
++            if (preview.Renderer is { } isolated && !ReferenceGridPreview.UsesDesktop &&
++                File.Exists(Path.Combine(Path.GetDirectoryName(ReferenceGridPreview.Root)!, "test-reference-order.request")))
++            {
++                foreach (var entry in _referenceWindows.Where(entry => entry.Window.Config.Name is "图标拖排" or "列表拖排"))
++                    await ((FileWidgetContentAdapter)entry.Content).RequireSurface().VerifyReferenceReorderAsync();
++                if (isolated.Refresh())
++                    await SetReferenceWindowsAsync(ReferenceDefinitions(isolated.State));
 +            }
 +            var report = new
 +            {
@@ -1505,11 +1688,12 @@ index 0000000..8bbfda6
 +                        WidgetTitleIconCustomization.GetImageFileNameOverride(entry.Window.Config)) is not null,
 +                    backgroundImage = WidgetTitleIconAssetStore.Current.ResolveBackgroundPath(entry.Window.Config.Id,
 +                        WidgetBackgroundCustomization.GetImageFileNameOverride(entry.Window.Config)) is not null,
-+                    stacks = entry.Content.ViewModel.VisibleItems.OfType<WidgetStackItem>().Select(item => item.Name).ToArray(),
++                    search = entry.Content is SearchWidgetContentAdapter,
++                    stacks = (entry.Content as FileWidgetContentAdapter)?.ViewModel.VisibleItems.OfType<WidgetStackItem>().Select(item => item.Name).ToArray() ?? [],
 +                    compact = entry.Window.IsCompactArrangementActive,
 +                    visible = entry.Window.Visible,
 +                    xaml = entry.Window.Content?.XamlRoot is not null,
-+                    entries = entry.Content.ViewModel.Items.Select(item => item.Path).ToArray(),
++                    entries = (entry.Content as FileWidgetContentAdapter)?.ViewModel.Items.Select(item => item.Path).ToArray() ?? [],
 +                }).ToArray(),
 +            };
 +            File.WriteAllText(Path.Combine(ReferenceGridPreview.Root, "preview-ready.json"), JsonSerializer.Serialize(report));
@@ -1624,12 +1808,13 @@ index 0000000..8bbfda6
 +                new(ReferenceGridPreview.Second, ReferenceGridPreview.Second, "资料归档", new(370, 120, 300, 276), 300, 276,
 +                    true, WidgetCollapseBehavior.Smart, ViewMode.Icon, WidgetSortMode.Manual, null, null, []),
 +            ];
-+        if (!snapshot.Visible && snapshot.DesktopLayer is null)
-+            return [];
++        var available = snapshot.Files.ToHashSet(StringComparer.OrdinalIgnoreCase);
 +        return snapshot.Boxes.Select(placement =>
 +        {
 +            var box = placement.Box;
 +            var tab = box.Tabs.First(item => item.Id == box.Active);
++            if (tab.Folder is null && tab.Items.Any(path => !available.Contains(path)))
++                tab = tab with { Items = tab.Items.Where(available.Contains).ToArray() };
 +            return new ReferenceWindow(box.Id, tab.Id, tab.Name,
 +                new RectInt32(placement.X, placement.Y, placement.Width, placement.Height),
 +                placement.LogicalWidth > 0 ? placement.LogicalWidth : placement.Width,
@@ -1653,6 +1838,7 @@ index 0000000..8bbfda6
 +        var config = new WidgetConfig
 +        {
 +            Id = item.Group, Name = item.Title, IsDefaultTitle = false, SortMode = item.Sort,
++            WidgetKind = item.Tab?.Search == true ? WidgetKind.Search : WidgetKind.File,
 +            X = item.Bounds.X, Y = item.Bounds.Y, Width = item.Width, Height = item.Height, IsCollapsed = item.Collapsed,
 +            IsSizeLocked = item.Saved?.LocksSize ?? false, IsPositionLocked = item.Saved?.LocksPosition ?? false,
 +            ViewMode = item.View, SortDescending = item.Descending, MappedFolderPath = item.Tab?.Folder,
@@ -1673,8 +1859,18 @@ index 0000000..8bbfda6
 +        return config;
 +    }
 +
-+    private FileWidgetContentAdapter ReferenceContent(WidgetConfig config) =>
-+        new(config, FileService, OrganizerService, SettingsService, LocalizationService, UiDispatcherQueue);
++    private IWidgetContent ReferenceContent(WidgetConfig config)
++    {
++        if (config.WidgetKind != WidgetKind.Search)
++            return new FileWidgetContentAdapter(config, FileService, OrganizerService, SettingsService, LocalizationService, UiDispatcherQueue);
++        var search = new SearchWidgetContentAdapter(config, LocalizationService, SettingsService);
++        search.SearchRequested += (_, _) =>
++        {
++            if (_referenceGrid?.SubmitSettingAsync(config, "search", action: "show") is { } request)
++                _ = ReferenceGridPreview.ObserveBoxEditAsync(request);
++        };
++        return search;
++    }
 +
 +    private static string ReadReferenceDefaultMode(ReferenceGridRenderer.Snapshot state) =>
 +        WidgetCollapseBehaviorNames.ToSettingValue(
@@ -1689,15 +1885,15 @@ index 0000000..8bbfda6
 +            var previous = _referenceWindows.ToArray();
 +            var byBox = previous.ToDictionary(entry => entry.Window.Config.Metadata[ReferenceGridPreview.BoxKey]);
 +            var lastDefinitions = _referenceDefinitions.ToDictionary(item => item.Box);
-+            var next = new List<(ContentWidgetWindow Window, FileWidgetContentAdapter Content)>();
-+            var created = new List<(ContentWidgetWindow Window, FileWidgetContentAdapter Content)>();
-+            var descriptor = new WidgetContentFactory(LocalizationService).GetDescriptor(WidgetKind.File);
++            var next = new List<(ContentWidgetWindow Window, IWidgetContent Content)>();
++            var created = new List<(ContentWidgetWindow Window, IWidgetContent Content)>();
++            var factory = new WidgetContentFactory(LocalizationService);
 +            foreach (var item in definitions)
 +            {
 +                if (byBox.TryGetValue(item.Box, out var reusable) && lastDefinitions.TryGetValue(item.Box, out var old))
 +                {
 +                    var (existing, currentContent) = reusable;
-+                    if (item.Group != old.Group || item.Tab?.Folder != old.Tab?.Folder)
++                    if (item.Group != old.Group || item.Tab?.Folder != old.Tab?.Folder || item.Tab?.Search != old.Tab?.Search)
 +                    {
 +                        var nextConfig = ReferenceConfig(item);
 +                        nextConfig.CompactPlacement = existing.Config.CompactPlacement;
@@ -1706,8 +1902,8 @@ index 0000000..8bbfda6
 +                        nextConfig.IsCollapsed = existing.Config.IsCollapsed;
 +                        WidgetCollapseBehaviorNames.SetOverride(nextConfig, WidgetCollapseBehaviorNames.GetOverride(existing.Config));
 +                        var replacement = ReferenceContent(nextConfig);
-+                        await existing.SwitchReferenceGroupAsync(nextConfig, replacement, descriptor);
-+                        replacement.ViewModel.EnableReferenceGridHydration();
++                        await existing.SwitchReferenceGroupAsync(nextConfig, replacement, factory.GetDescriptor(nextConfig.WidgetKind));
++                        if (replacement is FileWidgetContentAdapter files) files.ViewModel.EnableReferenceGridHydration();
 +                        currentContent = replacement;
 +                    }
 +                    else
@@ -1721,18 +1917,22 @@ index 0000000..8bbfda6
 +                            item.Saved?.GroupHover != old.Saved?.GroupHover ||
 +                            item.Saved?.GroupHoverOverride != old.Saved?.GroupHoverOverride)
 +                            existing.RefreshReferenceGroupTabs();
-+                        currentContent.ViewModel.ApplyReferencePresentation(item.View, item.Sort, item.Descending,
-+                            ReferenceGridPreview.StackOverride(item.Tab));
-+                        currentContent.ViewModel.ApplyReferenceStackSettings(item.Tab?.StackSettings);
-+                        if (item.Tab?.IconSize != old.Tab?.IconSize)
-+                            currentContent.ViewModel.SetIconSizeOverride(item.Tab?.IconSize);
-+                        if (item.Tab is { } tab && old.Tab is { } previousTab &&
-+                            !tab.Items.SequenceEqual(previousTab.Items, StringComparer.OrdinalIgnoreCase))
-+                            await currentContent.ViewModel.RefreshReferenceGridAsync();
-+                        if (item.Tab?.FolderOpen != old.Tab?.FolderOpen)
++                        if (currentContent is FileWidgetContentAdapter files)
 +                        {
-+                            FileWidgetFolderOpenBehaviorNames.SetOverride(existing.Config, item.Tab?.FolderOpen);
-+                            await currentContent.ApplyFolderOpenBehaviorChangeAsync();
++                            files.ViewModel.ApplyReferencePresentation(item.View, item.Sort, item.Descending,
++                                ReferenceGridPreview.StackOverride(item.Tab));
++                            files.ViewModel.ApplyReferenceStackSettings(item.Tab?.StackSettings);
++                            if (item.Tab?.IconSize != old.Tab?.IconSize)
++                                files.ViewModel.SetIconSizeOverride(item.Tab?.IconSize);
++                            if (item.Tab is { Folder: null } tab && old.Tab is { } previousTab &&
++                                (!tab.Items.SequenceEqual(previousTab.Items, StringComparer.OrdinalIgnoreCase) ||
++                                 item.Sort == WidgetSortMode.Manual && old.Sort != item.Sort))
++                                await files.ViewModel.RefreshReferenceGridAsync(reuseItems: true);
++                            if (item.Tab?.FolderOpen != old.Tab?.FolderOpen)
++                            {
++                                FileWidgetFolderOpenBehaviorNames.SetOverride(existing.Config, item.Tab?.FolderOpen);
++                                await files.ApplyFolderOpenBehaviorChangeAsync();
++                            }
 +                        }
 +                    }
 +                    existing.ApplyReferenceGridBounds(old.Bounds, item.Bounds, item.Width, item.Height);
@@ -1767,7 +1967,7 @@ index 0000000..8bbfda6
 +
 +                var config = ReferenceConfig(item);
 +                var content = ReferenceContent(config);
-+                var window = new ContentWidgetWindow(config, content, SettingsService, descriptor)
++                var window = new ContentWidgetWindow(config, content, SettingsService, factory.GetDescriptor(config.WidgetKind))
 +                {
 +                    Title = item.Title + " · 桌面格子",
 +                };
@@ -1802,7 +2002,7 @@ index 0000000..8bbfda6
 +                    if (_referenceGrid?.Renderer?.State.DesktopLayer is not null &&
 +                        !WidgetLayerService.AttachReferenceGridToDesktop(entry.Window.WindowHandle))
 +                        throw new InvalidOperationException("无法将格子窗口挂到当前桌面。");
-+                    entry.Content.ViewModel.EnableReferenceGridHydration();
++                    if (entry.Content is FileWidgetContentAdapter file) file.ViewModel.EnableReferenceGridHydration();
 +                }
 +            }
 +
@@ -1826,7 +2026,7 @@ index 0000000..8bbfda6
 +    private async Task RefreshReferenceMembersAsync()
 +    {
 +        foreach (var entry in _referenceWindows.ToArray())
-+            await entry.Content.ViewModel.RefreshReferenceGridAsync();
++            if (entry.Content is FileWidgetContentAdapter file) await file.ViewModel.RefreshReferenceGridAsync();
 +    }
 +
 +    private void ObserveReferenceRenderer(ReferenceGridRenderer renderer)
@@ -1966,10 +2166,10 @@ new file mode 100644
 +#endif
 diff --git a/src/DeskBox/Services/ReferenceGridPreview.cs b/src/DeskBox/Services/ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..96f4a41
+index 0000000..48e85cb
 --- /dev/null
 +++ b/src/DeskBox/Services/ReferenceGridPreview.cs
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,388 @@
 +#if SOULDESK_GRID_PREVIEW
 +using System.Text.Json;
 +using DeskBox.Controls;
@@ -2058,7 +2258,8 @@ index 0000000..96f4a41
 +                { Tabs.Length: > 1 } box)
 +            return null;
 +        var members = box.Tabs.Select(tab => new WidgetGroupMemberPresentation(tab.Id, tab.Name,
-+            WidgetKind.File, "\uE8B7", WidgetTitleIconKindNames.FromWidgetKind(WidgetKind.File),
++            tab.Search ? WidgetKind.Search : WidgetKind.File, tab.Search ? "\uE721" : "\uE8B7",
++            WidgetTitleIconKindNames.FromWidgetKind(tab.Search ? WidgetKind.Search : WidgetKind.File),
 +            tab.Id == box.Active, tab.Artwork?.GetValueOrDefault(WidgetTitleIconCustomization.EmojiMetadataKey) ?? "",
 +            WidgetTitleIconAssetStore.Current.ResolveImagePath(tab.Id,
 +                tab.Artwork?.GetValueOrDefault(WidgetTitleIconCustomization.ImageMetadataKey)))).ToArray();
@@ -2359,10 +2560,10 @@ index 0000000..96f4a41
 +#endif
 diff --git a/src/DeskBox/Services/ReferenceGridRenderer.cs b/src/DeskBox/Services/ReferenceGridRenderer.cs
 new file mode 100644
-index 0000000..c4753eb
+index 0000000..c1be077
 --- /dev/null
 +++ b/src/DeskBox/Services/ReferenceGridRenderer.cs
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,237 @@
 +#if SOULDESK_GRID_PREVIEW
 +using System.Diagnostics;
 +using System.Globalization;
@@ -2377,7 +2578,8 @@ index 0000000..c4753eb
 +{
 +    internal sealed record Tab(string Id, string Name, string? Folder, string Sort, bool List,
 +        bool StackByType, string[] Items, bool? SortDescending, string? FolderOpen,
-+        Dictionary<string, string>? StackSettings, Dictionary<string, string>? Artwork, bool? AutoStack, double? IconSize);
++        Dictionary<string, string>? StackSettings, Dictionary<string, string>? Artwork, bool? AutoStack, double? IconSize,
++        bool Search = false);
 +    internal sealed record BoxData(string Id, bool Collapsed, bool Locked, bool HoverExpand,
 +        string Active, Tab[] Tabs, string? CollapseMode, bool? PositionLocked, bool? SizeLocked,
 +        string? ExpansionDirection, string? Color, int Opacity, double? CapsuleWidth,
@@ -2400,7 +2602,8 @@ index 0000000..c4753eb
 +        string? Completed, string[] Accepted, string? Error, string? DefaultCollapseMode,
 +        DisplayInfo[]? Displays, string? CapsuleBar, int CapsuleSpacing, bool CoordinatedMove, StackRule[]? StackRules,
 +        bool SettingsOnly, bool Isolated, bool AutoSort, bool IncludePublic, bool SearchIndexed, string? EverythingCli,
-+        long SettingsFocus, string? SettingsPage, Dictionary<string, string>? Preferences, Preference[]? PreferenceRows, string? NewWidgetMonitor);
++        long SettingsFocus, string? SettingsPage, Dictionary<string, string>? Preferences, Preference[]? PreferenceRows, string? NewWidgetMonitor,
++        string[]? CapsuleOrder = null);
 +
 +    private readonly string _directory;
 +    private readonly SemaphoreSlim _submissions = new(1);
@@ -2511,8 +2714,8 @@ index 0000000..c4753eb
 +    }
 +
 +    internal async Task<IReadOnlyList<string>> SubmitAsync(string action, string tab, string[] paths,
-+        string? before, CancellationToken cancellationToken, string[]? displayOrder = null) =>
-+        (await SendAsync(action, tab, paths, before, null, null, null, null, null, null,
++        string? before, CancellationToken cancellationToken, string[]? displayOrder = null, string? target = null) =>
++        (await SendAsync(action, tab, paths, before, null, null, null, target, null, null,
 +            cancellationToken, displayOrder: displayOrder))?.Accepted ?? [];
 +
 +    internal async Task<bool> SubmitBoxAsync(string action, string box, string? tab = null, bool? collapsed = null,
@@ -2530,10 +2733,15 @@ index 0000000..c4753eb
 +        await SendAsync("move-many", null, [], null, null, null, null, null, null, null,
 +            CancellationToken.None, moves: moves) is not null;
 +
++    internal async Task<bool> SubmitCapsuleOrderAsync(string box, string[] order) =>
++        await SendAsync("capsule-order", null, [], null, box, null, null, null, null, null,
++            CancellationToken.None, capsuleOrder: order) is not null;
++
 +    private async Task<Snapshot?> SendAsync(string action, string? tab, string[] paths, string? before,
 +        string? box, bool? collapsed, RectInt32? bounds, string? target, string[]? expectedTabs, string? collapseMode,
 +        CancellationToken cancellationToken, string? setting = null, string? value = null, double? capsuleWidth = null,
-+        string[]? displayOrder = null, Dictionary<string, string>? metadata = null, Move[]? moves = null)
++        string[]? displayOrder = null, Dictionary<string, string>? metadata = null, Move[]? moves = null,
++        string[]? capsuleOrder = null)
 +    {
 +        await _submissions.WaitAsync(cancellationToken);
 +        try
@@ -2551,6 +2759,7 @@ index 0000000..c4753eb
 +                Id = id, Action = action, Box = box, Tab = tab, Paths = paths, Before = before, Collapsed = collapsed,
 +                Target = target, ExpectedTabs = expectedTabs, CollapseMode = collapseMode, Setting = setting, Value = value,
 +                CapsuleWidth = capsuleWidth, DisplayOrder = displayOrder, Metadata = metadata,
++                CapsuleOrder = capsuleOrder,
 +                Moves = moves?.Select(move => new
 +                {
 +                    move.Box,
@@ -2594,10 +2803,10 @@ index 0000000..c4753eb
 +#endif
 diff --git a/src/DeskBox/ViewModels/WidgetViewModel.ReferenceGridPreview.cs b/src/DeskBox/ViewModels/WidgetViewModel.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..fec4e04
+index 0000000..9f10f23
 --- /dev/null
 +++ b/src/DeskBox/ViewModels/WidgetViewModel.ReferenceGridPreview.cs
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,109 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Models;
 +using DeskBox.Services;
@@ -2645,13 +2854,36 @@ index 0000000..fec4e04
 +        }
 +    }
 +
-+    internal async Task RefreshReferenceGridAsync(CancellationToken cancellationToken = default)
++    internal async Task RefreshReferenceGridAsync(CancellationToken cancellationToken = default, bool reuseItems = false,
++        bool checkFiles = false)
 +    {
 +        if (ReferenceGridPreview.Current is not { } workspace ||
 +            !Config.Metadata.TryGetValue(ReferenceGridPreview.GroupKey, out string? group))
 +            return;
 +
-+        var files = await Task.WhenAll(workspace.GetFiles(group).Select(path =>
++        var existing = reuseItems ? Items.ToDictionary(item => item.Path, StringComparer.OrdinalIgnoreCase) : null;
++        var paths = workspace.GetFiles(group);
++        if (checkFiles && existing is not null)
++        {
++            // F5 只重新载入内容变化的文件。元数据探测放在后台，保留未变图标、选区和滚动位置。
++            var stamps = existing.Values.Select(item => (item.Path, item.LastModified, item.FileSize, item.IsFolder)).ToArray();
++            var stale = await Task.Run(() => stamps.Where(item =>
++            {
++                cancellationToken.ThrowIfCancellationRequested();
++                try
++                {
++                    FileSystemInfo file = item.IsFolder ? new DirectoryInfo(item.Path) : new FileInfo(item.Path);
++                    return !file.Exists || file.LastWriteTime != item.LastModified ||
++                        file is FileInfo data && data.Length != item.FileSize;
++                }
++                catch (IOException) { return true; }
++                catch (UnauthorizedAccessException) { return true; }
++            }).Select(item => item.Path).ToArray(), cancellationToken);
++            if (_isDisposed || !paths.SequenceEqual(workspace.GetFiles(group), StringComparer.OrdinalIgnoreCase)) return;
++            foreach (string path in stale) existing.Remove(path);
++        }
++        var files = await Task.WhenAll(paths.Select(path =>
++            existing is not null && existing.TryGetValue(path, out var cached) ? Task.FromResult<WidgetItem?>(cached) :
 +            _fileService.TryCreateWidgetItemAsync(path,
 +                hideShortcutArrowOverlay: _hideShortcutArrowOverlay,
 +                showImageFilesAsIcons: _showImageFilesAsIcons,
@@ -2662,28 +2894,38 @@ index 0000000..fec4e04
 +                loadShortcutTarget: false)));
 +        cancellationToken.ThrowIfCancellationRequested();
 +
-+        if (_isDisposed)
++        if (_isDisposed || !paths.SequenceEqual(workspace.GetFiles(group), StringComparer.OrdinalIgnoreCase))
 +            return;
-+        // 始终按成员目录的次序投影，跨格子只替换引用。
-+        Items.Clear();
-+        foreach (var file in files.OfType<WidgetItem>())
-+            Items.Add(file);
++        // 拖排时只调整顺序，保留已加载的图标和未变化的项目。
++        var desired = files.OfType<WidgetItem>().ToArray();
++        var retained = desired.ToHashSet();
++        for (int i = Items.Count - 1; i >= 0; i--)
++            if (!retained.Contains(Items[i])) Items.RemoveAt(i);
++        bool added = false;
++        for (int i = 0; i < desired.Length; i++)
++        {
++            if (i < Items.Count && ReferenceEquals(Items[i], desired[i])) continue;
++            int old = Items.IndexOf(desired[i]);
++            if (old >= 0) Items.Move(old, i);
++            else { Items.Insert(i, desired[i]); added = true; }
++        }
 +        SortItems();
 +        RebuildStackDisplayItems();
-+        if (_referenceGridHydrationEnabled)
++        if (_referenceGridHydrationEnabled && added)
 +            StartItemHydration();
 +    }
 +}
 +#endif
 diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..5d64d21
+index 0000000..98ad26f
 --- /dev/null
 +++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,343 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Models;
 +using DeskBox.Services;
++using DeskBox.Helpers;
 +using DeskBox.ViewModels;
 +using Microsoft.UI.Xaml;
 +using Microsoft.UI.Xaml.Controls;
@@ -2714,7 +2956,13 @@ index 0000000..5d64d21
 +            active.SelectedItems.Add(item);
 +        }
 +        var selection = GetSelectedItems().Where(member => member is not WidgetStackItem).ToArray();
-+        var menu = selection.Length > 1 ? CreateMultiSelectionFlyout() : CreateItemFlyout(item);
++        CreateReferenceItemMenu(item, selection, mapped, workspace).ShowAt(Root, pointer);
++    }
++
++    private MenuFlyout CreateReferenceItemMenu(WidgetItem item, IReadOnlyList<WidgetItem> selection,
++        bool mapped, ReferenceGridPreview workspace)
++    {
++        var menu = selection.Count > 1 ? CreateMultiSelectionFlyout() : CreateItemFlyout(item);
 +        var supported = new HashSet<string>(new[]
 +        {
 +            T("Widget.Open"), T("Widget.ShowInExplorer"), T("Widget.CopyPath"), T("Common.Properties"),
@@ -2722,18 +2970,15 @@ index 0000000..5d64d21
 +            T("Widget.RunAsAdministrator"), T("Widget.CreateShortcut"),
 +        }, StringComparer.Ordinal);
 +        if (mapped) supported.Add(T("Widget.ExtractAll"));
-+        foreach (var entry in menu.Items)
++        foreach (var entry in menu.Items.ToArray())
 +        {
 +            if (entry is MenuFlyoutSubItem submenu && submenu.Text != T("Widget.OpenWith") &&
 +                submenu.Text != T("Widget.CompressTo"))
-+            {
-+                submenu.IsEnabled = false;
-+                submenu.Text += " · 暂未接入 SoulDesk";
-+            }
++                menu.Items.Remove(entry);
 +            else if (entry is MenuFlyoutItem command && !supported.Contains(command.Text))
-+                ReferenceGridPreview.DisableMenu(entry);
++                menu.Items.Remove(entry);
 +        }
-+        if (selection.Length > 1 && ViewModel.FileStacksEnabled &&
++        if (selection.Count > 1 && ViewModel.FileStacksEnabled &&
 +            !menu.Items.OfType<MenuFlyoutItem>().Any(command => command.Text == T("Widget.Stack.Start")))
 +        {
 +            var create = new MenuFlyoutItem { Text = T("Widget.Stack.Start"), Icon = new FontIcon { Glyph = "\uE81E" } };
@@ -2742,20 +2987,103 @@ index 0000000..5d64d21
 +        }
 +        if (!mapped)
 +        {
-+            var release = new MenuFlyoutItem { Text = T("Widget.MoveBackToDesktop"), Icon = new FontIcon { Glyph = "\uE74A" } };
-+            release.Click += async (_, _) =>
++            var order = new MenuFlyoutSubItem { Text = "调整顺序", Icon = new FontIcon { Glyph = "\uE8CB" } };
++            foreach (var (label, mode, keys) in new[] { ("移到最前", "first", "Ctrl+Shift+Home"), ("移到最后", "last", "Ctrl+Shift+End") })
 +            {
-+                try
++                var move = new MenuFlyoutItem { Text = label, KeyboardAcceleratorTextOverride = keys };
++                move.Click += async (_, _) => await ChangeReferencesAsync(mode, selection);
++                order.Items.Add(move);
++            }
++            menu.Items.Add(new MenuFlyoutSeparator());
++            menu.Items.Add(order);
++            if (workspace.Renderer is { } renderer)
++            {
++                var targets = new MenuFlyoutSubItem { Text = "归入其他格子", Icon = new FontIcon { Glyph = "\uE8B7" } };
++                foreach (var box in renderer.State.Boxes.Select(placement => placement.Box))
++                foreach (var tab in box.Tabs.Where(tab => !tab.Search && tab.Folder is null && tab.Id != WidgetId))
 +                {
-+                    foreach (var member in selection)
-+                        await workspace.ReleaseAsync(WidgetId, member.Path);
++                    var target = new MenuFlyoutItem { Text = box.Tabs.Length == 1 ? tab.Name :
++                        box.Tabs.First(t => t.Id == box.Active).Name + " / " + tab.Name };
++                    target.Click += async (_, _) => await ChangeReferencesAsync("transfer", selection, tab.Id);
++                    targets.Items.Add(target);
 +                }
-+                catch (Exception error) { App.Log($"移出格子失败 {error.Message}"); }
-+            };
-+            int properties = menu.Items.ToList().FindIndex(entry => entry is MenuFlyoutItem command && command.Text == T("Common.Properties"));
-+            menu.Items.Insert(properties > 0 ? properties - 1 : menu.Items.Count, release);
++                if (targets.Items.Count > 0) menu.Items.Add(targets);
++            }
++            var release = new MenuFlyoutItem { Text = "移出格子，保留原文件", Icon = new FontIcon { Glyph = "\uE74A" },
++                KeyboardAcceleratorTextOverride = "Delete" };
++            release.Click += async (_, _) => await ChangeReferencesAsync("release", selection);
++            menu.Items.Add(release);
 +        }
-+        menu.ShowAt(Root, pointer);
++        for (int i = menu.Items.Count - 1; i >= 0; i--)
++            if (menu.Items[i] is MenuFlyoutSeparator && (i == 0 || i == menu.Items.Count - 1 || menu.Items[i - 1] is MenuFlyoutSeparator))
++                menu.Items.RemoveAt(i);
++        return menu;
++    }
++
++    private void AppendReferenceCommands(MenuFlyout menu)
++    {
++        var paste = new MenuFlyoutItem { Text = "粘贴桌面引用", KeyboardAcceleratorTextOverride = "Ctrl+V",
++            Icon = new FontIcon { Glyph = "\uE77F" }, IsEnabled = CanPasteFromClipboard() };
++        paste.Click += async (_, _) => await RunAsync(PasteFromClipboardAsync);
++        menu.Items.Add(paste);
++        foreach (var (label, action, glyph) in new[] { ("添加桌面项目", "pick", "\uE710"), ("管理桌面格子", "manager", "\uE713") })
++        {
++            var item = new MenuFlyoutItem { Text = label, Icon = new FontIcon { Glyph = glyph } };
++            item.Click += (_, _) =>
++            {
++                if (ReferenceGridPreview.Current?.SubmitSettingAsync(ViewModel.Config, action, action: "show") is { } request)
++                    _ = ReferenceGridPreview.ObserveBoxEditAsync(request);
++            };
++            menu.Items.Add(item);
++        }
++    }
++
++    private async Task PasteReferencesAsync(ReferenceGridPreview workspace)
++    {
++        if (_isDisposed || _isImportBusy || ViewModel.MappedFolderPath is not null) return;
++        if (!ShellClipboardHelper.TryGetFileDropList(out var paths, out bool cut) || cut ||
++            paths.Length == 0 || paths.Any(path => !workspace.IsFixturePath(path)))
++        {
++            ShowFeedback(new WidgetFeedbackRequest("请复制桌面上的文件或快捷方式，不支持剪切。", WidgetFeedbackSeverity.Info));
++            return;
++        }
++        var newItems = paths.Except(workspace.GetFiles(WidgetId), StringComparer.OrdinalIgnoreCase).ToArray();
++        if (newItems.Length == 0) return;
++        try
++        {
++            if ((await ViewModel.ImportPathsAsync(newItems)).Count != newItems.Length)
++                ShowFeedback(new WidgetFeedbackRequest("文件列表已变化，请重新选择。", WidgetFeedbackSeverity.Warning));
++        }
++        catch (Exception error) { ReferenceFailure(error); }
++    }
++
++    private async Task ChangeReferencesAsync(string action, IReadOnlyList<WidgetItem> selection, string? target = null)
++    {
++        if (_isDisposed || _isImportBusy || ViewModel.MappedFolderPath is not null ||
++            ReferenceGridPreview.Current is not { } workspace || selection.Any(item => item is WidgetStackItem)) return;
++        var wanted = selection.Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
++        if (wanted.Count == 0) return;
++        var paths = ViewModel.Items.Where(item => wanted.Contains(item.Path)).Select(item => item.Path).ToArray();
++        if (paths.Length != wanted.Count) return;
++        try
++        {
++            if (action is "first" or "last")
++                await ViewModel.ImportPathsAsync(paths, preferredManualIndex: action == "first" ? 0 : ViewModel.VisibleItems.Count());
++            else if (workspace.Renderer is { } renderer)
++            {
++                var result = await renderer.SubmitAsync(action, WidgetId, paths, null, CancellationToken.None, target: target);
++                if (result.Count != paths.Length) throw new InvalidOperationException("未收到格子保存确认。");
++            }
++            else if (action == "release")
++                foreach (var path in paths) await workspace.ReleaseAsync(WidgetId, path);
++        }
++        catch (Exception error) { ReferenceFailure(error); }
++    }
++
++    private void ReferenceFailure(Exception error)
++    {
++        App.Log($"格子文件引用操作未完成 {error.Message}");
++        if (!_isDisposed) ShowFeedback(new WidgetFeedbackRequest("操作未完成，请刷新格子后重试。", WidgetFeedbackSeverity.Warning));
 +    }
 +
 +    private static DataPackageOperation ReferenceEffect(DataPackageOperation allowed) =>
@@ -2776,22 +3104,107 @@ index 0000000..5d64d21
 +
 +    private void ApplyReferenceDragOver(DragEventArgs args)
 +    {
++        if (TryPreviewReferenceReorder(args)) return;
 +        SetReferenceDropEffect(args, ViewModel);
 +        if (args.AcceptedOperation != DataPackageOperation.None)
++        {
 +            ApplyDropVisual(FileDropVisualState.Accept);
++            var view = GetActiveItemsView();
++            var point = args.GetPosition(view);
++            if (view.Items.Count > 0 && ReorderDropIndexCalculator.IsPointerOverRealizedItem(view, point))
++            {
++                _externalDropInsertionIndex = ReorderDropIndexCalculator.Compute(view, point, _externalDropInsertionIndex);
++                TryUpdateReorderInsertionIndicator(view, _externalDropInsertionIndex, point, true);
++            }
++            else ClearExternalDropPreviewPlacement();
++        }
 +        else
++        {
++            ClearExternalDropPreviewPlacement();
 +            ApplyDropVisual(FileDropVisualState.None);
++        }
 +    }
 +
-+    internal static Task ApplyReferenceHostDropAsync(WidgetViewModel model, DragEventArgs args) =>
-+        ImportReferenceDropAsync(model, args, _ => null);
++    // 同一格内直接使用拖动源记录的路径，避开 .lnk 经过存储代理时被解析成目标程序。
++    // 只在松手时提交，取消拖动不会切换排序模式。
++    private bool TryPreviewReferenceReorder(DragEventArgs args)
++    {
++        if (ViewModel.MappedFolderPath is not null || _activeDragSourcePaths.Length == 0 ||
++            _stackPopoverDragActive || _isDisposed || _isImportBusy || _stackProjectionTransitionPending)
++            return false;
++        var effect = ReferenceEffect(args.AllowedOperations);
++        if (effect == DataPackageOperation.None) return false;
++        args.Handled = true;
++        args.AcceptedOperation = effect;
++        args.DragUIOverride.Caption = "调整顺序";
++        _isSurfaceReorderDragActive = true;
++        _surfaceReorderPaths = _activeDragSourcePaths;
++        UpdateSurfaceReorderPreview(args.GetPosition(GetActiveItemsView()));
++        return true;
++    }
++
++    private async Task SaveReferenceOrderAsync(Windows.Foundation.Point position)
++    {
++        var paths = _surfaceReorderPaths;
++        int insertion = ReorderDropIndexCalculator.Compute(GetActiveItemsView(), position, _surfaceReorderInsertionIndex);
++        PersistSurfaceReorder();
++        if (insertion < 0) return;
++        try { await ViewModel.ImportPathsAsync(paths, preferredManualIndex: insertion); }
++        catch (Exception error) { ReferenceFailure(error); }
++    }
++
++    // 隔离验收在已布局的图标和列表上取得实际容器，验证插入线与提交路径。
++    internal async Task VerifyReferenceReorderAsync()
++    {
++        var view = GetActiveItemsView();
++        view.UpdateLayout();
++        if (view.Items.Count != 2 || view.ContainerFromIndex(0) is not FrameworkElement first ||
++            view.Items[1] is not WidgetItem moving)
++            throw new InvalidOperationException("隔离拖排样本尚未完成布局。");
++        var menu = CreateReferenceItemMenu(moving, [moving], false, ReferenceGridPreview.Current!);
++        var targets = menu.Items.OfType<MenuFlyoutSubItem>().FirstOrDefault(item => item.Text == "归入其他格子");
++        if (targets is null || targets.Items.OfType<MenuFlyoutItem>().Any(item => item.Text == "搜索") ||
++            !menu.Items.OfType<MenuFlyoutSubItem>().Any(item => item.Text == "调整顺序") ||
++            !menu.Items.OfType<MenuFlyoutItem>().Any(item => item.Text.Contains("保留原文件")) ||
++            menu.Items.OfType<MenuFlyoutItem>().Any(item => item.Text.Contains("暂未接入")))
++            throw new InvalidOperationException("文件菜单不完整或允许将文件放入搜索格子。");
++        var prior = ViewModel.Items.ToArray();
++        await RefreshAsync();
++        if (!prior.SequenceEqual(ViewModel.Items))
++            throw new InvalidOperationException("刷新重新加载了未变的文件项。");
++        var position = first.TransformToVisual(view).TransformPoint(new Windows.Foundation.Point(2, 2));
++        _surfaceReorderPaths = [moving.Path];
++        _isSurfaceReorderDragActive = true;
++        UpdateSurfaceReorderPreview(position);
++        if (_surfaceReorderInsertionIndex != 0 || ReorderInsertionIndicator.Visibility != Visibility.Visible)
++            throw new InvalidOperationException("拖排插入位置或指示线不可用。");
++        await SaveReferenceOrderAsync(position);
++    }
++
++    internal static Task ApplyReferenceHostDropAsync(FileWidgetContentAdapter file, DragEventArgs args)
++    {
++        if (file.Surface is { } surface && surface._activeDragSourcePaths.Length > 0)
++            return surface.ApplyReferenceDropAsync(args);
++        return ImportReferenceDropAsync(file.ViewModel, args, null);
++    }
 +
 +    private async Task ApplyReferenceDropAsync(DragEventArgs args)
 +    {
 +        try
 +        {
-+            await ImportReferenceDropAsync(ViewModel, args,
-+                paths => CaptureExternalDropInsertionIndex(paths, args.GetPosition(GetActiveItemsView())));
++            if (s_referenceDropEvents.TryGetValue(args, out _)) return;
++            if (TryPreviewReferenceReorder(args))
++            {
++                s_referenceDropEvents.Add(args, new object());
++                _activeDragHandledAsStackMembership = true;
++                CommitSurfaceReorder(args.GetPosition(GetActiveItemsView()));
++                return;
++            }
++            var view = GetActiveItemsView();
++            var point = args.GetPosition(view);
++            int? index = view.Items.Count > 0 && ReorderDropIndexCalculator.IsPointerOverRealizedItem(view, point)
++                ? ReorderDropIndexCalculator.Compute(view, point, _externalDropInsertionIndex) : null;
++            await ImportReferenceDropAsync(ViewModel, args, index);
 +        }
 +        finally
 +        {
@@ -2800,8 +3213,7 @@ index 0000000..5d64d21
 +        }
 +    }
 +
-+    private static async Task ImportReferenceDropAsync(WidgetViewModel model, DragEventArgs args,
-+        Func<string[], int?> insertion)
++    private static async Task ImportReferenceDropAsync(WidgetViewModel model, DragEventArgs args, int? index)
 +    {
 +        if (!s_referenceDropEvents.TryAdd(args, new object()))
 +            return;
@@ -2809,7 +3221,6 @@ index 0000000..5d64d21
 +        args.Handled = true;
 +        args.AcceptedOperation = DataPackageOperation.None;
 +        string[] eligible;
-+        int? index;
 +        try
 +        {
 +            var effect = ReferenceEffect(args.AllowedOperations);
@@ -2836,7 +3247,6 @@ index 0000000..5d64d21
 +            eligible = paths.Where(workspace.IsFixturePath).ToArray();
 +            if (eligible.Length == 0)
 +                return;
-+            index = insertion(eligible);
 +            args.AcceptedOperation = effect;
 +        }
 +        catch (Exception error)
@@ -2857,10 +3267,10 @@ index 0000000..5d64d21
 +#endif
 diff --git a/src/DeskBox/Views/ContentWidgetWindow.ReferenceGrid.cs b/src/DeskBox/Views/ContentWidgetWindow.ReferenceGrid.cs
 new file mode 100644
-index 0000000..7a318e4
+index 0000000..3116c6a
 --- /dev/null
 +++ b/src/DeskBox/Views/ContentWidgetWindow.ReferenceGrid.cs
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,190 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Controls;
 +using DeskBox.Controls.WidgetContents;
@@ -2918,7 +3328,7 @@ index 0000000..7a318e4
 +        var localization = App.Current.LocalizationService;
 +        flyout.Items.Add(ReferenceGridMenuItem(localization.T("Common.NewWidget"), "\uE710", () => SubmitReferenceGridSetting("new", action: "show")));
 +        flyout.Items.Add(ReferenceGridMenuItem(localization.T("Common.NewFolderMapping"), "\uE8B7", () => SubmitReferenceGridSetting("map", action: "show")));
-+        flyout.Items.Add(ReferenceGridMenuItem(localization.T("Common.AddFeatureWidget"), "\uE710", () => SubmitReferenceGridSetting("feature-settings", action: "show")));
++        flyout.Items.Add(ReferenceGridMenuItem("搜索格子设置", "\uE721", () => SubmitReferenceGridSetting("search-settings", action: "show")));
 +    }
 +
 +    private MenuFlyout CreateReferenceGridMenu()
@@ -2964,9 +3374,9 @@ index 0000000..7a318e4
 +        if (savedScreen is not (null or "@primary") && (renderer.State.Displays ?? []).All(display => display.Id != savedScreen))
 +            binding.Items.Add(new MenuFlyoutItem { Text = "已绑定显示器离线", IsEnabled = false });
 +        flyout.Items.Add(binding);
-+        var folderOptions = FileWidgetFolderOpenBehaviorMenuBuilder.Create(_config, localization,
-+            value => SubmitReferenceGridSetting("folder-open", value));
-+        flyout.Items.Add(tab?.Folder is null ? ReferenceGridPreview.DisableMenu(folderOptions, "仅目录映射可用") : folderOptions);
++        if (tab?.Folder is not null)
++            flyout.Items.Add(FileWidgetFolderOpenBehaviorMenuBuilder.Create(_config, localization,
++                value => SubmitReferenceGridSetting("folder-open", value)));
 +        WidgetGroupMenuBuilder.Append(flyout, _config, App.Current.WidgetManager, localization);
 +        if (renderer.State.Boxes.Select(placement => placement.Box).FirstOrDefault(box =>
 +            box.Tabs.Length > 1 && box.Active == _config.Id) is { } group)
@@ -2999,13 +3409,15 @@ index 0000000..7a318e4
 +                _ => SubmitReferenceGridSetting("reset-group-switching")));
 +            flyout.Items.Add(appearance);
 +        }
-+        flyout.Items.Add(ReferenceGridMenuItem(localization.T(WidgetSettingsMenuHelper.GetLocalizationKey(WidgetKind.File)),
-+            "\uE713", () => SubmitReferenceGridSetting("file-settings", action: "show")));
++        if (tab?.Search != true)
++            flyout.Items.Add(ReferenceGridMenuItem(localization.T(WidgetSettingsMenuHelper.GetLocalizationKey(WidgetKind.File)),
++                "\uE713", () => SubmitReferenceGridSetting("file-settings", action: "show")));
 +        var management = new MenuFlyoutSubItem { Text = "桌面格子管理", Icon = new FontIcon { Glyph = "\uE8A9" } };
 +        management.Items.Add(ReferenceGridMenuItem("管理桌面格子", "\uE713", () => SubmitReferenceGridSetting("manager", action: "show")));
++        management.Items.Add(ReferenceGridMenuItem("排布与显隐", "\uE7F8", () => SubmitReferenceGridSetting("layout", action: "show")));
 +        management.Items.Add(ReferenceGridMenuItem("桌面整理", "\uE74C", () => SubmitReferenceGridSetting("organization", action: "show")));
-+        management.Items.Add(ReferenceGridMenuItem("全局搜索", "\uE721", () => SubmitReferenceGridSetting("search", action: "show")));
-+        if (tab?.Folder is null)
++        management.Items.Add(ReferenceGridMenuItem("搜索文件和应用", "\uE721", () => SubmitReferenceGridSetting("search", action: "show")));
++        if (tab is { Search: false, Folder: null })
 +        {
 +            management.Items.Add(ReferenceGridMenuItem("添加桌面项目", "\uE710", () => SubmitReferenceGridSetting("pick", action: "show")));
 +            management.Items.Add(ReferenceGridMenuItem("自动归类规则", "\uE74C", () => SubmitReferenceGridSetting("rules", action: "show")));
@@ -3044,6 +3456,7 @@ index 0000000..7a318e4
 +            }
 +        }
 +        Collect(menu.Items);
++        Collect(CreateReferenceGridCreationMenu().Items);
 +        return new { labels, disabled };
 +    }
 +}
@@ -3163,10 +3576,10 @@ index 35d897e..0bd8899 100644
      }
 diff --git a/src/DeskBox/App.ReferenceLayout.cs b/src/DeskBox/App.ReferenceLayout.cs
 new file mode 100644
-index 0000000..f156be8
+index 0000000..91f3f83
 --- /dev/null
 +++ b/src/DeskBox/App.ReferenceLayout.cs
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,233 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Models;
 +using DeskBox.Services;
@@ -3195,20 +3608,26 @@ index 0000000..f156be8
 +            Id = rule.Id, Name = rule.Name, Extensions = [.. rule.Extensions]
 +        }).ToList();
 +        foreach (var item in _referenceWindows)
-+            item.Content.ViewModel.RefreshReferenceStackRules();
++            if (item.Content is Controls.WidgetContents.FileWidgetContentAdapter file)
++                file.ViewModel.RefreshReferenceStackRules();
 +    }
 +
 +    private static DisplayArea ReferenceDisplay(RectInt32 bounds) => DisplayArea.GetFromPoint(
 +        new PointInt32(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2), DisplayAreaFallback.Nearest);
 +
-+    internal bool BeginReferenceCoordinatedMove(IntPtr sourceHandle)
++    internal bool BeginReferenceCoordinatedMove(IntPtr sourceHandle, bool onlyBar = false)
 +    {
-+        if (_referenceMove is not null || _referenceGrid?.Renderer?.State is not { CoordinatedMove: true, Visible: true })
++        if (_referenceMove is not null || _referenceGrid?.Renderer?.State is not { Visible: true } state ||
++            (onlyBar ? state.CapsuleBar is null : !state.CoordinatedMove))
 +            return false;
 +        var source = _referenceWindows.FirstOrDefault(entry => entry.Window.WindowHandle == sourceHandle).Window;
 +        if (source is null || !source.CanParticipateInCoordinatedMove) return false;
++        bool InBar(ContentWidgetWindow window) => window.ReferenceCapsuleEligible &&
++            _referenceCapsules.ContainsKey(window.Config.Metadata[ReferenceGridPreview.BoxKey]);
++        if (onlyBar && !InBar(source)) return false;
 +        var display = ReferenceDisplay(source.CoordinatedMoveBounds).DisplayId;
 +        var entries = _referenceWindows.Where(entry => entry.Window.CanParticipateInCoordinatedMove &&
++                (!onlyBar || InBar(entry.Window)) &&
 +                ReferenceDisplay(entry.Window.CoordinatedMoveBounds).DisplayId == display)
 +            .Select(entry => (entry.Window, entry.Window.CoordinatedMoveBounds)).ToArray();
 +        if (entries.Length < 2) return false;
@@ -3274,9 +3693,63 @@ index 0000000..f156be8
 +        }
 +    }
 +
++    private sealed record CapsuleDrag(IntPtr Handle, string Active, string[] Members,
++        RectInt32[] Slots, RectInt32 Work, string Direction, int Spacing)
++    {
++        public string[] Order { get; set; } = Members;
++    }
++    private CapsuleDrag? _referenceCapsuleDrag;
++
++    internal bool BeginReferenceCapsuleDrag(IntPtr handle)
++    {
++        if (_referenceGrid?.Renderer?.State is not { Visible: true, CapsuleBar: not null } state) return false;
++        var window = _referenceWindows.FirstOrDefault(entry => entry.Window.WindowHandle == handle).Window;
++        if (window is null || !window.ReferenceCapsuleEligible) return false;
++        var id = window.Config.Metadata[ReferenceGridPreview.BoxKey];
++        if (!_referenceCapsules.TryGetValue(id, out var start)) return false;
++        var display = ReferenceDisplay(start);
++        var placement = SettingsService.Settings.WidgetCapsuleBarPlacement;
++        bool vertical = placement is "Left" or "Right" || placement == "Floating" && state.CapsuleBar == "Vertical";
++        var slots = _referenceCapsules.Where(pair => ReferenceDisplay(pair.Value).DisplayId == display.DisplayId)
++            .OrderBy(pair => vertical ? pair.Value.Y : pair.Value.X).ToArray();
++        if (slots.Length < 2) return false;
++        _referenceCapsuleDrag = new CapsuleDrag(handle, id, slots.Select(pair => pair.Key).ToArray(),
++            slots.Select(pair => pair.Value).ToArray(), display.WorkArea, vertical ? "Vertical" : "Horizontal",
++            (int)Math.Round(state.CapsuleSpacing * WidgetPositioningService.GetDpiScale(display.WorkArea)));
++        return true;
++    }
++
++    internal bool PreviewReferenceCapsuleDrag(IntPtr handle, RectInt32 proposed)
++    {
++        if (_referenceCapsuleDrag is not { } drag || drag.Handle != handle) return false;
++        var order = WidgetCapsuleOrderCalculator.MoveToNearestSlot(drag.Members, drag.Slots, drag.Active, proposed, drag.Direction);
++        if (order.SequenceEqual(drag.Order)) return true;
++        drag.Order = order.ToArray();
++        var layout = WidgetCapsuleArrangementCalculator.Calculate(order.Select(id =>
++        {
++            var bounds = _referenceCapsules[id];
++            return new WidgetCapsuleArrangementItem(id, bounds.Width, bounds.Height);
++        }).ToArray(), drag.Work, new PointInt32(drag.Slots[0].X, drag.Slots[0].Y),
++            WidgetPositionAnchors.LeftTop, drag.Direction, drag.Spacing);
++        foreach (var entry in _referenceWindows)
++            if (layout.TryGetValue(entry.Window.Config.Metadata[ReferenceGridPreview.BoxKey], out var slot))
++                entry.Window.PreviewCompactArrangement(slot);
++        return true;
++    }
++
++    internal bool EndReferenceCapsuleDrag(IntPtr handle, bool moved)
++    {
++        if (_referenceCapsuleDrag is not { } drag || drag.Handle != handle) return false;
++        _referenceCapsuleDrag = null;
++        if (moved && !drag.Order.SequenceEqual(drag.Members) && _referenceGrid?.Renderer is { } renderer)
++            _ = ReferenceGridPreview.ObserveBoxEditAsync(renderer.SubmitCapsuleOrderAsync(drag.Active, drag.Order));
++        return true;
++    }
++
 +    private void ArrangeReferenceCapsules(ReferenceGridRenderer.Snapshot state)
 +    {
-+        if (!state.Visible || _referenceMove is not null) return;
++        if (!state.Visible || _referenceMove is not null || _referenceCapsuleDrag is not null) return;
++        if (state.CapsuleBar is null && _referenceCapsules.Count == 0) return;
 +        var byId = _referenceWindows
 +            .ToDictionary(entry => entry.Window.Config.Metadata[ReferenceGridPreview.BoxKey], entry => entry.Window);
 +        foreach (string previous in _referenceCapsules.Keys.Where(id =>
@@ -3306,8 +3779,15 @@ index 0000000..f156be8
 +            string placement = SettingsService.Settings.WidgetCapsuleBarPlacement;
 +            bool vertical = placement is "Left" or "Right" ||
 +                (placement == "Floating" && state.CapsuleBar == "Vertical");
-+            var order = items.OrderBy(item => vertical ? item.Bounds.Y : item.Bounds.X).ToArray();
-+            var start = order[0].Bounds;
++            var byPosition = items.OrderBy(item => vertical ? item.Bounds.Y : item.Bounds.X).ToArray();
++            var start = byPosition[0].Bounds;
++            var order = state.CapsuleOrder is { Length: > 0 } saved
++                ? byPosition.OrderBy(item =>
++                {
++                    int index = Array.IndexOf(saved, item.Id);
++                    return index < 0 ? int.MaxValue : index;
++                }).ToArray()
++                : byPosition;
 +            var (point, anchor) = placement switch
 +            {
 +                "Top" => (new PointInt32(start.X, work.Y), WidgetPositionAnchors.LeftTop),
@@ -3424,7 +3904,7 @@ index 4192c4a..27b1b80 100644
                  ApplyCustomWidgetBackground();
                  DispatcherQueue.TryEnqueue(() => reopenCustomizer());
 diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.SelectionAndMenus.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.SelectionAndMenus.cs
-index 9d47311..dfeb1bd 100644
+index 9d47311..6228697 100644
 --- a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.SelectionAndMenus.cs
 +++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.SelectionAndMenus.cs
 @@ -1,4 +1,4 @@
@@ -3463,7 +3943,23 @@ index 9d47311..dfeb1bd 100644
          flyout.Items.Add(view);
  
          var sortBy = new MenuFlyoutSubItem
-@@ -1270,6 +1284,10 @@ public sealed partial class FileSurfaceContent
+@@ -1265,19 +1279,38 @@
+         flyout.Items.Add(refresh);
+
+         flyout.Items.Add(new MenuFlyoutSeparator());
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current?.Renderer is not null && ViewModel.MappedFolderPath is null)
++        {
++            AppendReferenceCommands(flyout);
++            flyout.Items.Add(new MenuFlyoutSeparator());
++            if (hostItems.TitleStyleItem is not null) flyout.Items.Add(hostItems.TitleStyleItem);
++            flyout.Items.Add(CreateStackSettingsMenu());
++            if (hostItems.CloseWidgetItem is not null) flyout.Items.Add(hostItems.CloseWidgetItem);
++            return flyout;
++        }
++#endif
+
+         MenuFlyoutItem paste =
              CreateMenuItem("Common.Paste", "\uE77F");
          paste.KeyboardAcceleratorTextOverride = "Ctrl+V";
          paste.IsEnabled = hasMappedFolder && CanPasteFromClipboard();
@@ -3474,7 +3970,22 @@ index 9d47311..dfeb1bd 100644
          paste.Click += async (_, _) =>
          {
              flyout.Hide();
-@@ -1293,6 +1311,10 @@ public sealed partial class FileSurfaceContent
+             await RunAsync(PasteFromClipboardAsync);
+         };
+-        flyout.Items.Add(paste);
+-
+-        flyout.Items.Add(new MenuFlyoutSeparator());
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is null)
++#endif
++        {
++            flyout.Items.Add(paste);
++            flyout.Items.Add(new MenuFlyoutSeparator());
++        }
+
+         flyout.Items.Add(CreateNewSubMenu(hasMappedFolder));
+
+@@ -1293,6 +1326,10 @@ public sealed partial class FileSurfaceContent
              "Widget.OpenStorageFolder",
              "\uE838");
          openFolder.IsEnabled = hasMappedFolder;
@@ -3485,7 +3996,7 @@ index 9d47311..dfeb1bd 100644
          openFolder.Click += (_, _) =>
          {
              flyout.Hide();
-@@ -1332,6 +1354,10 @@ public sealed partial class FileSurfaceContent
+@@ -1332,6 +1369,10 @@ public sealed partial class FileSurfaceContent
              CreateMenuItem("Common.NewFolder", "\uE8B7");
          newFolder.KeyboardAcceleratorTextOverride = "Ctrl+Shift+N";
          newFolder.IsEnabled = hasMappedFolder;
@@ -3496,7 +4007,7 @@ index 9d47311..dfeb1bd 100644
          newFolder.Click += async (_, _) =>
          {
              await CreateFolderInMappedLocationAsync();
-@@ -1531,7 +1557,7 @@ public sealed partial class FileSurfaceContent
+@@ -1531,7 +1572,7 @@ public sealed partial class FileSurfaceContent
                  Text = $"{size:0}",
                  IsChecked = Math.Abs(ViewModel.EffectiveIconSize - size) < 0.01
              };
@@ -3505,7 +4016,7 @@ index 9d47311..dfeb1bd 100644
              menu.Items.Add(item);
          }
  
-@@ -1542,7 +1568,7 @@ public sealed partial class FileSurfaceContent
+@@ -1542,7 +1583,7 @@ public sealed partial class FileSurfaceContent
              IsEnabled = ViewModel.Config.IconSizeOverride is not null,
              Icon = new FontIcon { Glyph = "\uE777" }
          };
@@ -3514,7 +4025,7 @@ index 9d47311..dfeb1bd 100644
          menu.Items.Add(reset);
          return menu;
      }
-@@ -1694,8 +1720,7 @@ public sealed partial class FileSurfaceContent
+@@ -1694,8 +1735,7 @@ public sealed partial class FileSurfaceContent
          MenuFlyoutItem editRules = CreateMenuItem(
              "Settings.FileStacks.Custom.Rules.Title",
              "\uE713");
@@ -3524,7 +4035,7 @@ index 9d47311..dfeb1bd 100644
          menu.Items.Add(editRules);
  
          return menu;
-@@ -1946,12 +1971,23 @@ public sealed partial class FileSurfaceContent
+@@ -1946,10 +1986,21 @@ public sealed partial class FileSurfaceContent
          MenuFlyoutItem editRules = CreateMenuItem(
              "Settings.FileStacks.Custom.Rules.Title",
              "\uE713");
@@ -3533,8 +4044,8 @@ index 9d47311..dfeb1bd 100644
 +        editRules.Click += (_, _) => ShowFileStackRuleSettings();
          flyout.Items.Add(editRules);
          return flyout;
-     }
- 
++    }
++
 +    private void ShowFileStackRuleSettings()
 +    {
 +#if SOULDESK_GRID_PREVIEW
@@ -3545,11 +4056,9 @@ index 9d47311..dfeb1bd 100644
 +        }
 +#endif
 +        App.Current.ShowSettings("FileStackSettings");
-+    }
-+
+     }
+
      private string GetDisabledStackDisplayName(
-         string key,
-         IReadOnlyDictionary<string, string> names)
 diff --git a/src/DeskBox/ViewModels/WidgetViewModel.ItemHydration.cs b/src/DeskBox/ViewModels/WidgetViewModel.ItemHydration.cs
 index 69c0a73..8418f81 100644
 --- a/src/DeskBox/ViewModels/WidgetViewModel.ItemHydration.cs
@@ -7243,3 +7752,72 @@ index 436ff8d..903c6ee 100644
                  SettingsService.UpdateWidget(Config);
                  ApplyWidgetForegroundAppearance();
              }
+diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ItemVisuals.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ItemVisuals.cs
+index 07ff73a..d7772fe 100644
+--- a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ItemVisuals.cs
++++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ItemVisuals.cs
+@@ -482,6 +482,10 @@
+         object sender,
+         DragEventArgs e)
+     {
++#if SOULDESK_GRID_PREVIEW
++        // 普通格子只改引用。经过文件夹或应用快捷方式时也应由格子计算插入位置。
++        if (ReferenceGridPreview.Current is not null) return;
++#endif
+         if (!TryGetFolderDropTarget(sender, out Border border, out WidgetItem targetFolder))
+         {
+             if (TryGetRecycleBinDropTarget(sender, out Border binBorder, out WidgetItem binTile))
+@@ -621,6 +625,9 @@
+         object sender,
+         DragEventArgs e)
+     {
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is not null) return;
++#endif
+         if (!TryGetFolderDropTarget(sender, out _, out WidgetItem targetFolder))
+         {
+             if (TryGetRecycleBinDropTarget(sender, out _, out WidgetItem binTile))
+diff --git a/src/DeskBox/Controls/WidgetContents/SearchWidgetContent.xaml.cs b/src/DeskBox/Controls/WidgetContents/SearchWidgetContent.xaml.cs
+index 4983b8e..21562cc 100644
+--- a/src/DeskBox/Controls/WidgetContents/SearchWidgetContent.xaml.cs
++++ b/src/DeskBox/Controls/WidgetContents/SearchWidgetContent.xaml.cs
+@@ -290,6 +290,9 @@
+     private void SearchBar_Click(object sender, RoutedEventArgs e)
+     {
+         SearchRequested?.Invoke(this, EventArgs.Empty);
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is not null) return;
++#endif
+         App.Current.OpenSearchPopup();
+     }
+
+@@ -345,6 +348,9 @@
+         Visibility historyVisibility = width >= 180 && height >= 112
+             ? Visibility.Visible
+             : Visibility.Collapsed;
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is not null) historyVisibility = Visibility.Collapsed;
++#endif
+         Visibility hotkeyVisibility = _hasHotkeyBadge && width >= 220
+             ? Visibility.Visible
+             : Visibility.Collapsed;
+diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.KeyboardNavigation.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.KeyboardNavigation.cs
+index ad7161b..8893cc3 100644
+--- a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.KeyboardNavigation.cs
++++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.KeyboardNavigation.cs
+@@ -96,6 +96,15 @@
+     private void ShowKeyboardContextMenu()
+     {
+         IReadOnlyList<WidgetItem> selectedItems = GetSelectedItems();
++#if SOULDESK_GRID_PREVIEW
++        if (DeskBox.Services.ReferenceGridPreview.Current is { } workspace && selectedItems.Count > 0)
++        {
++            var anchor = GetActiveItemsView().ContainerFromItem(selectedItems[0]) as FrameworkElement ?? Root;
++            var point = anchor.TransformToVisual(Root).TransformPoint(new Windows.Foundation.Point(8, 8));
++            ShowReferenceItemMenu(selectedItems[0], point, workspace);
++            return;
++        }
++#endif
+         if (_settingsService.Settings.FileItemSystemContextMenuEnabled &&
+             selectedItems.Count == 1 &&
+             selectedItems[0] is not WidgetStackItem)

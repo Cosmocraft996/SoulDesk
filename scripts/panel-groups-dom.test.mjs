@@ -211,13 +211,37 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
         if (args.request.Action === 'status') return { Phase: 'stopped' };
         const grid = f.grid ??= {
           Active: false, CanEnable: true, Status: 'Windows 桌面图标正在显示', Isolated: false,
-          Preferences: {}, Displays: [], Boxes: [], DefaultCollapseMode: 'Smart',
-          PreferenceRows: [{ Row: 'Settings.ShowFileExtensions.Title', Key: 'ShowFileExtensions', Kind: 'toggle' }],
+          Preferences: {}, Displays: [], Boxes: [], StackRules: [], DefaultCollapseMode: 'Smart',
+          PreferenceRows: [
+            { Row: 'Settings.ShowFileExtensions.Title', Key: 'ShowFileExtensions', Kind: 'toggle' },
+            { Row: 'Settings.Theme.Title', Key: 'Theme', Kind: 'choice', Values: ['System', 'Light', 'Dark'] },
+            { Row: 'Settings.Opacity.Title', Key: 'WidgetOpacity', Kind: 'number', Min: 0, Max: 1, Step: .05 },
+            { Row: 'Settings.Density.Scale.Title', Key: 'LayoutDensityScale', Kind: 'number', Min: 0, Max: 1, Step: .05 },
+            { Row: 'Settings.InteractiveWidgetChrome.Title', Key: 'InteractiveWidgetChromeMode', Kind: 'choice', Values: ['Standard'] },
+          ],
         };
         const { Action, Key, Value } = args.request;
-        if (Action === 'enabled') grid.Active = Value === 'true';
+        if (Action === 'read' && f.gridReadFails) throw Error('格子控制器暂时不可用');
+        if (Action === 'enabled') {
+          grid.Active = Value === 'true';
+          grid.Phase = grid.Active ? 'attached' : 'paused';
+        }
+        if (Action === 'command' && Key === 'toggle-visibility') grid.QuickHidden = !grid.QuickHidden;
+        if (Action === 'local') {
+          const option = { 'visibility-shortcut': 'VisibilityShortcut', 'search-shortcut': 'SearchShortcut',
+            'backup-hours': 'BackupHours', 'search-limit': 'SearchLimit', 'offline-display': 'OfflineDisplay' }[Key];
+          if (option) (grid.Options ??= {})[option] = ['BackupHours', 'SearchLimit'].includes(option) ? Number(Value) : Value;
+        }
         if (Action === 'setting') grid.Preferences[Key] = Value;
-        if (Action === 'box' && Key === 'opacity') grid.Boxes[0].OpacityOverride = Value == null ? null : Number(Value);
+        if (Action === 'command' && ['new', 'search-grid'].includes(Key)) {
+          const id = String(grid.Boxes.length + 1);
+          const name = Key === 'search-grid' ? '搜索' : Value;
+          grid.Boxes.push({ Id: 'g' + id, Active: 't' + id, Name: name, Color: '#283635', DisplayMode: 'System',
+            Tabs: [{ Id: 't' + id, Name: name, Count: 0, Search: Key === 'search-grid', Artwork: {}, Sort: 'manual', List: false }] });
+        }
+        if (Action === 'read' && Key) return structuredClone({ ...grid, Choices: f.choices ?? [] });
+        if (args.request.Selection && f.fail) throw Error('项目或归类规则已变化，请重新选择。');
+        if (Action === 'box' && Key === 'opacity') grid.Boxes.find(box => box.Id === args.request.Box).OpacityOverride = Value == null ? null : Number(Value);
         if (Key === 'snapshot-save') grid.SnapshotTime = '2026-12-12T12:20:00.000Z';
         if (Key === 'layout-recover-snapshot' && Value === grid.RecoverySnapshotTime) {
           if (f.fail) throw Error('备份已变化');
@@ -333,8 +357,18 @@ test('桌面格子使用独立设置分类，暂停时可保存并从同一入�
     const menu = [...document.querySelectorAll('.settings-nav-group')].find(group => group.firstElementChild.textContent === '桌面格子');
     assert.equal(menu.querySelectorAll('button').length, 6);
     assert.ok(document.querySelector('#grid-status'));
+    f.gridReadFails = true;
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    assert.match(document.querySelector('.desktop-grid-settings [role="alert"]').textContent, /暂时不可用/);
+    f.gridReadFails = false;
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    assert.equal(document.querySelector('.desktop-grid-settings [role="alert"]'), null);
     await click(textButton(document, '启用格子'));
     assert.ok(textButton(document, '暂停格子'));
+    await click(textButton(document, '临时隐藏格子'));
+    assert.ok(f.grid.QuickHidden && f.grid.Active);
+    await click(textButton(document, '重新显示格子'));
+    assert.ok(!f.grid.QuickHidden && f.grid.Active);
     await click(textButton(document, '暂停格子'));
     await click(textButton(menu, '文件与堆栈'));
     const extensions = button('显示文件后缀名');
@@ -343,12 +377,161 @@ test('桌面格子使用独立设置分类，暂停时可保存并从同一入�
     assert.equal(f.grid.Preferences.ShowFileExtensions, 'true');
     assert.equal(button('显示文件后缀名').checked, true);
     await click(textButton(menu, '桌面整理'));
-    await click(textButton(document, '预览搬移'));
-    assert.deepEqual(f.calls.find(([command, args]) => command === 'desktop_grid_settings' && args.request.Key === 'preview-move'),
-      ['desktop_grid_settings', { request: { Action: 'command', Key: 'preview-move' } }]);
+    assert.doesNotMatch(document.querySelector('.desktop-grid-settings').textContent, /搬移|收纳目录/);
+    await click(textButton(document, '预览归类'));
+    assert.match(document.body.textContent, /没有匹配的未分组项目/);
     await click(textButton(document, '桌面与侧栏'));
     assert.equal(document.querySelector('#grid-status'), null);
     assert.equal(textButton(document, '恢复 Windows 桌面图标'), undefined);
+  } finally { await f.close(); }
+});
+
+test('格子管理内完成新建、选择、归类和移除确认，菜单定向到原格子', async () => {
+  const f = await fixture({ query: '?tab=grid-general' });
+  const press = label => click(textButton(document, label));
+  const requests = () => f.calls.filter(([name]) => name === 'desktop_grid_settings').map(([, args]) => args.request);
+  try {
+    assert.equal(textButton(document, '打开管理'), undefined);
+    for (const name of ['资料', '工具']) {
+      await press('新建格子');
+      await input(button('新格子名称'), name);
+      await submit(document.querySelector('form.grid-edit'));
+      assert.equal(button('当前标签名称').value, name);
+      assert.equal(document.querySelector('.grid-boxes [aria-pressed="true"]').title, name);
+    }
+    f.choices = [
+      { Name: '编辑器', Path: 'C:\\demo\\编辑器.lnk', Tab: 't1', Group: '资料' },
+      { Name: '说明', Path: 'C:\\demo\\说明.txt', Tab: null, Group: null },
+    ];
+    await press('添加桌面项目');
+    await input(button('筛选桌面项目'), '编辑器');
+    await press('全选当前结果');
+    f.fail = true;
+    await press('加入格子');
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    assert.match(document.querySelector('[role="alert"]').textContent, /重新选择/);
+    assert.ok(document.querySelector('.grid-picker'));
+    f.fail = false;
+    await press('加入格子');
+    assert.deepEqual(requests().at(-1), { Action: 'command', Key: 'pick', Box: 'g2', Tab: 't2',
+      Selection: [{ Path: 'C:\\demo\\编辑器.lnk', Tab: 't1' }] });
+    assert.equal(document.querySelector('.grid-picker'), null);
+    await press('删除格子');
+    assert.ok(textButton(document, '确认移除'));
+    await click(document.querySelector('.grid-boxes [title="资料"]'));
+    assert.equal(textButton(document, '确认移除'), undefined);
+    assert.ok(!requests().some(request => request.Key === 'remove'));
+    f.grid.Focus = { Key: 'appearance', Box: 'g2', Tab: 't2' };
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    assert.equal(button('当前标签名称').value, '工具');
+    assert.equal(document.querySelector('#grid-opacity').closest('details').open, true);
+    delete f.grid.Focus;
+    await press('桌面整理');
+    await press('预览归类');
+    await press('取消全选');
+    assert.ok(textButton(document, '应用归类').disabled);
+    await press('预览归类');
+    await press('应用归类');
+    assert.equal(requests().at(-1).Key, 'organize');
+    assert.equal(requests().at(-1).Selection.length, 2);
+    f.choices = [{ Path: 'C:\\桌面\\笔记.txt', Name: '笔记.txt', Group: '文档', Tab: '@文档' },
+      { Path: 'C:\\桌面\\工具.lnk', Name: '工具', Group: '快捷方式', Tab: '@快捷方式' }];
+    await press('预览分类');
+    await click(button('选择快捷方式'));
+    await act(async () => {
+      const item = button('文档归入');
+      item.value = 't2';
+      item.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await press('应用归类');
+    assert.equal(requests().at(-1).Value, 'categories');
+    assert.deepEqual(requests().at(-1).Selection, [{ Path: 'C:\\桌面\\笔记.txt', Tab: 't2' }]);
+    assert.ok(!requests().some(request => ['manager', 'preview-move', 'storage'].includes(request.Key)));
+  } finally { await f.close(); }
+});
+
+test('桌面格子独立切换主题，文件设置和搜索只展示可用功能', async () => {
+  const catalog = readGridSettingsCatalog();
+  assert.doesNotMatch(JSON.stringify(catalog.Pages), /搬移|收纳目录|云同步|开机自启|静默启动|语言设置|随记|待办|天气|音乐/);
+  const f = await fixture({ query: '?tab=grid-appearance', appTheme: 'ink' });
+  const press = label => click(textButton(document, label));
+  try {
+    const hostTheme = document.documentElement.dataset.appTheme;
+    await press('浅色');
+    assert.equal(f.grid.Preferences.Theme, 'Light');
+    assert.equal(document.documentElement.dataset.appTheme, hostTheme);
+    assert.equal(textButton(document, '浅色').getAttribute('aria-pressed'), 'true');
+    assert.equal(button('背景不透明度').value, '90');
+    assert.doesNotMatch(document.querySelector('.desktop-grid-settings').textContent, /待办|随记|天气|音乐|所有窗口/);
+    await press('文件与堆栈');
+    await press('添加规则');
+    await input(button('叠放名称'), '文档');
+    await input(button('文件扩展名'), 'docx，txt;pdf');
+    await submit(document.querySelector('form.grid-edit'));
+    assert.deepEqual(f.calls.filter(([name, args]) => name === 'desktop_grid_settings' && args.request.Action === 'stack')
+      .at(-1)[1].request.Rule, { Name: '文档', Extensions: ['docx', 'txt', 'pdf'] });
+    await press('搜索与维护');
+    assert.ok(textButton(document, '打开搜索'));
+    assert.doesNotMatch(document.querySelector('.desktop-grid-settings').textContent, /组件库|开机|语言|静默|云同步|随记|天气|待办/);
+    await press('添加搜索格子');
+    assert.equal(textButton(document, '添加搜索格子'), undefined);
+    await press('格子管理');
+    assert.equal(button('当前标签名称').value, '搜索');
+    assert.ok(textButton(document, '打开搜索'));
+    assert.equal(button('文件排序'), null);
+    assert.equal(textButton(document, '添加桌面项目'), undefined);
+    await press('桌面整理');
+    assert.equal(button('归类规则 搜索'), null);
+  } finally { await f.close(); }
+});
+
+test('桌面格子可录入快捷键、预览负坐标显示器和确认定时快照', async () => {
+  const f = await fixture({ query: '?tab=grid-layout' });
+  const press = label => click(textButton(document, label));
+  const change = (label, value) => act(async () => {
+    const select = button(label);
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const last = () => f.calls.filter(([name]) => name === 'desktop_grid_settings').at(-1)[1].request;
+  try {
+    f.grid.Displays = [{ Id: 'a', Name: '左屏', X: -1800, Y: -240, Width: 1800, Height: 1080, Scale: 150 },
+      { Id: 'b', Name: '主屏', X: 0, Y: 0, Width: 1440, Height: 900, Scale: 100, Primary: true }];
+    f.grid.Overview = [{ Id: 'one', Monitor: 'a', X: -1500, Y: -50, Width: 500, Height: 400 }];
+    f.grid.Boxes = [{ Id: 'one', Name: '左屏资料', Tabs: [] }, { Id: 'two', Name: '项目', Tabs: [] }];
+    f.grid.CapsuleBar = 'Horizontal';
+    f.grid.CapsuleGroups = [['one', 'two']];
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    await click(button('左屏'));
+    assert.match(document.querySelector('.grid-displays').textContent, /150%.*左屏资料/);
+    await press('后移');
+    assert.deepEqual(last(), { Action: 'command', Key: 'capsule-order', Box: 'one', Value: 'two' });
+    await press('自动排布');
+    assert.equal(last().Key, 'display-arrange');
+    await change('绑定屏幕断开时', 'collapse');
+    assert.equal(f.grid.Options.OfflineDisplay, 'collapse');
+    await click(button('显隐快捷键'));
+    const key = code => act(async () => button('显隐快捷键').dispatchEvent(new dom.window.KeyboardEvent('keydown',
+      { bubbles: true, code, key: code, cancelable: true })));
+    await key('F12');
+    assert.equal(f.grid.Options.VisibilityShortcut, undefined);
+    await key('F7');
+    assert.equal(f.grid.Options.VisibilityShortcut, 'F7');
+    await click(button('清除显隐快捷键'));
+    assert.equal(f.grid.Options.VisibilityShortcut, '');
+    f.grid.AutomaticBackups = [{ Id: 'id1', Time: '2026-12-14T00:00:00Z', Count: 3 }];
+    await press('搜索与维护');
+    await change('定时快照间隔', '6');
+    assert.equal(f.grid.Options.BackupHours, 6);
+    await change('搜索结果上限', '30');
+    assert.equal(f.grid.Options.SearchLimit, 30);
+    await press('恢复此快照');
+    f.grid.AutomaticBackups[0].Id = 'id2';
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    assert.equal(textButton(document, '确认恢复布局'), undefined);
+    await press('恢复此快照');
+    await press('确认恢复布局');
+    assert.deepEqual(last(), { Action: 'command', Key: 'restore-timed', Value: 'id2' });
   } finally { await f.close(); }
 });
 
@@ -438,9 +621,12 @@ test('格子搜索能定位单格、快照和撤销，不展示未接入的上�
     return [...document.querySelectorAll('.settings-result')];
   };
   try {
-    for (const term of ['云备份', '自动备份', '拖拽诊断', '天气', '性能与资源', '显示与隐藏动画']) {
+    for (const term of ['云备份', '拖拽诊断', '天气', '性能与资源', '显示与隐藏动画']) {
       assert.equal((await search(term)).length, 0, term);
     }
+    await click((await search('自动备份'))[0]);
+    assert.equal(document.activeElement.id, 'grid-timed-backup');
+    assert.ok(button('定时快照间隔'));
     await click((await search('独立不透明度'))[0]);
     assert.equal(document.activeElement.id, 'grid-opacity');
     await click((await search('保存快照'))[0]);

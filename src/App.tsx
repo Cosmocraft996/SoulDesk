@@ -184,7 +184,7 @@ export function App() {
           <div className="notice">所有组件当前隐藏。请先恢复显示，再添加或显示单个组件。<button disabled={busy} onClick={() => void run(() => action('restore-all'))}>恢复组件显示</button></div>}
       </>}>
       <Suspense fallback={<p className="muted" role="status">正在加载设置…</p>}>
-      {isGridTab(tab) ? <DesktopGridSettings tab={tab} onComponents={() => navigate('library')} />
+      {isGridTab(tab) ? <DesktopGridSettings tab={tab} />
       : tab === 'status' ? <RuntimeStatus onNavigate={navigate} />
       : tab === 'gallery' ? <OfficialGallery packages={data?.packages ?? []}
         instances={data?.instances ?? []} unavailable={busy || !data} canAdd={!data?.hiddenAll}

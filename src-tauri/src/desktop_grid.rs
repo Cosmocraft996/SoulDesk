@@ -31,6 +31,20 @@ pub(crate) fn restore(app: &AppHandle) -> AppResult<()> {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct GridSelection {
+    path: String,
+    tab: Option<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct StackRule {
+    name: String,
+    extensions: Vec<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub(crate) struct SettingsRequest {
     action: String,
     key: Option<String>,
@@ -38,6 +52,8 @@ pub(crate) struct SettingsRequest {
     #[serde(rename = "Box")]
     box_id: Option<String>,
     tab: Option<String>,
+    selection: Option<Vec<GridSelection>>,
+    rule: Option<StackRule>,
 }
 
 #[tauri::command]
@@ -143,10 +159,24 @@ fn request_settings(app: &AppHandle, request: SettingsRequest) -> AppResult<serd
     let reply_path = controller.directory.join("reply.json");
     let pending = controller.directory.join("request.pending");
     let id = uuid::Uuid::new_v4().simple().to_string();
+    let limit = match &request.selection {
+        Some(items)
+            if request.action == "command"
+                && matches!(
+                    request.key.as_deref(),
+                    Some("pick" | "release" | "organize")
+                )
+                && (1..=4096).contains(&items.len()) =>
+        {
+            4 * 1024 * 1024
+        }
+        Some(_) => return Err("桌面格子文件选择无效".into()),
+        None => 4096,
+    };
     let mut payload = serde_json::to_value(request).map_err(|error| error.to_string())?;
     payload["Id"] = Value::String(id.clone());
     let payload = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
-    if payload.len() > 4096 {
+    if payload.len() > limit {
         return Err("桌面格子设置请求过大".into());
     }
     fs::write(&pending, payload).map_err(|error| error.to_string())?;

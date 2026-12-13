@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -160,6 +161,7 @@ namespace SoulDesk.DesktopGrid
         private readonly GridHostSettings hostSettings;
         private GridRendererSession renderer;
         private DesktopFileChanges fileChanges;
+        private int refreshFailures;
         private readonly List<GridSurface> surfaces = new List<GridSurface>();
         private readonly Dictionary<string, LooseSurface> loose = new Dictionary<string, LooseSurface>();
         private readonly Dictionary<string, DateTime> observed = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
@@ -172,8 +174,11 @@ namespace SoulDesk.DesktopGrid
         private Stopwatch preparing;
         private bool enabled, desired, exiting, waitingForHost, rebuilding, reattachOnDetach, threadExited;
         private bool organizing;
-        private DateTime nextAttach, nextSync, reconnectUntil;
-        private string topology;
+        private DateTime nextAttach, nextSync, reconnectUntil, nextBackupCheck;
+        internal string BackupError { get; private set; }
+        private string topology, attachedTopology, changingTopology;
+        private int topologyTicks;
+        private readonly Dictionary<string, Rectangle> initialBounds = new Dictionary<string, Rectangle>();
         internal string Status { get; private set; }
         internal bool Isolated { get; private set; }
         internal bool IsPreview { get; private set; }
@@ -189,7 +194,11 @@ namespace SoulDesk.DesktopGrid
                 return lease == null ? "paused" : "detaching";
             }
         }
-        internal bool Hotkey { get; private set; }
+        internal bool Hotkey { get { return owner.SearchRegistered; } }
+        internal bool VisibilityHotkey { get { return owner.VisibilityRegistered; } }
+        internal bool QuickHidden { get; private set; }
+        internal GridLocalOptions Options { get; private set; }
+        internal readonly List<string> RecentSearches = new List<string>();
         internal bool IsOrganizing { get { return organizing; } }
         internal bool Hosted { get { return hostSettings != null; } }
         internal bool CanEnable { get { return !Store.NeedsRecovery && (!Hosted || Isolated || rendererExecutable != null); } }
@@ -213,8 +222,15 @@ namespace SoulDesk.DesktopGrid
                 throw new InvalidDataException("无法读取格子布局，请从 SoulDesk 设置中恢复。");
             Organization = new GridOrganization(root);
             if (hostRequests != null) hostSettings = new GridHostSettings(this, root, hostRequests);
-            owner = new GridControlWindow(() => ShowSearch());
-            Hotkey = !Store.NeedsRecovery && !isolated && Native.RegisterHotKey(owner.Handle, 1, 0x4003, (uint)Keys.F);
+            Options = GridLocalOptions.Load(root);
+            owner = new GridControlWindow(ShowSearch, () =>
+            {
+                if (!enabled) return;
+                try { ToggleVisibility(); }
+                catch (IOException error) { Report(error.Message); }
+                catch (UnauthorizedAccessException error) { Report(error.Message); }
+            });
+            if (!Store.NeedsRecovery && !isolated) owner.ReplaceShortcut(true, Options.SearchShortcut, true, null);
             manager = new GridManager(this);
             if (Store.NeedsRecovery)
                 Status = "无法读取格子布局，请先恢复。";
@@ -268,6 +284,11 @@ namespace SoulDesk.DesktopGrid
 
         internal void ShowManager()
         {
+            if (Hosted)
+            {
+                ShowSettings();
+                return;
+            }
             if (Store.NeedsRecovery) return;
             manager.RefreshState();
             manager.Show();
@@ -275,11 +296,19 @@ namespace SoulDesk.DesktopGrid
             manager.Activate();
         }
 
-        internal void ShowSearch() { new GridSearch(this).Show(); }
+        internal void ShowSearch()
+        {
+            var window = Application.OpenForms.OfType<GridSearch>().FirstOrDefault();
+            if (window == null) new GridSearch(this).Show();
+            else
+            {
+                window.FocusQuery();
+            }
+        }
 
         private GridRendererSession settingsRenderer;
 
-        internal bool ShowSettings(string page = null)
+        internal bool ShowSettings(string page = null, string tabId = null)
         {
             if (Hosted)
             {
@@ -287,12 +316,14 @@ namespace SoulDesk.DesktopGrid
                 using (var process = host == null ? null : host.OpenProcess())
                 {
                     if (process == null) return false;
-                    string tab = page == "FileDisplaySettings" ? "grid-files" :
-                        page == "FeatureWidgets" ? "grid-extras" : "grid-general";
+                    string tab = page == "file-settings" || page == "stack-rules" ? "grid-files" :
+                        page == "organization" ? "grid-organize" : page == "layout" ? "grid-layout" :
+                        page == "search-settings" ? "grid-extras" : "grid-general";
                     try
                     {
                         using (Process.Start(new ProcessStartInfo(process.MainModule.FileName,
                             "--desktop-grid-settings " + tab) { UseShellExecute = false, CreateNoWindow = true })) { }
+                        hostSettings.Focus(tab, page, tabId);
                         return true;
                     }
                     catch (System.ComponentModel.Win32Exception error) { Report(error.Message); return false; }
@@ -322,6 +353,38 @@ namespace SoulDesk.DesktopGrid
             }
         }
 
+        internal void ChangeOption(string key, string value)
+        {
+            var next = Options.Change(key, value);
+            Action save = () => LocalJson.Write(Path.Combine(root, "local-options.json"), next);
+            bool search = key == "search-shortcut";
+            if (!Isolated && (search || key == "visibility-shortcut"))
+            {
+                if (value == (search ? Options.SearchShortcut : Options.VisibilityShortcut) &&
+                    (search ? Hotkey : VisibilityHotkey)) return;
+                if (!owner.ReplaceShortcut(search, value, search || enabled, save))
+                    throw new InvalidOperationException("该快捷键已被占用，原设置未改变。");
+            }
+            else save();
+            Options = next;
+            if (!next.RecentSearches) RecentSearches.Clear();
+            if (key == "offline-display") Render();
+            if (key == "backup-hours" || key == "backup-count") CheckBackup();
+            if (key.StartsWith("search-", StringComparison.Ordinal) || key == "recent-searches")
+                foreach (var popup in Application.OpenForms.OfType<GridSearch>()) popup.RefreshOptions();
+        }
+
+        internal void ToggleVisibility()
+        {
+            if (!enabled) throw new InvalidOperationException("请先启用桌面格子。");
+            bool hide = !QuickHidden;
+            if (renderer != null) renderer.SetVisible(!hide);
+            foreach (var surface in surfaces)
+                if (hide) surface.Hide(); else surface.ShowSurface();
+            QuickHidden = hide;
+            manager.RefreshState();
+        }
+
         internal void Toggle()
         {
             if (!Active && !CanEnable)
@@ -332,6 +395,7 @@ namespace SoulDesk.DesktopGrid
             if (Isolated)
             {
                 enabled = !enabled;
+                QuickHidden = false;
                 Status = enabled ? "隔离预览 · 使用测试目录" : "隔离预览已暂停";
                 Render();
                 manager.RefreshState();
@@ -352,6 +416,7 @@ namespace SoulDesk.DesktopGrid
         internal void Stop(bool exit)
         {
             exiting |= exit;
+            QuickHidden = false;
             desired = false;
             enabled = false;
             reattachOnDetach = false;
@@ -402,7 +467,9 @@ namespace SoulDesk.DesktopGrid
                 if (observed.Count == 0)
                     foreach (var item in ShellDesktop.Files())
                         observed[item.Id] = DateTime.MinValue;
-                topology = Topology();
+                topology = attachedTopology = Topology();
+                changingTopology = null;
+                topologyTicks = 0;
                 if (rendererExecutable != null)
                     renderer = new GridRendererSession(root, shell.Host);
                 Render();
@@ -486,6 +553,17 @@ namespace SoulDesk.DesktopGrid
             manager.RefreshState();
         }
 
+        private void CheckBackup()
+        {
+            nextBackupCheck = DateTime.UtcNow.AddMinutes(1);
+            BackupError = null;
+            try { Store.BackupIfDue(Options, DateTime.UtcNow); }
+            catch (IOException error) { BackupError = error.Message; }
+            catch (UnauthorizedAccessException error) { BackupError = error.Message; }
+            catch (InvalidDataException error) { BackupError = error.Message; }
+            catch (InvalidOperationException error) { BackupError = error.Message; }
+        }
+
         private void Tick(object sender, EventArgs e)
         {
             if (exiting && lease == null)
@@ -536,6 +614,8 @@ namespace SoulDesk.DesktopGrid
                 recovery.Signal("open", "handled");
                 ShowManager();
             }
+            if (!exiting && Options.BackupHours > 0 && DateTime.UtcNow >= nextBackupCheck)
+                CheckBackup();
             if (hostSettings != null && !exiting)
                 hostSettings.HandleRequest(manager);
             if (lease != null)
@@ -576,6 +656,7 @@ namespace SoulDesk.DesktopGrid
                     enabled = true;
                     preparing = null;
                     reconnectUntil = DateTime.MinValue;
+                    owner.ReplaceShortcut(false, Options.VisibilityShortcut, true, null);
                     ShowSurfaces();
                     Status = "桌面格子已启用";
                     manager.RefreshState();
@@ -610,18 +691,22 @@ namespace SoulDesk.DesktopGrid
                 Attach();
             if (!enabled)
                 return;
-            string current = Topology();
-            if (topology != current)
+            // 身份和守护仍按每次心跳核对。显示器组合每秒探测，连续两次相同才重接，
+            // 避免临时分辨率、任务栏或唤醒时的一帧布局变化导致反复隐藏窗口。
+            if (++topologyTicks >= 4)
             {
-                if (Isolated)
-                    Render();
-                else
+                topologyTicks = 0;
+                string current = Topology();
+                if (!Isolated && current != attachedTopology)
                 {
-                    // 先让 Explorer 根据新拓扑布置图标，再读取新坐标。
-                    Reattach();
+                    if (changingTopology == current) Reattach();
+                    else changingTopology = current;
+                    return;
                 }
-                return;
+                changingTopology = null;
+                if (topology != current) { Render(); return; }
             }
+            if (changingTopology != null) return;
             if (DateTime.UtcNow >= nextSync)
             {
                 nextSync = DateTime.UtcNow + FileSyncInterval;
@@ -641,6 +726,7 @@ namespace SoulDesk.DesktopGrid
         private void ReleaseDesktopSurfaces()
         {
             // 先交还输入命中，再让守护进程显示 Explorer 的原生图标。
+            owner.ReplaceShortcut(false, "", false, null);
             StopWatchingFiles();
             ClearSurfaces();
             if (!Isolated) CloseRenderer();
@@ -650,6 +736,7 @@ namespace SoulDesk.DesktopGrid
         {
             if (fileChanges != null) fileChanges.Dispose();
             fileChanges = null;
+            refreshFailures = 0;
         }
 
         private void SyncFiles()
@@ -660,7 +747,7 @@ namespace SoulDesk.DesktopGrid
             {
                 if (fileChanges == null) fileChanges = new DesktopFileChanges(ShellDesktop.Folders());
                 bool settling = Store.State.AutoSort && observed.Values.Any(at => at != DateTime.MinValue);
-                if (!fileChanges.ScanDue(DateTime.UtcNow, settling))
+                if (!fileChanges.ScanDue(DateTime.UtcNow, settling || refreshFailures != 0))
                 {
                     foreach (var surface in surfaces) surface.RefreshMappedFolder();
                     return;
@@ -670,12 +757,26 @@ namespace SoulDesk.DesktopGrid
                 var gone = observed.Keys.Where(id => !files.ContainsKey(id)).ToList();
                 if (added.Count + gone.Count == 0)
                 {
+                    refreshFailures = 0;
                     if (AutoSort(files.Values))
                         Render();
                     foreach (var surface in surfaces)
                         surface.RefreshMappedFolder();
                     return;
                 }
+                // 文件通知通常早于 Explorer 完成排列。快照未稳定时保留原窗口和原图标，下一轮再核对。
+                List<DesktopItem> snapshot = null;
+                try
+                {
+                    snapshot = shell.Refresh(files.Values, icons);
+                    var visible = new HashSet<string>(snapshot.Select(icon => icon.Id), StringComparer.OrdinalIgnoreCase);
+                    if (added.Any(item => !visible.Contains(item.Id) && IsOrganizable(item.Id)))
+                        snapshot = null;
+                }
+                catch (COMException) { }
+                catch (InvalidOperationException) { }
+                if (snapshot == null && ++refreshFailures < 3) return;
+                refreshFailures = 0;
                 foreach (var item in added)
                     observed[item.Id] = DateTime.UtcNow;
                 foreach (string id in gone)
@@ -685,8 +786,15 @@ namespace SoulDesk.DesktopGrid
                 }
                 if (Store.State.AutoSort)
                     AutoSort(files.Values);
-                // Explorer 在隐藏期间仍维护布局，重新交接以读取新增或更名图标的准确位置。
-                Reattach();
+                if (snapshot == null)
+                {
+                    // 连续无法核实身份或坐标时才交还原生图标，按完整接管流程恢复。
+                    Reattach();
+                    return;
+                }
+                PositionDesktopIcons(snapshot);
+                icons = snapshot;
+                Render();
             }
             catch (IOException) { StopWatchingFiles(); }
             catch (UnauthorizedAccessException) { StopWatchingFiles(); }
@@ -723,8 +831,16 @@ namespace SoulDesk.DesktopGrid
             }
             if (changes.Count == 0)
                 return false;
-            Store.Change(state => Apply(state, changes), true);
-            return true;
+            try
+            {
+                Store.Change(state => Apply(state, changes), true);
+                return true;
+            }
+            catch (InvalidDataException error) { Report("自动整理未保存，项目仍在桌面 · " + error.Message); }
+            catch (IOException error) { Report("自动整理未保存，项目仍在桌面 · " + error.Message); }
+            catch (UnauthorizedAccessException error) { Report("自动整理未保存，项目仍在桌面 · " + error.Message); }
+            catch (InvalidOperationException error) { Report("自动整理未保存，项目仍在桌面 · " + error.Message); }
+            return false;
         }
 
         internal List<DesktopItem> DesktopItems()
@@ -732,11 +848,33 @@ namespace SoulDesk.DesktopGrid
             return Isolated || shell != null ? icons.ToList() : ShellDesktop.Files();
         }
 
-        internal List<KeyValuePair<DesktopItem, GridTab>> ProposeDesktopOrganization(bool includeMapped)
+        internal string[] SearchPaths(out bool readDesktop)
+        {
+            readDesktop = !Isolated && shell == null;
+            var desktop = readDesktop ? Enumerable.Empty<string>() : icons.Select(item => item.Id);
+            return desktop.Concat(Store.State.Tabs().SelectMany(tab =>
+                tab.Folder == null ? tab.Items.AsEnumerable() : new[] { tab.Folder }))
+                .Where(TestPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        }
+
+        internal string[] PinnedResults()
+        {
+            return (LocalJson.TryRead<string[]>(Path.Combine(root, "search-pins.json")) ?? new string[0])
+                .Where(TestPath).Distinct(StringComparer.OrdinalIgnoreCase).Take(30).ToArray();
+        }
+
+        internal void SavePins(IEnumerable<string> paths)
+        {
+            var items = paths.Where(TestPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (items.Length > 30) throw new InvalidOperationException("最多收藏 30 个项目。");
+            LocalJson.Write(Path.Combine(root, "search-pins.json"), items);
+        }
+
+        internal List<KeyValuePair<DesktopItem, GridTab>> ProposeDesktopOrganization()
         {
             try
             {
-                return Propose(Isolated ? icons : ShellDesktop.Files(), includeMapped);
+                return Propose(Isolated ? icons : ShellDesktop.Files());
             }
             catch (IOException error)
             {
@@ -756,15 +894,28 @@ namespace SoulDesk.DesktopGrid
                 .StartsWith(Path.Combine(root, "fixtures") + "\\", StringComparison.OrdinalIgnoreCase));
         }
 
-        internal List<KeyValuePair<DesktopItem, GridTab>> Propose(IEnumerable<DesktopItem> items, bool includeMapped = false)
+        internal IEnumerable<DesktopItem> Candidates(IEnumerable<DesktopItem> items)
         {
             var assigned = new HashSet<string>(Store.State.Tabs().SelectMany(tab => tab.Items), StringComparer.OrdinalIgnoreCase);
-            var targets = Store.State.Tabs().Where(tab => (includeMapped || tab.Folder == null) &&
-                !string.IsNullOrWhiteSpace(tab.Rules)).ToList();
-            return items.Where(item => References.IsLocalPath(item.Id) && IsOrganizable(item.Id) && !assigned.Contains(item.Id) &&
-                (!item.Shared || Store.State.IncludePublic)).Select(item =>
-                    new KeyValuePair<DesktopItem, GridTab>(item, targets.FirstOrDefault(tab => GridState.Matches(tab, Path.GetFileName(item.Id)))))
-                .Where(change => change.Value != null).ToList();
+            var skip = GridState.Patterns(Options.SkipPatterns);
+            return items.Where(item => (!item.Shared || Store.State.IncludePublic) && !assigned.Contains(item.Id) &&
+                TestPath(item.Id) && !skip.Any(pattern => GridState.MatchName(pattern, Path.GetFileName(item.Id))) &&
+                IsOrganizable(item.Id));
+        }
+
+        internal List<KeyValuePair<DesktopItem, GridTab>> Propose(IEnumerable<DesktopItem> items)
+        {
+            var targets = Store.State.Tabs().Where(tab => tab.AcceptsReferences &&
+                !string.IsNullOrWhiteSpace(tab.Rules)).Select(tab => new { Tab = tab, Rules = GridState.Patterns(tab.Rules) }).ToList();
+            var plan = new List<KeyValuePair<DesktopItem, GridTab>>();
+            if (targets.Count == 0) return plan;
+            foreach (var item in Candidates(items))
+            {
+                string name = Path.GetFileName(item.Id);
+                var target = targets.FirstOrDefault(entry => entry.Rules.Any(rule => GridState.MatchName(rule, name)));
+                if (target != null) plan.Add(new KeyValuePair<DesktopItem, GridTab>(item, target.Tab));
+            }
+            return plan;
         }
 
         private static bool IsOrganizable(string path)
@@ -784,25 +935,6 @@ namespace SoulDesk.DesktopGrid
         {
             foreach (var group in changes.GroupBy(change => change.Value.Id))
                 state.Attach(group.Key, group.Select(change => change.Key.Id));
-        }
-
-        internal async void MoveOriginals(List<KeyValuePair<DesktopItem, GridTab>> changes)
-        {
-            if (organizing || changes.Count == 0) return;
-            organizing = true;
-            try
-            {
-                var plan = Organization.Plan(changes.Where(change => TestPath(change.Key.Id) &&
-                    (change.Value.Folder == null || TestPath(change.Value.Folder))));
-                if (plan.Length == 0) { Report("没有可搬移的本地项目。"); return; }
-                await System.Threading.Tasks.Task.Run(() => Organization.Move(plan));
-                if (threadExited) return;
-                ReconcileOrganization(plan);
-                Report("已搬移 " + plan.Count(item => item.Status == "moved") + " 项，失败 " +
-                    plan.Count(item => item.Status == "failed") + " 项。详情见整理历史。");
-            }
-            catch (Exception error) { if (!threadExited) Report(error.Message); }
-            finally { organizing = false; }
         }
 
         internal async System.Threading.Tasks.Task RestoreOrganizedItem(string id)
@@ -853,7 +985,7 @@ namespace SoulDesk.DesktopGrid
                     continue;
                 }
                 GridTab tab;
-                if (item.Mapped || !tabs.TryGetValue(item.Tab, out tab) || tab.Folder != null ||
+                if (item.Mapped || !tabs.TryGetValue(item.Tab, out tab) || !tab.AcceptsReferences ||
                     refs.Contains(item.Destination) || (!File.Exists(item.Destination) && !Directory.Exists(item.Destination)) ||
                     File.Exists(item.Source) || Directory.Exists(item.Source))
                     continue;
@@ -877,6 +1009,11 @@ namespace SoulDesk.DesktopGrid
         internal void RefreshAfterSettings()
         {
             Render();
+            foreach (var popup in Application.OpenForms.OfType<GridSearch>())
+            {
+                popup.ApplyTheme();
+                popup.RefreshSources();
+            }
             manager.RefreshState();
         }
 
@@ -884,7 +1021,7 @@ namespace SoulDesk.DesktopGrid
         {
             Store.Recover(action, expected);
             if (Store.NeedsRecovery) return;
-            Hotkey = !Isolated && Native.RegisterHotKey(owner.Handle, 1, 0x4003, (uint)Keys.F);
+            if (!Isolated) owner.ReplaceShortcut(true, Options.SearchShortcut, true, null);
             Status = action == "layout-reload" ? "已重新读取格子布局，格子已暂停" : "已恢复布局，格子已暂停";
             if (File.Exists(Path.Combine(root, "organization-history.json"))) RecoverOrganization();
             RefreshAfterSettings();
@@ -895,11 +1032,11 @@ namespace SoulDesk.DesktopGrid
             return GridLook.Item(title, () => Post(action));
         }
 
-        internal void Group(string tab, IEnumerable<string> paths, string before = null)
+        internal void Group(string tab, IEnumerable<string> paths, string before = null, string[] displayOrder = null)
         {
             var valid = paths.Where(TestPath).ToArray();
             if (valid.Length != 0)
-                Edit(state => state.Attach(tab, valid, before), true);
+                Edit(state => state.Attach(tab, valid, before, displayOrder), true);
         }
 
         internal void Edit(Action<GridState> change, bool undo = false)
@@ -965,17 +1102,6 @@ namespace SoulDesk.DesktopGrid
             catch (Exception error) { Report(error.Message); }
         }
 
-        internal void OpenOrganizationDirectory()
-        {
-            try
-            {
-                string directory = Organization.StorageDirectory;
-                Directory.CreateDirectory(directory);
-                Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true });
-            }
-            catch (Exception error) { Report(error.Message); }
-        }
-
         internal void Reveal(string path)
         {
             if (!TestPath(path))
@@ -1020,9 +1146,41 @@ namespace SoulDesk.DesktopGrid
         {
             return Screens().Select((screen, index) => new GridDisplayInfo {
                 Id = Native.MonitorId(screen), Primary = screen.Primary,
+                Screen = screen, Work = screen.WorkingArea, Scale = Native.Scale(screen, 100),
+                X = screen.Bounds.Left, Y = screen.Bounds.Top, Width = screen.Bounds.Width, Height = screen.Bounds.Height,
                 Name = "显示器 " + (index + 1) + " · " + screen.Bounds.Width + " × " + screen.Bounds.Height +
                     (screen.Primary ? "（主屏）" : "")
             }).ToArray();
+        }
+
+        internal GridRenderBox[] DisplayPlan(GridDisplayInfo[] displays)
+        {
+            return GridLayout.Place(Store.State, displays, Topology(), new Dictionary<string, Rectangle>(initialBounds),
+                Options.OfflineDisplay);
+        }
+
+        internal string[][] CapsuleGroups(GridRenderBox[] plan)
+        {
+            var state = Store.State;
+            string placement;
+            state.Preferences.TryGetValue("WidgetCapsuleBarPlacement", out placement);
+            bool vertical = placement == "Left" || placement == "Right" ||
+                ((placement == null || placement == "Floating") && state.CapsuleBar == "Vertical");
+            var order = state.CapsuleOrder;
+            return plan.Where(item => state.InCapsuleBar(item.Box)).GroupBy(item => item.Display.Id)
+                .Select(group => group.OrderBy(item => order.Contains(item.Box.Id) ? order.IndexOf(item.Box.Id) : int.MaxValue)
+                    .ThenBy(item => vertical ? item.Y : item.X).Select(item => item.Box.Id).ToArray()).ToArray();
+        }
+
+        internal void ArrangeDisplays(bool bind)
+        {
+            string profile = Topology();
+            var plan = GridLayout.Place(Store.State, DisplayChoices(), profile, initialBounds, Options.OfflineDisplay, !bind);
+            if (!plan.Any(item => !item.Box.Hidden && !item.Offline && (bind || !item.Box.LocksPosition)))
+                throw new InvalidOperationException("没有可调整位置的格子。");
+            if (profile != Topology()) throw new InvalidOperationException("显示器已变化，请刷新后重试。");
+            Store.Change(state => GridLayout.Save(state, plan, profile, bind), true);
+            RefreshAfterSettings();
         }
 
         private GridPosition PositionForBounds(GridBox box, Rectangle rectangle)
@@ -1083,7 +1241,9 @@ namespace SoulDesk.DesktopGrid
                     settingsRenderer.PublishSettings(Store.State, Isolated, displays: DisplayChoices());
                 foreach (var surface in surfaces) surface.Dispose();
                 surfaces.Clear();
-                topology = Topology();
+                string currentTopology = Topology();
+                if (currentTopology != topology) initialBounds.Clear();
+                topology = currentTopology;
                 if (!enabled && shell == null)
                 {
                     ClearSurfaces();
@@ -1116,40 +1276,31 @@ namespace SoulDesk.DesktopGrid
                         surface.SetItems(screen.Bounds.Location, entries);
                     }
                 }
-                int index = 0;
+                var displays = DisplayChoices();
                 var projections = renderer == null ? null : new List<GridRenderBox>();
-                foreach (var box in Store.State.Boxes.Where(item => !item.Hidden))
+                foreach (var item in GridLayout.Place(Store.State, displays, topology, initialBounds, Options.OfflineDisplay))
                 {
-                    var pos = Store.State.Position(topology, box.Id, screens.Select(Native.MonitorId));
-                    var screen = BoundScreen(box, screens) ??
-                        (pos == null ? null : screens.FirstOrDefault(item => Native.MonitorId(item) == pos.Monitor))
-                        ?? Screen.PrimaryScreen;
-                    var work = screen.WorkingArea;
-                    int width = Math.Min(work.Width, Native.Scale(screen, pos == null
-                        ? GridPreferences.Integer(Store.State, "DefaultWidgetWidth", 324) : pos.Width));
-                    int height = Math.Min(work.Height, Native.Scale(screen, pos == null ? 255 : pos.Height));
-                    int left = pos == null ? Math.Max(0, work.Width - width - Native.Scale(screen, 22 + 26 * (index % 8))) :
-                        (int)Math.Round((work.Width - width) * pos.X);
-                    int top = pos == null ? Math.Min(Math.Max(0, work.Height - height), Native.Scale(screen, 28 + 44 * (index % 8))) :
-                        (int)Math.Round((work.Height - height) * pos.Y);
-                    var bounds = new Rectangle(work.Left + left, work.Top + top, width, height);
+                    if (item.Box.Hidden) continue;
                     if (projections != null)
-                        projections.Add(GridRenderBox.At(box, bounds,
-                            new Size(Native.Unscale(screen, width), Native.Unscale(screen, height))));
+                        projections.Add(item);
                     else
                     {
-                        var surface = new GridSurface(this, box);
+                        var surface = new GridSurface(this, item.Box);
                         surfaces.Add(surface);
-                        surface.PrepareGrid(parent, screen, bounds);
+                        surface.PrepareGrid(parent, item.Display.Screen, new Rectangle(item.X, item.Y, item.Width, item.Height));
                     }
-                    index++;
                 }
                 if (renderer != null)
-                    renderer.Publish(projections, icons.Select(item => item.Id)
-                        .Concat(Store.State.Tabs().SelectMany(tab => tab.Items)).Where(TestPath), enabled,
-                        Store.State.DefaultCollapseMode, DisplayChoices(), Store.State.CapsuleBar,
+                {
+                    // 暂时消失的桌面快捷方式只从当前画面移除，不清除布局中的引用。
+                    var desktop = Isolated ? null : new HashSet<string>(ShellDesktop.Folders(), StringComparer.OrdinalIgnoreCase);
+                    var references = Store.State.Tabs().SelectMany(tab => tab.Items)
+                        .Where(path => desktop == null || !desktop.Contains(Path.GetDirectoryName(path)) || observed.ContainsKey(path));
+                    renderer.Publish(projections, icons.Select(item => item.Id).Concat(references).Where(TestPath), enabled && !QuickHidden,
+                        Store.State.DefaultCollapseMode, displays, Store.State.CapsuleBar,
                         Store.State.CapsuleSpacing, Store.State.CoordinatedMove, Store.State.StackRules.ToArray(),
-                        Store.State.Preferences);
+                        Store.State.Preferences, Store.State.CapsuleOrder.ToArray());
+                }
                 if (enabled)
                     ShowSurfaces();
             }
@@ -1158,8 +1309,11 @@ namespace SoulDesk.DesktopGrid
 
         private void ShowSurfaces()
         {
-            if (renderer != null) renderer.SetVisible();
-            foreach (var item in surfaces) item.ShowSurface();
+            if (!QuickHidden)
+            {
+                if (renderer != null) renderer.SetVisible();
+                foreach (var item in surfaces) item.ShowSurface();
+            }
             foreach (var item in loose.Values) item.ShowSurface();
         }
 
@@ -1197,7 +1351,8 @@ namespace SoulDesk.DesktopGrid
             CloseRenderer();
             if (settingsRenderer != null) settingsRenderer.Dispose();
             settingsRenderer = null;
-            if (Hotkey) Native.UnregisterHotKey(owner.Handle, 1);
+            owner.ReplaceShortcut(true, "", false, null);
+            owner.ReplaceShortcut(false, "", false, null);
             owner.DestroyHandle();
             manager.Dispose();
             timer.Dispose();
@@ -1227,15 +1382,50 @@ namespace SoulDesk.DesktopGrid
 
     internal sealed class GridControlWindow : NativeWindow
     {
-        private readonly Action search;
-        internal GridControlWindow(Action search)
+        private readonly Action search, visibility;
+        private int searchId, visibilityId;
+        internal bool SearchRegistered { get { return searchId != 0; } }
+        internal bool VisibilityRegistered { get { return visibilityId != 0; } }
+
+        internal GridControlWindow(Action search, Action visibility)
         {
             this.search = search;
+            this.visibility = visibility;
             CreateHandle(new CreateParams { Caption = "SoulDesk Desktop Grid Controller" });
         }
+
+        // 先试注册，保存成功才释放原按键。暂停时只测试显隐快捷键，不长期占用。
+        internal bool ReplaceShortcut(bool forSearch, string value, bool active, Action save)
+        {
+            int old = forSearch ? searchId : visibilityId;
+            int candidate = forSearch ? 1 : 2;
+            if (candidate == old) candidate += 2;
+            if (value.Length > 0)
+            {
+                uint modifiers, key;
+                if (!GridLocalOptions.ParseShortcut(value, out modifiers, out key) ||
+                    !Native.RegisterHotKey(Handle, candidate, modifiers, key)) return false;
+            }
+            else candidate = 0;
+            try
+            {
+                if (save != null) save();
+                if (old != 0) Native.UnregisterHotKey(Handle, old);
+                int registered = active ? candidate : 0;
+                if (forSearch) searchId = registered; else visibilityId = registered;
+                if (active) candidate = 0;
+                return true;
+            }
+            finally { if (candidate != 0) Native.UnregisterHotKey(Handle, candidate); }
+        }
+
         protected override void WndProc(ref Message message)
         {
-            if (message.Msg == 0x0312) search();
+            if (message.Msg == 0x0312)
+            {
+                if (searchId != 0 && message.WParam == new IntPtr(searchId)) search();
+                if (visibilityId != 0 && message.WParam == new IntPtr(visibilityId)) visibility();
+            }
             base.WndProc(ref message);
         }
     }

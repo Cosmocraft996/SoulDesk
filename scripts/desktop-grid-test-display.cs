@@ -148,24 +148,20 @@ internal static partial class GridAcceptance
         {
             try
             {
-                var main = WaitForWindow(host.Id, "SoulDesk · 组件管理", 65000);
-                ClickNamed(AutomationElement.FromHandle(main), "设置");
-                ClickNamed(AutomationElement.FromHandle(main), "打开格子管理");
-                int productPid;
-                var manager = WaitForGridManager(data, out productPid);
+                var main = WaitForWindow(host.Id, "SoulDesk · 设置", 65000);
+                ClickGridSetting(main, "格子管理");
+                var lease = EnableInstalledGrid(main, root, recovery, previous);
+                int productPid = lease.Owner.Pid;
                 string engineSha256;
                 using (var engine = Process.GetProcessById(productPid))
                     engineSha256 = Digest(engine.MainModule.FileName);
-                var lease = EnableInstalledGrid(manager, recovery, productPid, previous);
                 VerifyActiveRenderer(root, renderer, lease);
                 PostMessage(main, 0x10, IntPtr.Zero, IntPtr.Zero);
-                PostMessage(manager, 0x10, IntPtr.Zero, IntPtr.Zero);
-                Wait(() => !Native.IsWindowVisible(main) && !Native.IsWindowVisible(manager),
-                    10000, "安装版管理窗口尚未收起");
+                Wait(() => !Native.IsWindowVisible(main), 10000, "宿主设置窗口尚未收起");
                 try { VerifyProjectedShortcut(productPid, shortcut, position, "安装版设置启用后", originalBounds); }
                 catch (TimeoutException)
                 {
-                    Trace("GRID_INSTALLED_SETTINGS_DETAIL " + ManagerContents(manager));
+                    Trace("GRID_INSTALLED_SETTINGS_DETAIL " + Error(root));
                     throw;
                 }
                 Trace("GRID_INSTALLED_SETTINGS_PASS");
@@ -177,11 +173,12 @@ internal static partial class GridAcceptance
                 Trace("GRID_INSTALLED_TRAY_RESTORE_PASS");
 
                 ClickTrayItem();
-                manager = WaitForGridManager(data, out productPid);
-                lease = EnableInstalledGrid(manager, recovery, productPid, lease);
+                main = WaitForWindow(host.Id, "SoulDesk · 设置", 20000);
+                lease = EnableInstalledGrid(main, root, recovery, lease);
+                productPid = lease.Owner.Pid;
                 var grid = VerifyActiveRenderer(root, renderer, lease);
-                PostMessage(manager, 0x10, IntPtr.Zero, IntPtr.Zero);
-                Wait(() => !Native.IsWindowVisible(manager), 10000, "托盘打开的格子管理窗口尚未收起");
+                PostMessage(main, 0x10, IntPtr.Zero, IntPtr.Zero);
+                Wait(() => !Native.IsWindowVisible(main), 10000, "托盘打开的主设置窗口尚未收起");
                 VerifyProjectedShortcut(productPid, shortcut, position, "安装版托盘启用后", originalBounds);
                 Trace("GRID_INSTALLED_TRAY_OPEN_PASS");
                 int originalExplorerPid = lease.Desktop.Pid;
@@ -234,14 +231,28 @@ internal static partial class GridAcceptance
         }
     }
 
-    private static GridLease EnableInstalledGrid(IntPtr manager, Recovery recovery, int productPid, GridLease previous)
+    private static GridLease EnableInstalledGrid(IntPtr settings, string root, Recovery recovery, GridLease previous)
     {
         GridLease lease = null;
-        EnableGrid(manager);
-        Wait(() => (lease = recovery.Current()) != null && lease.Owner.Pid == productPid &&
+        ClickGridSetting(settings, "启用格子");
+        Wait(() => (lease = recovery.Current()) != null && lease.Owner != null &&
             (previous == null || lease.Token != previous.Token) && recovery.Signaled("ready", lease.Token) &&
             ShellDesktop.Matches(lease.Desktop) && !Native.IsWindowVisible(lease.Desktop.Hwnd), 85000,
-            "安装版未完成桌面图标接管", () => ManagerContents(manager));
+            "安装版未完成桌面图标接管", () => Error(root));
+        using (var engine = lease.Owner.OpenProcess())
+            Require(engine != null && engine.ProcessName.Length == 64 &&
+                References.Equal(Path.GetDirectoryName(engine.MainModule.FileName), Path.Combine(root, "bin")) &&
+                lease.Owner.Same(WindowIdentity.Read(lease.Owner.Hwnd)), "接管进程不属于此次安装版验收");
+        bool separateManager = false;
+        Native.EnumWindows((window, _) =>
+        {
+            uint pid;
+            Native.GetWindowThreadProcessId(window, out pid);
+            separateManager = pid == lease.Owner.Pid && Native.IsWindowVisible(window) &&
+                Title(window).StartsWith("SoulDesk · 桌面格子", StringComparison.Ordinal);
+            return !separateManager;
+        }, IntPtr.Zero);
+        Require(!separateManager, "从主设置启用后仍然弹出独立格子管理窗口");
         return lease;
     }
 

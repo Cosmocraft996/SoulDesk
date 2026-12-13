@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -17,20 +18,28 @@ namespace SoulDesk.DesktopGrid
             return new JavaScriptSerializer { MaxJsonLength = Limit, RecursionLimit = 28 };
         }
 
-        internal static T Read<T>(string path)
+        internal static T Read<T>(string path, bool consume = false, Action<string> capture = null)
         {
-            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            // 请求由发送端整份原子替换。按打开的文件句柄消费，避免读完再按路径删除时误删后续请求。
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+                4096, consume ? FileOptions.DeleteOnClose : FileOptions.None))
             using (var reader = new StreamReader(file, Encoding.UTF8))
             {
                 if (file.Length > Limit)
                     throw new InvalidDataException("格子数据超过 4 MiB。");
-                return Serializer().Deserialize<T>(reader.ReadToEnd());
+                string text = reader.ReadToEnd();
+                if (capture != null) capture(text);
+                return Serializer().Deserialize<T>(text);
             }
         }
 
-        internal static T TryRead<T>(string path) where T : class
+        internal static T TryRead<T>(string path, bool consume = false) where T : class
         {
-            try { return Read<T>(path); }
+            try { return Read<T>(path, consume); }
+            catch (InvalidDataException) { return null; }
+            catch (InvalidCastException) { return null; }
+            catch (FormatException) { return null; }
+            catch (OverflowException) { return null; }
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
             catch (ArgumentException) { return null; }
@@ -73,6 +82,8 @@ namespace SoulDesk.DesktopGrid
         public string Id = GridState.NewId();
         public string Name = "新格子";
         public string Folder;
+        public bool Search;
+        internal bool AcceptsReferences { get { return !Search && Folder == null; } }
         public string Rules;
         public string Sort = "manual";
         public bool? SortDescending;
@@ -153,6 +164,14 @@ namespace SoulDesk.DesktopGrid
         {
             return Tabs.FirstOrDefault(tab => tab.Id == Active) ?? Tabs[0];
         }
+
+        internal GridBox OfflineCapsule()
+        {
+            var copy = (GridBox)MemberwiseClone();
+            copy.SetCollapseMode(Smart);
+            copy.Collapsed = true;
+            return copy;
+        }
     }
 
     public sealed class GridPosition
@@ -182,6 +201,7 @@ namespace SoulDesk.DesktopGrid
         public string DefaultCollapseMode = GridBox.Smart;
         public string CapsuleBar;
         public int CapsuleSpacing = 8;
+        public List<string> CapsuleOrder = new List<string>();
         public bool CoordinatedMove = true;
         public List<GridStackRule> StackRules = new List<GridStackRule>();
         public string EverythingCli;
@@ -227,6 +247,7 @@ namespace SoulDesk.DesktopGrid
             var groups = new HashSet<string>(StringComparer.Ordinal);
             var tabs = new HashSet<string>(StringComparer.Ordinal);
             var items = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool hasSearch = false;
             foreach (var box in Boxes)
             {
                 if (box == null || !GoodId(box.Id) || !groups.Add(box.Id) || box.Tabs == null ||
@@ -253,6 +274,12 @@ namespace SoulDesk.DesktopGrid
                         !ValidMetadata(tab.Artwork, ArtworkKeys, 128) ||
                         (tab.FolderOpen != null && tab.FolderOpen != "Explorer" && tab.FolderOpen != "Embedded"))
                         throw new InvalidDataException("格子成员、文件夹或排序设置无效。");
+                    if (tab.Search)
+                    {
+                        if (hasSearch || tab.Folder != null || tab.Items.Count != 0 || !string.IsNullOrEmpty(tab.Rules))
+                            throw new InvalidDataException("只允许一个搜索格子，且不能包含文件或归类规则。");
+                        hasSearch = true;
+                    }
                     foreach (string item in tab.Items)
                         if (!References.IsLocalPath(item) || !items.Add(item))
                             throw new InvalidDataException("格子备份包含无效或重复的项目。");
@@ -260,6 +287,9 @@ namespace SoulDesk.DesktopGrid
                 if (!box.Tabs.Any(tab => tab.Id == box.Active))
                     box.Active = box.Tabs[0].Id;
             }
+            if (CapsuleOrder == null || CapsuleOrder.Count > groups.Count ||
+                CapsuleOrder.Any(id => !groups.Contains(id)) || CapsuleOrder.Distinct().Count() != CapsuleOrder.Count)
+                throw new InvalidDataException("胶囊栏顺序包含无效或重复的格子。");
             foreach (var profile in Layouts)
             {
                 if (profile.Key.Length > 192 || profile.Value == null || profile.Value.Count > 64)
@@ -313,23 +343,33 @@ namespace SoulDesk.DesktopGrid
         internal void RemoveBox(string id)
         {
             Boxes.RemoveAll(box => box.Id == id);
+            CapsuleOrder.Remove(id);
             foreach (var map in Layouts.Values)
                 map.Remove(id);
         }
 
-        internal void Attach(string tabId, IEnumerable<string> references, string before = null)
+        internal void Attach(string tabId, IEnumerable<string> references, string before = null, string[] displayOrder = null)
         {
             var target = Tabs().Single(tab => tab.Id == tabId);
-            if (target.Folder != null)
+            if (!target.AcceptsReferences)
                 return;
             var items = references.Where(References.IsLocalPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (items.Contains(before, StringComparer.OrdinalIgnoreCase))
                 return;
-            foreach (string item in items)
+            if (displayOrder != null)
             {
-                foreach (var other in Tabs())
-                    other.Items.RemoveAll(value => References.Equal(item, value));
+                var existing = new HashSet<string>(target.Items, StringComparer.OrdinalIgnoreCase);
+                if (displayOrder.Length > existing.Count || displayOrder.Any(path => !existing.Remove(path)) ||
+                    (before != null && !displayOrder.Contains(before, StringComparer.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("格子显示顺序已变更，请重新拖动。");
+                // 自动排序下按可见顺序移动多选项，保留暂时缺失的文件引用。
+                var moving = new HashSet<string>(items, StringComparer.OrdinalIgnoreCase);
+                items = displayOrder.Where(moving.Contains).Concat(items).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                target.Items = displayOrder.Concat(target.Items.Where(existing.Contains)).ToList();
+                target.ChangeSort("manual");
+                target.StackSettings.Remove("FileStackGroupOrder");
             }
+            Release(items);
             int index = target.Items.FindIndex(item => References.Equal(item, before));
             target.Items.InsertRange(index < 0 ? target.Items.Count : index, items);
         }
@@ -339,6 +379,25 @@ namespace SoulDesk.DesktopGrid
             var ids = new HashSet<string>(references, StringComparer.OrdinalIgnoreCase);
             foreach (var tab in Tabs())
                 tab.Items.RemoveAll(ids.Contains);
+        }
+
+        internal bool InCapsuleBar(GridBox box)
+        {
+            return CapsuleBar != null && !box.Hidden && !box.LocksPosition &&
+                (box.DisplayMode == GridBox.SystemDefault ? DefaultCollapseMode : box.DisplayMode) != GridBox.Expanded;
+        }
+
+        // 胶囊顺序与格子创建顺序分开，避免重排胶囊改变自动整理规则的优先级。
+        internal void OrderCapsules(string[] ids)
+        {
+            if (ids == null || ids.Length < 2 || ids.Length > Boxes.Count || ids.Distinct().Count() != ids.Length ||
+                ids.Any(id => !Boxes.Any(box => box.Id == id && InCapsuleBar(box))))
+                throw new InvalidOperationException("胶囊栏成员已改变，请重新调整顺序。");
+            var merged = CapsuleOrder.Concat(ids).Distinct().ToList();
+            int index = 0;
+            for (int i = 0; i < merged.Count; i++)
+                if (ids.Contains(merged[i])) merged[i] = ids[index++];
+            CapsuleOrder = merged;
         }
 
         internal void MoveTab(string boxId, string tabId, string destination)
@@ -401,8 +460,8 @@ namespace SoulDesk.DesktopGrid
 
             // 暂无当前组合的布局时找一个仍连接的屏幕，避免覆盖拔屏前的位置。
             var screenIds = new HashSet<string>(screens, StringComparer.Ordinal);
-            return Layouts.OrderBy(entry => entry.Key, StringComparer.Ordinal).Select(entry =>
-                entry.Value.TryGetValue(box, out result) ? result : null)
+            return Layouts.OrderBy(entry => entry.Key, StringComparer.Ordinal)
+                .Select(entry => entry.Value.TryGetValue(box, out result) ? result : null)
                 .FirstOrDefault(position => position != null && screenIds.Contains(position.Monitor));
         }
 
@@ -420,12 +479,37 @@ namespace SoulDesk.DesktopGrid
 
         internal static bool Matches(GridTab tab, string name)
         {
-            return (tab.Rules ?? "").Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries)
-                .Select(value => value.Trim()).Where(value => value.Length > 0)
-                .Any(rule => Regex.IsMatch(name, "^" + Regex.Escape(rule)
-                    .Replace("\\*", ".*").Replace("\\?", ".") + "$",
-                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50)));
+            return Patterns(tab.Rules).Any(rule => MatchName(rule, name));
         }
+
+        internal static string[] Patterns(string rules)
+        {
+            return (rules ?? "").Split(';', '；').Select(value => value.Trim())
+                .Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        }
+
+        // 只支持文件名通配符。记住最近一个星号，避免多段通配符引发正则回溯和超时。
+        internal static bool MatchName(string rule, string name)
+        {
+            int i = 0, j = 0, star = -1, retry = 0;
+            while (i < name.Length)
+            {
+                if (j < rule.Length && rule[j] == '*') { star = j++; retry = i; }
+                else if (j < rule.Length && (rule[j] == '?' ||
+                    char.ToUpperInvariant(rule[j]) == char.ToUpperInvariant(name[i]))) { i++; j++; }
+                else if (star >= 0) { j = star + 1; i = ++retry; }
+                else return false;
+            }
+            while (j < rule.Length && rule[j] == '*') j++;
+            return j == rule.Length;
+        }
+    }
+
+    internal sealed class GridBackupInfo
+    {
+        public string Id, Time;
+        public int Count;
+        internal string File;
     }
 
     internal sealed class GridStore
@@ -460,12 +544,12 @@ namespace SoulDesk.DesktopGrid
             return CheckedLayout(file, out ignored);
         }
 
-        private static GridState CheckedLayout(string file, out string blocked)
+        private static GridState CheckedLayout(string file, out string blocked, Action<string> capture = null)
         {
             blocked = null;
             try
             {
-                var state = LocalJson.Read<GridState>(file);
+                var state = LocalJson.Read<GridState>(file, false, capture);
                 if (state != null && state.Schema != 1)
                 {
                     blocked = "当前版本不支持这份布局，请使用与布局匹配的 SoulDesk 版本。";
@@ -495,7 +579,7 @@ namespace SoulDesk.DesktopGrid
             if (current == null && blocked == null && damagedStamp == null && !NeedsRecovery)
             {
                 if (File.Exists(backup)) current = CheckedLayout(backup);
-                else if (!File.Exists(snapshot)) current = GridState.Empty();
+                else if (!File.Exists(snapshot) && !BackupSlots(10).Any(File.Exists)) current = GridState.Empty();
             }
             NeedsRecovery = current == null;
             RecoveryBlocked = blocked;
@@ -510,15 +594,16 @@ namespace SoulDesk.DesktopGrid
             if (!NeedsRecovery) throw new InvalidOperationException("当前布局无需修复。");
             if (action == "layout-reload") { Load(); return; }
             bool useBackup = action == "layout-recover-backup";
-            if (!useBackup && action != "layout-recover-snapshot")
+            bool timed = action == "layout-recover-timed";
+            if (!useBackup && action != "layout-recover-snapshot" && !timed)
                 throw new InvalidOperationException("请选择有效的恢复来源。");
             string source = useBackup ? path + ".bak" : snapshot;
             string blocked;
-            if (expected == null || expected != (useBackup ? RecoveryBackupTime : RecoverySnapshotTime) ||
-                Stamp(source) != expected || damagedStamp != Stamp(path) ||
+            if (expected == null || (!timed && (expected != (useBackup ? RecoveryBackupTime : RecoverySnapshotTime) ||
+                Stamp(source) != expected)) || damagedStamp != Stamp(path) ||
                 CheckedLayout(path, out blocked) != null || blocked != null)
                 throw new InvalidOperationException("布局或备份已变化，请刷新后再确认。");
-            var next = CheckedLayout(source);
+            var next = timed ? ReadTimed(expected) : CheckedLayout(source);
             if (next == null) throw new InvalidDataException("无法校验备份，原布局已保留。");
             // 主布局已无法提供可信的整理和搜索选择。恢复后由用户自行重新开启。
             next.AutoSort = next.IncludePublic = next.SearchIndexed = false;
@@ -615,6 +700,76 @@ namespace SoulDesk.DesktopGrid
             ApplyLayout(next);
         }
 
+        // 只轮换本应用的有限槽位。调小份数时不清理已有快照，也不接收来自界面的文件路径。
+        private IEnumerable<string> BackupSlots(int count)
+        {
+            return Enumerable.Range(1, count).Select(i => path + ".auto-" + i + ".json");
+        }
+
+        internal GridBackupInfo[] AutomaticBackups()
+        {
+            var list = new List<GridBackupInfo>();
+            foreach (var file in BackupSlots(10).Where(File.Exists))
+            {
+                GridBackupInfo info;
+                if (ReadSlot(file, out info) != null) list.Add(info);
+            }
+            return list.OrderByDescending(item => item.Time, StringComparer.Ordinal).ToArray();
+        }
+
+        private static GridState ReadSlot(string file, out GridBackupInfo info)
+        {
+            info = null;
+            string time = Stamp(file), blocked, digest = null;
+            // 确认时核对同一次读取的内容，防止旧槽位在相同写入时间下已被替换。
+            var saved = CheckedLayout(file, out blocked, text =>
+            {
+                using (var sha = SHA256.Create())
+                    digest = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(text)));
+            });
+            if (saved == null || time == null || Stamp(file) != time) return null;
+            info = new GridBackupInfo { Id = Path.GetFileName(file) + "|" + time + "|" + digest, Time = time,
+                Count = saved.Boxes.Count, File = file };
+            return saved;
+        }
+
+        private GridState ReadTimed(string id)
+        {
+            string file = BackupSlots(10).FirstOrDefault(slot => id != null &&
+                id.StartsWith(Path.GetFileName(slot) + "|", StringComparison.Ordinal));
+            GridBackupInfo info = null;
+            var saved = file == null ? null : ReadSlot(file, out info);
+            if (saved == null || info.Id != id)
+                throw new InvalidOperationException("定时快照已变化，请刷新后再确认。");
+            return saved;
+        }
+
+        internal void RestoreTimed(string id)
+        {
+            ApplyLayout(ReadTimed(id));
+        }
+
+        internal bool BackupIfDue(GridLocalOptions options, DateTime now)
+        {
+            if (NeedsRecovery || options.BackupHours == 0 || !File.Exists(path)) return false;
+            var slots = BackupSlots(options.BackupCount).ToArray();
+            var saved = slots.Where(File.Exists).OrderByDescending(File.GetLastWriteTimeUtc).ToArray();
+            if (saved.Length > 0)
+            {
+                DateTime last = File.GetLastWriteTimeUtc(saved[0]);
+                if (now - last < TimeSpan.FromHours(options.BackupHours) ||
+                    last >= File.GetLastWriteTimeUtc(path)) return false;
+            }
+            string target = slots.FirstOrDefault(file => !File.Exists(file)) ?? saved.Last();
+            if (File.Exists(target) && ((File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0 ||
+                CheckedLayout(target) == null))
+                throw new InvalidDataException("定时快照文件不可覆盖，已保留原件。");
+            // 只有主文件仍可完整读取时才能轮换，异常文件留给恢复流程处理。
+            if (CheckedLayout(path) == null) throw new InvalidDataException("无法核实主布局，已暂停定时快照。");
+            Export(target);
+            return true;
+        }
+
         internal void ApplyLayout(GridState next)
         {
             KeepSources(next);
@@ -649,6 +804,7 @@ namespace SoulDesk.DesktopGrid
         internal string Id;
         internal string Name;
         internal Rectangle NativeBounds;
+        internal Point ShellCenter;
         internal Rectangle ProjectedBounds;
         internal bool Shared;
 

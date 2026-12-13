@@ -2247,7 +2247,11 @@ pub fn run() {
                 (pair[0] == "--desktop-grid-settings"
                     && matches!(
                         pair[1].as_str(),
-                        "grid-general" | "grid-files" | "grid-extras"
+                        "grid-general"
+                            | "grid-files"
+                            | "grid-layout"
+                            | "grid-organize"
+                            | "grid-extras"
                     ))
                 .then(|| pair[1].clone())
             }) {
