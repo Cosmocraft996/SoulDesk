@@ -38,6 +38,7 @@ const REFRESH_TIMER: usize = 2;
 const RAISE_CARD: u32 = WM_APP + 1;
 const CLOSE_CARD: u32 = WM_APP + 2;
 const FIRST_QUOTE: u32 = WM_APP + 3;
+const ATTACH_PANEL: u32 = WM_APP + 4;
 static NEXT_CARD: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_THREADS: AtomicUsize = AtomicUsize::new(0);
 
@@ -498,6 +499,27 @@ unsafe extern "system" fn proc(h: HWND, message: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 return 0;
             }
+            ATTACH_PANEL => {
+                let panel = lp as HWND;
+                let Some(card) = card(h).filter(|card| {
+                    card.label == "panel"
+                        && card.generation == wp
+                        && !card.closing.load(Ordering::Acquire)
+                }) else {
+                    return 0;
+                };
+                // 两个窗口都只在隐藏的侧栏内显示，随父窗口一起移动和裁剪。
+                if !desktop_native::owned_alive(panel as usize)
+                    || IsWindowVisible(panel) != 0
+                    || !GetParent(h).is_null()
+                    || desktop_native::place_market_frame(h, card.rect.get(), false, Some(panel))
+                        .is_err()
+                {
+                    return 0;
+                }
+                attach_chart_input(h, &card, Some(panel));
+                return 1;
+            }
             RAISE_CARD => {
                 if let Some(card) = card(h).filter(|card| {
                     card.owner.is_null()
@@ -628,7 +650,7 @@ fn chart_input_region(regions: &[ChartRegion], input: HWND) -> bool {
     }
 }
 
-fn attach_chart_input(visual: HWND, card: &Card) {
+fn attach_chart_input(visual: HWND, card: &Card, panel: Option<HWND>) {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
     unsafe {
         let rect = card.rect.get();
@@ -672,7 +694,7 @@ fn attach_chart_input(visual: HWND, card: &Card) {
         }
         SetWindowLongPtrW(input, GWLP_USERDATA, visual as isize);
         card.input.set(input);
-        if desktop_native::place_market_frame(input, rect, card.desktop_child).is_err() {
+        if desktop_native::place_market_frame(input, rect, card.desktop_child, panel).is_err() {
             card.input.set(null_mut());
             DestroyWindow(input);
             return;
@@ -1256,10 +1278,11 @@ fn create(card: Card) -> AppResult<Preview> {
             {
                 return Err("无法显示先行详情 K 线".into());
             }
-        } else {
-            desktop_native::place_market_frame(hwnd, rect, card.desktop_child)?;
+        } else if card.label != "panel" {
+            desktop_native::place_market_frame(hwnd, rect, card.desktop_child, None)?;
         }
-        if unsafe { IsWindowVisible(hwnd) } == 0 {
+        // 侧栏建窗期间只预绘和刷新，不显示独立浮窗，也不创建点击区域。
+        if card.label != "panel" && unsafe { IsWindowVisible(hwnd) } == 0 {
             return Err("行情首帧窗口未显示".into());
         }
         // 定时器和销毁都由创建该窗口的线程处理。
@@ -1562,13 +1585,13 @@ impl Preview {
                     .iter()
                     .filter_map(|(_, result)| result.as_ref().ok().map(|view| view.hwnd))
                     .collect::<Vec<_>>();
-                // 先向宿主交付画面。透明输入窗口由同一线程建立，建窗期间宿主可启动 WebView。
+                // 桌面卡片可立即点击。侧栏卡片等挂到面板后再创建输入窗口。
                 if send.send(results).is_ok() {
                     for hwnd in windows.into_iter().map(|handle| handle as HWND) {
-                        if let Some(card) =
-                            card(hwnd).filter(|card| !card.closing.load(Ordering::Acquire))
-                        {
-                            attach_chart_input(hwnd, &card);
+                        if let Some(card) = card(hwnd).filter(|card| {
+                            card.label != "panel" && !card.closing.load(Ordering::Acquire)
+                        }) {
+                            attach_chart_input(hwnd, &card, None);
                         }
                     }
                 }
@@ -1595,6 +1618,23 @@ impl Preview {
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn attach_panel(&self, panel: usize) -> bool {
+        // 在创建线程上完成附着再开始滑动。超时或失效时由网页直接接管。
+        let mut attached = 0;
+        unsafe {
+            SendMessageTimeoutW(
+                self.hwnd as HWND,
+                ATTACH_PANEL,
+                self.generation,
+                panel as LPARAM,
+                SMTO_ABORTIFHUNG,
+                150,
+                &mut attached,
+            ) != 0
+                && attached == 1
+        }
     }
 
     pub(crate) fn raise(&self) {

@@ -38,6 +38,7 @@ struct NativeFrame {
     quotes: usize,
     charts: usize,
     refresh: bool,
+    visible_at_paint: bool,
     thread: u32,
 }
 
@@ -49,6 +50,7 @@ struct NativeChartTarget {
     instance: String,
     visual: usize,
     input: usize,
+    hidden_parent: Option<usize>,
     point: windows_sys::Win32::Foundation::POINT,
     at: Instant,
     click: Option<(Instant, MarketKey)>,
@@ -72,11 +74,25 @@ pub(crate) fn observe_native_chart_target(
         .is_some_and(Config::market_native_frame)
     {
         if let Ok(mut samples) = NATIVE_CHART_TARGETS.lock() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetParent, IsChild, IsWindowVisible,
+            };
+            let hidden_parent = unsafe {
+                let parent = GetParent(visual as _);
+                (!parent.is_null()
+                    && GetParent(input as _) == parent
+                    && IsChild(parent, visual as _) != 0
+                    && IsChild(parent, input as _) != 0
+                    && IsWindowVisible(visual as _) == 0
+                    && IsWindowVisible(input as _) == 0)
+                    .then_some(parent as usize)
+            };
             samples.push(NativeChartTarget {
                 label: label.into(),
                 instance: instance.into(),
                 visual,
                 input,
+                hidden_parent,
                 point,
                 at: Instant::now(),
                 click: None,
@@ -125,7 +141,7 @@ pub(crate) fn observe_native_market_frame(
         if let Ok(mut samples) = NATIVE_FRAMES.lock() {
             use windows_sys::Win32::{
                 Foundation::{HWND, RECT},
-                UI::WindowsAndMessaging::GetWindowRect,
+                UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible},
             };
             let mut bounds = RECT::default();
             let rect = (label.starts_with("detail-")
@@ -141,6 +157,7 @@ pub(crate) fn observe_native_market_frame(
                 quotes,
                 charts,
                 refresh,
+                visible_at_paint: unsafe { IsWindowVisible(hwnd as HWND) } != 0,
                 thread: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
             });
         }
@@ -174,7 +191,7 @@ pub(crate) fn observe_panel_open(
                 "webviewCreateMs":webview.as_millis(),"shellReadyWaitMs":shell.0.as_millis(),
                 "shellReadyAfterWebviewMs":shell.1.map(|at| at.saturating_duration_since(webview_ready).as_millis()),
                 "openActionMs":total.as_millis(),
-                "detailOpenedBeforeReveal":detail_opened,
+                "detailOpenedBeforePanelFocus":detail_opened,
                 "slideMs":slide.as_ref().map(|(time, _)| time.as_millis()),
                 "slideFrames":slide.as_ref().map(|(_, timing)| timing.frames),
                 "slideTiming":slide.as_ref().map(|(_, timing)| timing).filter(|timing| timing.start_utc_ms != 0)
@@ -525,7 +542,7 @@ fn phase(label: &str, started: Instant, count: usize, missing_bar: Option<u64>) 
     }
     let (refreshes, native): (Vec<_>, Vec<_>) = NATIVE_FRAMES.lock().ok().map(|frames| {
         frames.iter().filter(|frame| frame.label == label && frame.at >= started)
-            .map(|frame| (frame.refresh, json!({"instance":frame.instance,"paintedMs":frame.at.duration_since(started).as_millis(),"paintedUtcMs":frame.utc_ms,"quotes":frame.quotes,"charts":frame.charts,"thread":frame.thread})))
+            .map(|frame| (frame.refresh, json!({"instance":frame.instance,"paintedMs":frame.at.duration_since(started).as_millis(),"paintedUtcMs":frame.utc_ms,"visibleAtPaint":frame.visible_at_paint,"quotes":frame.quotes,"charts":frame.charts,"thread":frame.thread})))
             .partition::<Vec<_>, _>(|(refresh, _)| *refresh)
     }).unwrap_or_default();
     let native = native
@@ -1140,10 +1157,13 @@ pub(super) async fn execute_live_residency(
             && !retained
             && (reopened["nativeFrame"]["quotes"] != 4
                 || reopened["nativeFrame"]["charts"] != 4
+                || reopened["nativeFrame"]["visibleAtPaint"] != false
                 || reopened["nativeFrame"]["paintedMs"].as_u64()
                     >= reopened["windowVisibleMs"].as_u64())
         {
-            return Err(format!("原生首帧未先于 WebView 显示全部行情：{reopened}"));
+            return Err(format!(
+                "侧栏原生行情未在窗口显示前完成隐藏预绘：{reopened}"
+            ));
         }
         let same_hwnd = app
             .get_webview_window("panel")
@@ -1681,6 +1701,7 @@ async fn verify_multiple_previews(app: &AppHandle, retained: bool) -> AppResult<
         || !cards.iter().zip(&painted).all(|(id, painted)| {
             frames.iter().any(|frame| {
                 frame["instance"] == *id
+                    && frame["visibleAtPaint"] == false
                     && frame["quotes"] == 2
                     && frame["charts"] == 2
                     && frame["paintedMs"]
@@ -1750,8 +1771,9 @@ async fn verify_native_chart_click(
     use windows_sys::Win32::{
         Foundation::{HWND, POINT, RECT},
         UI::WindowsAndMessaging::{
-            GetWindowRect, IsWindow, PostMessageW, SendMessageTimeoutW, WindowFromPoint,
-            SMTO_ABORTIFHUNG, WM_CANCELMODE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+            GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
+            WindowFromPoint, SMTO_ABORTIFHUNG, WM_CANCELMODE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MOUSEMOVE,
         },
     };
     let opened_at = Instant::now();
@@ -1776,7 +1798,7 @@ async fn verify_native_chart_click(
             })
             .cloned())
     };
-    let target_deadline = opened_at + Duration::from_secs(2);
+    let target_deadline = opened_at + Duration::from_secs(6);
     let sample = loop {
         if let Some(sample) = target(None)? {
             break sample;
@@ -1786,6 +1808,12 @@ async fn verify_native_chart_click(
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
+    let panel = app.get_webview_window("panel").ok_or("原生行情缺少侧栏")?;
+    if sample.hidden_parent != Some(crate::desktop_native::handle(&panel)?)
+        || phase("panel", opened_at, 4, None)["nativeFrame"]["visibleAtPaint"] != false
+    {
+        return Err("行情或点击区域提前显示，或未附着到同一隐藏侧栏".into());
+    }
     let mut rect = RECT::default();
     let outside = POINT {
         x: sample.point.x,
@@ -1795,16 +1823,26 @@ async fn verify_native_chart_click(
         x: rect.left + point.x,
         y: rect.top + point.y,
     };
-    let inner_hit = unsafe {
-        if GetWindowRect(sample.input as HWND, &mut rect) == 0 {
-            return Err("读取走势图原生输入窗口坐标失败".into());
+    // 点击点随侧栏滑入，等它真正进入屏幕并可命中后再派发。
+    loop {
+        let ready = unsafe {
+            IsWindowVisible(sample.visual as HWND) != 0
+                && IsWindowVisible(sample.input as HWND) != 0
+                && GetWindowRect(sample.input as HWND, &mut rect) != 0
+                && WindowFromPoint(screen(rect, sample.point)) as usize == sample.input
+        };
+        if ready {
+            break;
         }
-        WindowFromPoint(screen(rect, sample.point)) as usize
-    };
+        if Instant::now() >= target_deadline {
+            return Err("侧栏滑入时未命中原生走势图".into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let outside_hit = unsafe { WindowFromPoint(screen(rect, outside)) } as usize;
-    if inner_hit != sample.input || [sample.input, sample.visual].contains(&outside_hit) {
+    if [sample.input, sample.visual].contains(&outside_hit) {
         return Err(format!(
-            "走势图点击区域命中错误，图内 {inner_hit}，图外 {outside_hit}，目标 {}",
+            "走势图点击区域命中错误，图外 {outside_hit}，目标 {}",
             sample.input
         ));
     }
@@ -1975,13 +2013,13 @@ async fn verify_native_chart_click(
     if !early_before_panel {
         return Err("详情点击首帧仍在等待侧栏窗口操作完成".into());
     }
-    if panel_phases.is_none_or(|timing| timing["detailOpenedBeforeReveal"] != prioritize_chart)
+    if panel_phases.is_none_or(|timing| timing["detailOpenedBeforePanelFocus"] != prioritize_chart)
         || (prioritize_chart
             && panel_open_ms.is_none_or(|elapsed| {
                 owned_at.saturating_duration_since(opened_at).as_millis() >= u128::from(elapsed)
             }))
     {
-        return Err("正式详情窗未在侧栏控制器就绪后优先创建".into());
+        return Err("滑入期间点击的详情窗未按预期优先创建".into());
     }
     let mut management_entries = serde_json::Map::new();
     for page in ["rules", "history"] {
@@ -2036,7 +2074,8 @@ async fn verify_native_chart_click(
         "clickDispatchMs":accepted.duration_since(sent_at).as_millis(),
         "panelWebViewReadyMs":webview_ready,
         "panelOpenActionMs":panel_open_ms,
-        "detailOpenedBeforePanelReveal":prioritize_chart,
+        "previewHiddenUntilPanel":true,
+        "detailOpenedBeforePanelFocus":prioritize_chart,
         "panelComponentPaintedMs":panel_painted.duration_since(opened_at).as_millis(),
         "detailCandlesAfterClickMs":chart["firstCandlesMs"],"detailSessionAfterClickMs":chart["firstSessionOpenedMs"],
         "detailWebviewReadyAfterClickMs":chart["detailWebviewReadyMs"],"detailSnapshot":chart["detailSnapshot"],

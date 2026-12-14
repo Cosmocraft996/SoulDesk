@@ -2111,7 +2111,7 @@ fn panel_market_targets(
             },
         ));
     }
-    // 临时窗位于 WebView 上方，跳过被后排组件覆盖的卡片，保留面板原有层级。
+    // 预览子窗位于 WebView 上方，跳过被后排组件覆盖的卡片，保留面板原有层级。
     let mut targets = Vec::new();
     for (index, (id, eligible, rect)) in visible.iter().enumerate() {
         if *eligible
@@ -2158,7 +2158,7 @@ pub(crate) fn show_panel_with_chart_priority(
             });
         }
     }
-    let previews = if created && market_frame_enabled(app) {
+    let mut previews = if created && market_frame_enabled(app) {
         match panel_market_targets(app, &layout, area, geometry) {
             Ok(targets) => crate::market_frame::Preview::start_many(
                 app,
@@ -2194,29 +2194,16 @@ pub(crate) fn show_panel_with_chart_priority(
         Vec::new()
     };
     let creating = Instant::now();
-    let (w, chart_click) = if let Some(id) = view_id.as_deref() {
-        let built = build(
+    let w = if let Some(id) = view_id.as_deref() {
+        build(
             app,
             "panel",
             format!("surface.html?panel=1&view={id}"),
             f64::from(geometry.width) / area.scale_factor,
             f64::from(geometry.height) / area.scale_factor,
-        );
-        let chart_click = {
-            let core = app.state::<Core>();
-            let mut state = core.visibility.lock().map_err(err)?;
-            state
-                .panel_view
-                .as_mut()
-                .filter(|view| view.id == id)
-                .and_then(|view| {
-                    view.accepts_chart_click = false;
-                    view.chart_click.take()
-                })
-        };
-        (built?, chart_click)
+        )?
     } else {
-        (app.get_webview_window("panel").ok_or("面板已关闭")?, None)
+        app.get_webview_window("panel").ok_or("面板已关闭")?
     };
     let webview_ready = Instant::now();
     let webview = webview_ready.duration_since(creating);
@@ -2224,29 +2211,18 @@ pub(crate) fn show_panel_with_chart_priority(
         set_panel_memory_target(app, &w, false);
     }
     place_panel(app, &w, geometry)?;
-    for (_, view) in &previews {
-        view.raise();
-    }
     let pointer_started_inside = native::pointer_inside(&w).unwrap_or(false);
     let entering_foreground = created || !scene_is_foreground(panel_scene());
-    // 控制器已建好。先处理原生帧收到的详情点击，再完成侧栏网页的就绪等待和滑入。
-    let detail_opened = if let Some(click) = chart_click {
-        match open_market_preview_chart(app, "panel", view_id.as_deref(), click) {
-            Ok(opened) => opened,
-            Err(error) => {
-                app.state::<Core>().report(error);
-                false
-            }
-        }
-    } else {
-        false
-    };
-    let focus = focus && !detail_opened;
     let shell = if created {
         wait_panel_shell(app)?
     } else {
         (Duration::ZERO, None)
     };
+    if !previews.is_empty() {
+        let panel = native::handle(&w)?;
+        previews.retain(|(_, preview)| preview.attach_panel(panel));
+        handoff_market_frames(app, "panel", started, previews)?;
+    }
     let mut slide = None;
     if created || parked {
         let slide_started = Instant::now();
@@ -2272,10 +2248,33 @@ pub(crate) fn show_panel_with_chart_priority(
         native::maintain_panel_layer(&w, true, focus)?;
         native::show(&w)?;
     }
-    if !previews.is_empty() {
-        handoff_market_frames(app, "panel", started, previews)?;
-    }
-    if focus {
+    // 滑入时收到的走势图点击优先打开详情，侧栏不再抢回焦点。
+    let chart_click = if let Some(id) = view_id.as_deref() {
+        let core = app.state::<Core>();
+        let mut state = core.visibility.lock().map_err(err)?;
+        state
+            .panel_view
+            .as_mut()
+            .filter(|view| view.id == id)
+            .and_then(|view| {
+                view.accepts_chart_click = false;
+                view.chart_click.take()
+            })
+    } else {
+        None
+    };
+    let detail_opened = if let Some(click) = chart_click {
+        match open_market_preview_chart(app, "panel", view_id.as_deref(), click) {
+            Ok(opened) => opened,
+            Err(error) => {
+                app.state::<Core>().report(error);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if focus && !detail_opened {
         w.set_focus().map_err(err)?;
     }
     if let Some(edge) = app.get_webview_window("edge") {

@@ -267,19 +267,28 @@ pub fn attach(w: &WebviewWindow, x: i32, y: i32) -> Result<(), String> {
     place(w, x, y, size.width, size.height, true)?;
     check_attachment(w, false)
 }
-pub(crate) fn place_market_frame(h: HWND, rect: RECT, desktop_child: bool) -> Result<(), String> {
+pub(crate) fn place_market_frame(
+    h: HWND,
+    rect: RECT,
+    desktop_child: bool,
+    panel: Option<HWND>,
+) -> Result<(), String> {
     let mut point = POINT {
         x: rect.left,
         y: rect.top,
     };
-    if desktop_child {
-        let parent = desktop()?;
+    let parent = if desktop_child {
+        Some(desktop()?)
+    } else {
+        panel
+    };
+    if let Some(parent) = parent {
         bind_child(h, parent)?;
         if unsafe { ScreenToClient(parent, &mut point) } == 0 {
-            return Err(winerr("转换行情首帧桌面坐标失败"));
+            return Err(winerr("转换行情首帧坐标失败"));
         }
     }
-    let order = if desktop_child {
+    let order = if parent.is_some() {
         HWND_TOP
     } else {
         HWND_TOPMOST
@@ -1165,18 +1174,18 @@ fn accent_candidate_checks_handles_and_does_not_change_foreground() {
     assert_eq!(unsafe { IsWindowVisible(owned.0) }, 0);
 }
 #[cfg(test)]
-#[test]
-fn pin_to_child_roundtrip_releases_the_actual_topmost_style() {
-    struct Owned(HWND);
-    impl Drop for Owned {
-        fn drop(&mut self) {
-            unsafe {
-                DestroyWindow(self.0);
-            }
+struct HiddenWindow(HWND);
+#[cfg(test)]
+impl Drop for HiddenWindow {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.0);
         }
     }
-    // 仅本测试的两个不可见窗口，不附着 Explorer、不显示或激活窗口。
-    let make = |extra| {
+}
+#[cfg(test)]
+impl HiddenWindow {
+    fn new(extra: u32) -> Self {
         let h = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | extra,
@@ -1194,10 +1203,58 @@ fn pin_to_child_roundtrip_releases_the_actual_topmost_style() {
             )
         };
         assert!(!h.is_null());
-        Owned(h)
+        Self(h)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn panel_preview_stays_hidden_and_moves_with_its_parent() {
+    let panel = HiddenWindow::new(0);
+    let preview = HiddenWindow::new(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
+    let move_panel = |left| unsafe {
+        assert_ne!(
+            SetWindowPos(
+                panel.0,
+                HWND_TOP,
+                left,
+                60,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            ),
+            0
+        );
     };
-    let parent = make(0);
-    let child = make(WS_EX_TOPMOST);
+    move_panel(200);
+    let rect = RECT {
+        left: 212,
+        top: 80,
+        right: 340,
+        bottom: 160,
+    };
+    place_market_frame(preview.0, rect, false, Some(panel.0)).unwrap();
+    for left in [200, 275, 125, 200] {
+        move_panel(left);
+        assert_eq!(unsafe { GetParent(preview.0) }, panel.0);
+        assert_eq!(unsafe { IsWindowVisible(preview.0) }, 0);
+        assert!(slide_at_rect(
+            preview.0,
+            RECT {
+                left: left + 12,
+                right: left + 140,
+                ..rect
+            }
+        )
+        .unwrap());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pin_to_child_roundtrip_releases_the_actual_topmost_style() {
+    let parent = HiddenWindow::new(0);
+    let child = HiddenWindow::new(WS_EX_TOPMOST);
     unsafe {
         assert_ne!(
             SetWindowPos(
