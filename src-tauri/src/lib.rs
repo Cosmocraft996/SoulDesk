@@ -2028,6 +2028,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if normal_run {
+        #[cfg(windows)]
+        desktop_grid::resume_on_startup(app.handle());
         updates::start(app.handle());
     }
     // 正常启动恢复桌面场景；显式隔离历史验收继续由其入口拥有。

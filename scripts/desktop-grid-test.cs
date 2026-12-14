@@ -1584,6 +1584,7 @@ internal static partial class GridAcceptance
         Require(matches.Items.Count == 1 && matches.Items[0].Path == document, "检索测试文件失败");
         Require(Fingerprint(document, shortcut) == old, "仅更新分组时文件路径或内容变化");
         VerifyLayoutSnapshot(Path.Combine(root, "snapshots"), document);
+        VerifyBackupConfirmation(Path.Combine(root, "snapshot-confirm"));
         VerifyLayoutRecovery(Path.Combine(root, "broken-layout"), document);
         VerifyDesktopChanges(Path.Combine(root, "file-watch"));
         VerifyGridOptions(Path.Combine(root, "local-options"), document, shortcut);
@@ -1622,6 +1623,19 @@ internal static partial class GridAcceptance
         Require(cancelled && GridState.MatchName("*.L?K", "示例.lnk") &&
             !GridState.MatchName(string.Concat(Enumerable.Repeat("*a", 180)) + "z", new string('a', 220)),
             "搜索取消或通配符边界错误");
+        var limited = options.Change("search-start-menu", "false").Change("search-folders", "false");
+        int batches = 0;
+        var batch = SearchIndex.Find("", new[] { document, document.ToUpperInvariant(), Path.Combine(root, "不存在.txt") },
+            false, false, Path.Combine(root, "missing-es.exe"), limited, "all", rows => batches++);
+        Require(batches == 1 && batch.Items.Single().Path == document && batch.Note == "Everything 不可用",
+            "本地结果重复推送、收录失效路径或补充来源失败时丢失结果");
+        using (var stop = new CancellationTokenSource())
+        {
+            cancelled = false;
+            try { SearchIndex.Find("", local, true, false, null, options, "all", rows => stop.Cancel(), stop.Token); }
+            catch (OperationCanceledException) { cancelled = true; }
+            Require(cancelled, "搜索词变化后仍沿用上一次的检索");
+        }
     }
 
     private static void VerifyAutomaticBackups(string root)
@@ -1722,22 +1736,111 @@ internal static partial class GridAcceptance
         var start = DateTime.UtcNow;
         using (var changes = new DesktopFileChanges(new[] { folder }))
         {
-            Require(changes.ScanDue(start, false) && !changes.ScanDue(start.AddSeconds(2), false),
+            Require(changes.ScanDue(start) && !changes.ScanDue(start.AddSeconds(2)),
                 "空闲时仍反复扫描桌面");
-            Require(changes.ScanDue(start.AddSeconds(4), true), "等待自动整理稳定时没有复查");
-            Require(!changes.ScanDue(start.AddSeconds(32), false) && changes.ScanDue(start.AddSeconds(34), false),
+            Require(!changes.ScanDue(start.AddSeconds(29)) && changes.ScanDue(start.AddSeconds(30)),
                 "低频兜底检查时间错误");
             string path = Path.Combine(folder, "发现新文件.txt");
             File.WriteAllText(path, "isolated file notification");
-            Require(System.Threading.SpinWait.SpinUntil(() => changes.ScanDue(start.AddSeconds(36), false), 3000),
+            Require(System.Threading.SpinWait.SpinUntil(() => changes.ScanDue(start.AddSeconds(36)), 3000),
                 "未收到新增文件通知");
             File.Move(path, Path.Combine(folder, "重命名.txt"));
-            Require(System.Threading.SpinWait.SpinUntil(() => changes.ScanDue(start.AddSeconds(38), false), 3000),
+            Require(System.Threading.SpinWait.SpinUntil(() => changes.ScanDue(start.AddSeconds(38)), 3000),
                 "未收到更名通知");
         }
         using (var missing = new DesktopFileChanges(new[] { Path.Combine(folder, "missing") }))
-            Require(missing.ScanDue(start, false) && missing.ScanDue(start.AddSeconds(2), false),
+            Require(missing.ScanDue(start) && missing.ScanDue(start.AddSeconds(2)),
                 "不可监听的目录没有按原频率回退");
+
+        var files = new DesktopFileTracker();
+        var old = DesktopItem.FromPath(Path.Combine(folder, "重命名.txt"));
+        var entries = new List<DesktopItem> { old };
+        Require(files.Update(entries) && files.Contains(old.Id) && !files.Waiting, "关闭时新增文件进入了自动整理");
+        files.Reset(entries, true);
+        Require(!files.Update(entries) && !files.Waiting, "刚开启时旧文件被当成了新增文件");
+        var fresh = DesktopItem.FromPath(Path.Combine(folder, "下载中.txt"));
+        File.WriteAllText(fresh.Id, "first");
+        entries.Add(fresh);
+        Require(files.Update(entries) && files.Waiting && files.Stable(start, 4).Count == 0,
+            "新增文件未进入稳定性检查");
+        File.AppendAllText(fresh.Id, "more");
+        Require(files.Stable(start.AddSeconds(4), 4).Count == 0 && files.Stable(start.AddSeconds(6), 4).Count == 0 &&
+            files.Stable(start.AddSeconds(8), 4).Single().Id == fresh.Id && !files.Waiting,
+            "文件仍在写入时被提前整理或被重复整理");
+        files.Reset(new[] { old }, true);
+        files.Update(entries);
+        files.Assigned(new[] { fresh.Id });
+        Require(!files.Waiting && !files.Update(entries), "已手动归类的项目仍在排队");
+        files.Reset(new[] { old }, true);
+        files.Update(entries);
+        files.Reset(entries, false);
+        files.Reset(entries, true);
+        Require(!files.Waiting && files.Stable(start.AddHours(12), 4).Count == 0,
+            "停止后重新启用沿用了上次待整理的项目");
+    }
+
+    private static void VerifyBackupConfirmation(string root)
+    {
+        var store = new GridStore(root);
+        store.SaveSnapshot(null);
+        store = new GridStore(root);
+        Require(!store.NeedsRecovery && store.State.Boxes.Count == 0 && store.Snapshot.Count == 0,
+            "全新环境先保存空快照导致重启进入布局恢复");
+        store.Change(state => state.Add("快照", null));
+        store.SaveSnapshot(store.Snapshot.Id);
+        var token = store.Snapshot.Id;
+        string snapshot = Path.Combine(root, "layout.snapshot.json");
+        var stamp = File.GetLastWriteTimeUtc(snapshot);
+        store.Change(state => state.Boxes[0].Current().Name = "改名");
+        store.Export(snapshot);
+        File.SetLastWriteTimeUtc(snapshot, stamp);
+        store.Change(state => state.Boxes[0].Current().Name = "当前");
+        bool saveBlocked = false, restoreBlocked = false;
+        try { store.SaveSnapshot(token); } catch (InvalidOperationException) { saveBlocked = true; }
+        try { store.RestoreSnapshot(token); } catch (InvalidOperationException) { restoreBlocked = true; }
+        Require(saveBlocked && restoreBlocked && store.Snapshot.Id != token &&
+            GridStore.ReadLayout(snapshot).Boxes.Single().Current().Name == "改名" &&
+            new GridStore(root).State.Boxes.Single().Current().Name == "当前", "旧确认接受了同一时刻替换的快照");
+
+        var missing = Directory.CreateDirectory(Path.Combine(root, "missing")).FullName;
+        string layout = Path.Combine(missing, "layout.json"), backup = layout + ".bak";
+        var imported = GridStore.ReadLayout(snapshot);
+        imported.IncludePublic = imported.AutoSort = imported.SearchIndexed = true;
+        LocalJson.Write(backup, imported);
+        var recovery = new GridStore(missing);
+        Require(recovery.NeedsRecovery && recovery.RecoveryBackup != null && !File.Exists(layout),
+            "主文件丢失时直接套用了备份的本机授权");
+        stamp = File.GetLastWriteTimeUtc(backup);
+        imported.Boxes[0].Current().Name = "替换";
+        LocalJson.Write(backup, imported);
+        File.SetLastWriteTimeUtc(backup, stamp);
+        restoreBlocked = false;
+        try { recovery.Recover("layout-recover-backup", recovery.RecoveryBackup.Id); }
+        catch (InvalidOperationException) { restoreBlocked = true; }
+        Require(restoreBlocked && recovery.NeedsRecovery && !File.Exists(layout), "备份被替换后仍沿用旧确认");
+        recovery.Recover("layout-reload", null);
+        recovery.Recover("layout-recover-backup", recovery.RecoveryBackup.Id);
+        var restored = new GridStore(missing).State;
+        Require(restored.Boxes.Single().Current().Name == "替换" && !restored.IncludePublic &&
+            !restored.AutoSort && !restored.SearchIndexed && File.Exists(backup), "主文件缺失时恢复错误或沿用了旧授权");
+
+        // 编辑期间正常的只读占用很快解除，持续占用必须保留原状态并向调用方报错。
+        using (var held = File.Open(layout, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            saveBlocked = false;
+            try { recovery.Change(state => state.Boxes.Clear()); }
+            catch (IOException) { saveBlocked = true; }
+            Require(saveBlocked && recovery.State.Boxes.Count == 1 && GridStore.ReadLayout(layout).Boxes.Count == 1,
+                "布局被占用时内存或磁盘状态被改写");
+        }
+        using (var held = File.Open(layout, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var release = new Thread(() => { Thread.Sleep(15); held.Dispose(); });
+            release.Start();
+            try { recovery.Change(state => state.Boxes[0].Current().Name = "成功"); }
+            finally { release.Join(); }
+        }
+        Require(new GridStore(missing).State.Boxes.Single().Current().Name == "成功", "短暂占用解除后未能保存");
     }
 
     private static void VerifyLayoutSnapshot(string root, string document)
@@ -1755,7 +1858,7 @@ internal static partial class GridAcceptance
             state.IncludePublic = true;
         });
         store.SaveSnapshot(null);
-        string stamp = store.SnapshotTime;
+        string stamp = store.Snapshot.Id;
         Require(stamp != null, "未写入快照");
         store.Change(state => {
             state.Boxes[0].Opacity = 90;
@@ -1786,7 +1889,7 @@ internal static partial class GridAcceptance
         store.SaveSnapshot(stamp);
         File.WriteAllText(Path.Combine(root, "layout.snapshot.json"), "{");
         rejected = false;
-        try { store.RestoreSnapshot(store.SnapshotTime); } catch (InvalidDataException) { rejected = true; }
+        try { store.RestoreSnapshot(store.Snapshot.Id); } catch (InvalidDataException) { rejected = true; }
         Require(rejected && new GridStore(root).State.Boxes[0].OpacityOverride == 90 &&
             Fingerprint(document) == original, "损坏快照影响现有布局或文件");
     }
@@ -1824,7 +1927,7 @@ internal static partial class GridAcceptance
         {
             store = new GridStore(root);
             Require(store.NeedsRecovery && store.RecoveryBlocked != null &&
-                store.RecoveryBackupTime == null && store.RecoverySnapshotTime == null,
+                store.RecoveryBackup == null && store.RecoverySnapshot == null,
                 "临时占用的布局被误判成可覆盖的损坏文件");
         }
         store.Recover("layout-reload", null);
@@ -1832,15 +1935,15 @@ internal static partial class GridAcceptance
             "占用解除后未恢复读取原布局");
         File.WriteAllText(layout, "{\"Schema\":2,\"Boxes\":[]}");
         store = new GridStore(root);
-        Require(store.NeedsRecovery && store.RecoveryBlocked != null && store.RecoveryBackupTime == null &&
-            store.RecoverySnapshotTime == null, "不支持的布局版本不应提供覆盖操作");
+        Require(store.NeedsRecovery && store.RecoveryBlocked != null && store.RecoveryBackup == null &&
+            store.RecoverySnapshot == null, "不支持的布局版本不应提供覆盖操作");
         File.WriteAllText(layout, "{}");
         store.Recover("layout-reload", null);
-        Require(store.NeedsRecovery && store.RecoveryBlocked == null && store.RecoveryBackupTime != null,
+        Require(store.NeedsRecovery && store.RecoveryBlocked == null && store.RecoveryBackup != null,
             "缺少格子列表的文件被当作有效的空布局");
         File.WriteAllText(layout, "{");
         store = new GridStore(root);
-        Require(store.NeedsRecovery && store.RecoveryBackupTime != null && store.RecoverySnapshotTime != null,
+        Require(store.NeedsRecovery && store.RecoveryBackup != null && store.RecoverySnapshot != null,
             "主布局损坏时缺少可验证的恢复来源");
         bool rejected = false;
         try { store.Change(state => state.Add("禁止覆盖", null)); } catch (InvalidOperationException) { rejected = true; }
@@ -1848,7 +1951,7 @@ internal static partial class GridAcceptance
         rejected = false;
         try { store.Recover("layout-recover-backup", "旧版本"); } catch (InvalidOperationException) { rejected = true; }
         Require(rejected && File.ReadAllText(layout) == "{", "恢复时没有复核备份版本");
-        store.Recover("layout-recover-backup", store.RecoveryBackupTime);
+        store.Recover("layout-recover-backup", store.RecoveryBackup.Id);
         store = new GridStore(root);
         Require(!store.NeedsRecovery && store.State.Boxes.Single().Current().Name == "自动备份" &&
             !store.State.AutoSort && !store.State.IncludePublic && !store.State.SearchIndexed &&
@@ -1858,8 +1961,8 @@ internal static partial class GridAcceptance
         File.WriteAllText(layout, "{\"Boxes\":null}");
         File.WriteAllText(backup, "{");
         store = new GridStore(root);
-        Require(store.NeedsRecovery && store.RecoveryBackupTime == null, "结构无效的布局或损坏备份未被过滤");
-        string stamp = store.RecoverySnapshotTime;
+        Require(store.NeedsRecovery && store.RecoveryBackup == null, "结构无效的布局或损坏备份未被过滤");
+        string stamp = store.RecoverySnapshot.Id;
         File.Copy(snapshot, layout, true);
         var repaired = Fingerprint(layout);
         rejected = false;
@@ -1869,7 +1972,7 @@ internal static partial class GridAcceptance
         Require(!store.NeedsRecovery, "没有重新读取已修复的布局");
         File.WriteAllText(layout, "{");
         store = new GridStore(root);
-        store.Recover("layout-recover-snapshot", store.RecoverySnapshotTime);
+        store.Recover("layout-recover-snapshot", store.RecoverySnapshot.Id);
         store = new GridStore(root);
         Require(store.State.Boxes.Single().Current().Name == "快照" &&
             store.State.Tabs().Single().Items.Single() == document && Fingerprint(document) == file &&
@@ -1882,7 +1985,7 @@ internal static partial class GridAcceptance
         File.WriteAllText(backup, "{}");
         File.WriteAllText(snapshot, "{");
         store = new GridStore(root);
-        Require(store.NeedsRecovery && store.RecoveryBackupTime == null && store.RecoverySnapshotTime == null,
+        Require(store.NeedsRecovery && store.RecoveryBackup == null && store.RecoverySnapshot == null,
             "没有有效来源时不应提供恢复选项");
     }
 
@@ -2188,6 +2291,12 @@ internal static partial class GridAcceptance
             Require(new GridStore(root).State.Boxes.Single().Hidden &&
                 !new GridStore(root).State.Boxes.Single().CapsuleWidth.HasValue &&
                 Fingerprint(document, shortcut, unrelated) == originals, "隐藏格子、恢复宽度或原文件保护失败");
+            renderer.Dispose();
+            var closed = LocalJson.Read<GridRenderState>(stateFile);
+            Require(closed.Closing && !closed.Visible && closed.Session == state.Session &&
+                closed.Revision > state.Revision && closed.Files.Length == 0 && closed.Boxes.Length == 0 &&
+                closed.Accepted.Length == 0 && new FileInfo(stateFile).Length < 2048,
+                "关闭通知保留了完整文件清单或破坏了会话标识");
         }
     }
 
@@ -2362,6 +2471,25 @@ internal static partial class GridAcceptance
                     "主设置操作结果不符 " + request.Key + " " + reply["Error"]);
                 return new JavaScriptSerializer().Serialize(reply);
             };
+            var flag = Path.Combine(root, "enabled.json");
+            var enable = new GridHostRequest { Action = "enabled", Value = "true" };
+            var pause = new GridHostRequest { Action = "enabled", Value = "false" };
+            send(new GridHostRequest { Action = "read" }, false);
+            Require(!app.Active && !File.Exists(flag), "打开设置不应替旧用户决定格子开关");
+            send(enable, false);
+            send(new GridHostRequest { Action = "command", Key = "toggle-visibility" }, false);
+            Require(app.Active && app.QuickHidden && File.ReadAllText(flag) == "true" && GridActivation.Saved(root),
+                "临时隐藏改变了下次启动的选择");
+            using (File.Open(flag, FileMode.Open, FileAccess.Read, FileShare.Read))
+                send(pause, true);
+            Require(app.Active && GridActivation.Saved(root), "保存暂停失败时仍改变了开关");
+            send(pause, false);
+            Require(!app.Active && File.ReadAllText(flag) == "false", "主动暂停未记住关闭选择");
+            send(enable, false);
+            app.Stop(false);
+            Require(!app.Active && GridActivation.Saved(root), "运行中断覆盖了主动启用选择");
+            send(pause, false);
+            Require(!GridActivation.Saved(root), "运行中断后无法取消下次恢复");
             send(new GridHostRequest { Action = "command", Key = "new", Value = "工作" }, false);
             send(new GridHostRequest { Action = "command", Key = "new", Value = "资料" }, false);
             var first = app.Store.State.Boxes[0];
@@ -2468,6 +2596,31 @@ internal static partial class GridAcceptance
             app.ShowManager();
             Require(!Application.OpenForms.OfType<GridManager>().Any(window => window.Visible), "主设置唤起了旧管理面板");
             app.Stop(true);
+        }
+        var restart = Directory.CreateDirectory(Path.Combine(root, "restart")).FullName;
+        using (var firstRun = new GridApplication(restart, true, null, hostRequests: restart))
+        {
+            firstRun.SetEnabled(true);
+            firstRun.Stop(true);
+        }
+        using (var nextRun = new GridApplication(restart, true, null, hostRequests: restart))
+        {
+            Require(GridActivation.ShouldResume(restart, isolated: false, canEnable: true),
+                "正常退出后再次启动未恢复启用选择");
+            Require(!GridActivation.ShouldResume(restart, isolated: false, canEnable: false),
+                "缺少运行文件或布局损坏时仍尝试恢复");
+            nextRun.ResumeIfEnabled();
+            Require(!nextRun.Active, "隔离运行不应自动接管桌面");
+            nextRun.SetEnabled(false);
+            nextRun.Stop(true);
+        }
+        Require(!GridActivation.ShouldResume(restart, isolated: false, canEnable: true),
+            "暂停退出后格子又被启用");
+        foreach (string invalid in new[] { "1", "\"true\"", "true!", "truefalse", "true ", "True" })
+        {
+            File.WriteAllText(Path.Combine(restart, "enabled.json"), invalid);
+            Require(!GridActivation.ShouldResume(restart, isolated: false, canEnable: true),
+                "错误格式的开关被当成启用");
         }
     }
 
@@ -2629,8 +2782,72 @@ internal static partial class GridAcceptance
         void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
     }
 
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendListMessage(IntPtr window, uint message, IntPtr param, IntPtr data);
+
+    private static void SetFolderBackground(DesktopFolderView surface, Color color)
+    {
+        var sample = new Bitmap(880, 600);
+        using (var canvas = Graphics.FromImage(sample))
+        {
+            canvas.Clear(color);
+            canvas.FillRectangle(Brushes.SeaGreen, 750, 0, 130, 600);
+        }
+        surface.SetWallpaper(sample);
+    }
+
+    // 只让隔离列表画到内存，检查壁纸区域和图标内容，不读取或保存用户屏幕。
+    private static void VerifyFolderBackground(DesktopFolderView surface)
+    {
+        IntPtr shell;
+        surface.View.GetWindow(out shell);
+        var list = Native.FindWindowEx(shell, IntPtr.Zero, "SysListView32", null);
+        Require(list != IntPtr.Zero, "缺少隔离文件列表");
+        using (var bitmap = new Bitmap(880, 600))
+        {
+            using (var graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.Clear(Color.Magenta);
+                var dc = graphics.GetHdc();
+                try { SendListMessage(list, 0x0318, dc, new IntPtr(0xC)); }
+                finally { graphics.ReleaseHdc(dc); }
+            }
+            int expected = surface.BackColor.ToArgb();
+            Require(bitmap.GetPixel(650, 420).ToArgb() == expected && bitmap.GetPixel(800, 120).ToArgb() == Color.SeaGreen.ToArgb(),
+                "系统列表用自己的底色覆盖了桌面背景");
+            var layout = ShellIcons.Layout.Capture(surface.Items);
+            foreach (var point in layout.Positions.Values)
+            {
+                var area = Rectangle.Intersect(new Rectangle(point, new Size(layout.Size, layout.Size)),
+                    new Rectangle(Point.Empty, bitmap.Size));
+                bool drawn = false;
+                for (int y = area.Top; !drawn && y < area.Bottom; y += 2)
+                    for (int x = area.Left; !drawn && x < area.Right; x += 2)
+                        drawn = bitmap.GetPixel(x, y).ToArgb() != expected;
+                Require(drawn, "格外图标没有画在桌面背景上");
+            }
+        }
+    }
+
     private static void VerifyNativeFolder(string root)
     {
+        using (var wallpaper = new Bitmap(16, 8))
+        using (var source = Graphics.FromImage(wallpaper))
+        using (var desktop = new Bitmap(100, 64))
+        using (var canvas = Graphics.FromImage(desktop))
+        {
+            source.Clear(Color.CornflowerBlue);
+            foreach (DesktopWallpaper.Position position in Enum.GetValues(typeof(DesktopWallpaper.Position)))
+            {
+                canvas.Clear(Color.Maroon);
+                DesktopWallpaper.Draw(canvas, new Rectangle(24, 0, 64, 64), wallpaper, position);
+                bool border = position == DesktopWallpaper.Position.Center || position == DesktopWallpaper.Position.Fit;
+                Require(desktop.GetPixel(12, 32).ToArgb() == Color.Maroon.ToArgb() &&
+                    desktop.GetPixel(56, 32).B > 200 && (desktop.GetPixel(56, 4).B < 5) == border &&
+                    (desktop.GetPixel(28, 32).B < 5) == (position == DesktopWallpaper.Position.Center),
+                    "壁纸选项或分屏裁剪不符 · " + position);
+            }
+        }
         Directory.CreateDirectory(root);
         string document = Path.Combine(root, "同名.txt");
         string shortcut = Path.Combine(root, "同名.lnk");
@@ -2650,6 +2867,8 @@ internal static partial class GridAcceptance
         Func<string, HashSet<string>> exclude = file => new HashSet<string>(new[] { file }, StringComparer.OrdinalIgnoreCase);
         using (var surface = new DesktopFolderView())
         {
+            surface.BackColor = Color.FromArgb(29, 73, 121);
+            SetFolderBackground(surface, surface.BackColor);
             surface.PrepareFixture(root, exclude(document));
             Action<int> ready = count => Wait(() =>
             {
@@ -2660,6 +2879,7 @@ internal static partial class GridAcceptance
                 return actual == count;
             }, 7800, "系统文件视图没有按预期显示项目");
             ready(2);
+            VerifyFolderBackground(surface);
             var items = surface.Items;
             var view = surface.View;
             var before = ShellIcons.Layout.Capture(items);
@@ -2694,8 +2914,11 @@ internal static partial class GridAcceptance
                 finally { Marshal.ReleaseComObject(data); Marshal.Release(ptr); }
             }
             Require(delivered.SetEquals(new[] { shortcut, other }), "Shell 拖放把快捷方式改成了目标文件");
+            surface.BackColor = Color.FromArgb(106, 57, 43);
+            SetFolderBackground(surface, surface.BackColor);
             surface.ChangeFilter(exclude(shortcut));
             ready(2);
+            VerifyFolderBackground(surface);
             var changed = ShellIcons.Layout.Capture(items);
             Require(surface.View == view && changed.Positions.ContainsKey(document) && !changed.Positions.ContainsKey(shortcut),
                 "切换成员重建了视图或快捷方式被解析为目标文件");
@@ -2712,11 +2935,15 @@ internal static partial class GridAcceptance
             string added = Path.Combine(root, "刷新后新增.txt");
             File.WriteAllText(added, "new");
             ready(3);
+            VerifyFolderBackground(surface);
             var refreshed = ShellIcons.Layout.Capture(items);
             Require(!refreshed.Positions.ContainsKey(shortcut) && refreshed.Positions.ContainsKey(added), "系统刷新后丢失过滤或未显示新增文件");
             surface.ChangeFilter(new HashSet<string>());
             ready(4);
             Require(ShellIcons.Layout.Capture(items).Positions.ContainsKey(shortcut), "释放后未恢复原始快捷方式");
+            surface.ChangeFilter(new HashSet<string> { document, shortcut, other, added });
+            ready(0);
+            VerifyFolderBackground(surface);
         }
         Require(initial == Fingerprint(document, other, shortcut), "系统筛选改变了原始文件或属性");
     }

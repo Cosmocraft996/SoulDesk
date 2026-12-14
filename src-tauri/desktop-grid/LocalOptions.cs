@@ -5,6 +5,35 @@ using System.Windows.Forms;
 
 namespace SoulDesk.DesktopGrid
 {
+    // 宿主启动时也会读取此布尔值。独立保存，紧急恢复无需加载布局或覆盖其余本机设置。
+    internal static class GridActivation
+    {
+        internal static bool Saved(string root)
+        {
+            // 与宿主使用同一格式，拒绝字符串、尾随内容和非布尔值。异常时不主动接管桌面。
+            string path = Path.Combine(root, "enabled.json");
+            if (!File.Exists(path)) return false;
+            try
+            {
+                using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    return file.Length == 4 && file.ReadByte() == 't' && file.ReadByte() == 'r' &&
+                        file.ReadByte() == 'u' && file.ReadByte() == 'e';
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        internal static bool ShouldResume(string root, bool isolated, bool canEnable)
+        {
+            return !isolated && canEnable && Saved(root);
+        }
+
+        internal static void Save(string root, bool enabled)
+        {
+            LocalJson.Write(Path.Combine(root, "enabled.json"), enabled);
+        }
+    }
+
     // 本机快捷键和隐私选项单独保存，导入布局、撤销和恢复快照均不改变它们。
     public sealed class GridLocalOptions
     {

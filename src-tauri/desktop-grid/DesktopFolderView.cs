@@ -75,6 +75,8 @@ namespace SoulDesk.DesktopGrid
         private IExplorerBrowser browser;
         private bool initialized, listening;
         private IntPtr list, shellWindow;
+        private FolderBackground background;
+        private Bitmap wallpaper;
         private ShellIcons.Layout original, baseline, pending;
         private WindowIdentity source;
         internal ShellIcons.IShellView View { get; private set; }
@@ -97,19 +99,89 @@ namespace SoulDesk.DesktopGrid
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr RemoveProp(IntPtr window, string name);
         [DllImport("user32.dll")] private static extern int GetMessageTime();
         [DllImport("user32.dll")] private static extern uint GetMessagePos();
-        [DllImport("user32.dll")] private static extern bool PaintDesktop(IntPtr dc);
+        [DllImport("user32.dll")] private static extern bool InvalidateRect(IntPtr window, IntPtr rect, bool erase);
         [DllImport("kernel32.dll")] private static extern uint GetCurrentProcessId();
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+
+        // 透明列表向直接父窗口 SHELLDLL_DefView 请求背景，消息不会传到外层窗体。
+        // 只接管当前线程创建的文件视图的背景绘制，图标、选择和菜单仍由 Shell 处理。
+        private sealed class FolderBackground : NativeWindow
+        {
+            private const int EraseBackground = 0x14, PrintClient = 0x318;
+            private readonly DesktopFolderView surface;
+            private bool painted;
+            internal FolderBackground(DesktopFolderView surface) { this.surface = surface; }
+
+            internal void Verify(IntPtr list)
+            {
+                // 在隐藏原图标前验证真实列表的绘制路径，不读取桌面像素。
+                using (var sample = new Bitmap(1, 1))
+                using (var graphics = Graphics.FromImage(sample))
+                {
+                    var dc = graphics.GetHdc();
+                    painted = false;
+                    try { SendMessage(list, PrintClient, dc, new IntPtr(0xC)); }
+                    finally { graphics.ReleaseHdc(dc); }
+                    if (!painted)
+                        throw new InvalidOperationException("Windows 文件列表未能绘制桌面背景。");
+                }
+                InvalidateRect(list, IntPtr.Zero, true);
+            }
+
+            protected override void WndProc(ref Message message)
+            {
+                if ((message.Msg == PrintClient || message.Msg == EraseBackground) && message.WParam != IntPtr.Zero)
+                {
+                    using (var graphics = Graphics.FromHdc(message.WParam))
+                        surface.DrawBackground(graphics);
+                    painted = true;
+                    message.Result = new IntPtr(1);
+                    return;
+                }
+                base.WndProc(ref message);
+            }
+        }
+
+        private static bool OnCurrentThread(IntPtr window)
+        {
+            uint pid;
+            return Native.GetWindowThreadProcessId(window, out pid) == GetCurrentThreadId() && pid == GetCurrentProcessId();
+        }
+
+        private void PrepareBackground()
+        {
+            if (GetParent(list) != shellWindow || !OnCurrentThread(shellWindow) || !OnCurrentThread(list))
+                throw new InvalidOperationException("无法核对桌面文件视图的归属。");
+            if (background == null) background = new FolderBackground(this);
+            if (background.Handle != shellWindow)
+            {
+                if (background.Handle != IntPtr.Zero) background.ReleaseHandle();
+                background.AssignHandle(shellWindow);
+            }
+        }
+
+        private void DrawBackground(Graphics graphics)
+        {
+            if (wallpaper == null) graphics.Clear(BackColor);
+            else graphics.DrawImageUnscaled(wallpaper, Point.Empty);
+        }
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            // 透明系统列表请求父窗口擦除背景时，交给 Windows 绘制桌面，避免露出格子的底色。
-            if (source != null)
-            {
-                IntPtr dc = e.Graphics.GetHdc();
-                try { if (PaintDesktop(dc)) return; }
-                finally { e.Graphics.ReleaseHdc(dc); }
-            }
-            base.OnPaintBackground(e);
+            DrawBackground(e.Graphics);
+        }
+
+        internal void RefreshWallpaper()
+        {
+            if (source != null) SetWallpaper(DesktopWallpaper.Load(ScreenBounds));
+        }
+
+        internal void SetWallpaper(Bitmap image)
+        {
+            var previous = wallpaper;
+            wallpaper = image;
+            if (previous != null) previous.Dispose();
+            if (list != IntPtr.Zero) InvalidateRect(list, IntPtr.Zero, true);
         }
 
         internal static bool Active(GridLease lease)
@@ -154,6 +226,7 @@ namespace SoulDesk.DesktopGrid
             if (parent == IntPtr.Zero || !ShellDesktop.Matches(desktop))
                 throw new InvalidOperationException("Windows 桌面窗口已经变化。");
             Prepare(parent, Rectangle.FromLTRB(area.Left, area.Top, area.Right, area.Bottom));
+            RefreshWallpaper();
             Initialize(null, excluded);
         }
 
@@ -229,13 +302,10 @@ namespace SoulDesk.DesktopGrid
                     return false;
                 list = Native.FindWindowEx(shellWindow, IntPtr.Zero, "SysListView32", null);
                 if (list == IntPtr.Zero) return false;
+                PrepareBackground();
                 if (pending != null)
                 {
                     // Shell 新建视图可能使用另一套图标间距。只修改本进程的列表，不向 Explorer 发列表消息。
-                    uint pid;
-                    Native.GetWindowThreadProcessId(list, out pid);
-                    if (pid != GetCurrentProcessId())
-                        throw new InvalidOperationException("筛选视图不属于当前格子进程。");
                     if (shown.Mode != pending.Mode || shown.Size != pending.Size)
                         Items.SetViewModeAndIconSize(pending.Mode, pending.Size);
                     var gap = pending.Spacing;
@@ -243,6 +313,7 @@ namespace SoulDesk.DesktopGrid
                         SendMessage(list, 0x1000 + 53, IntPtr.Zero, new IntPtr(gap.X | (gap.Y << 16)));
                     pending.Apply(Items);
                 }
+                background.Verify(list);
                 var placed = ShellIcons.Layout.Capture(Items);
                 if (baseline == null) baseline = placed;
                 else
@@ -286,6 +357,7 @@ namespace SoulDesk.DesktopGrid
             {
                 if (listening) Application.RemoveMessageFilter(this);
                 listening = false;
+                if (background != null && background.Handle != IntPtr.Zero) background.ReleaseHandle();
                 if (list != IntPtr.Zero) RemoveProp(list, ViewProperty);
                 try { if (initialized) browser.Destroy(); }
                 catch (COMException) { }
@@ -293,6 +365,11 @@ namespace SoulDesk.DesktopGrid
                 View = null;
                 Marshal.ReleaseComObject(browser);
                 browser = null;
+            }
+            if (disposing && wallpaper != null)
+            {
+                wallpaper.Dispose();
+                wallpaper = null;
             }
             base.Dispose(disposing);
         }

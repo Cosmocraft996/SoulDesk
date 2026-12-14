@@ -30,7 +30,7 @@ const gridLabels: Record<string, [string, string]> = {
   'Settings.WidgetGroups.Existing.Empty.Title': ['已有格子组', '在格子管理的标签分组中合并或拆分。'],
   'Settings.Displays.MoveAll': ['移动全部格子', '将已有格子绑定到所选显示器。'],
   'Settings.DataBackup.Export': ['本地布局文件', '导出或导入位置、外观、规则和文件引用。'],
-  'DesktopOrganization.Auto.Title': ['自动整理新文件', '新文件稳定后，按下方规则加入格子。'],
+  'DesktopOrganization.Auto.Title': ['自动整理新文件', '仅整理开启后新增的文件。已有文件可通过「预览归类」整理。'],
 };
 
 type Row = { Key: string; Title: string; Description?: string; Children?: Row[] };

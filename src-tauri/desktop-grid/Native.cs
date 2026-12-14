@@ -98,11 +98,11 @@ namespace SoulDesk.DesktopGrid
             Interlocked.Exchange(ref changed, 1);
         }
 
-        internal bool ScanDue(DateTime now, bool waitingForFiles)
+        internal bool ScanDue(DateTime now)
         {
             // 监听失效时仍按原频率扫描；正常时每 30 秒核对一次，防止漏报。
             if (watchers.Count != 0 && !polling && Interlocked.Exchange(ref changed, 0) == 0 &&
-                !waitingForFiles && now >= lastScan && (now - lastScan).TotalSeconds < 30) return false;
+                now >= lastScan && (now - lastScan).TotalSeconds < 30) return false;
             lastScan = now;
             return true;
         }
@@ -111,6 +111,82 @@ namespace SoulDesk.DesktopGrid
         {
             foreach (var watcher in watchers) watcher.Dispose();
             watchers.Clear();
+        }
+    }
+
+    // 桌面清单用于显示，只有开启整理后新增的项目才能进入等待队列。
+    internal sealed class DesktopFileTracker
+    {
+        private sealed class Pending
+        {
+            internal DesktopItem Item;
+            internal DateTime Changed, Since;
+            internal long Size;
+        }
+
+        private HashSet<string> present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Pending> pending = new Dictionary<string, Pending>(StringComparer.OrdinalIgnoreCase);
+        internal bool AutoSort { get; private set; }
+        internal bool Contains(string path) { return present.Contains(path); }
+        internal bool Waiting { get { return pending.Count != 0; } }
+
+        internal void Reset(IEnumerable<DesktopItem> items, bool autoSort)
+        {
+            AutoSort = autoSort;
+            pending.Clear();
+            present = new HashSet<string>(items.Select(item => item.Id), StringComparer.OrdinalIgnoreCase);
+        }
+
+        internal bool Update(List<DesktopItem> items)
+        {
+            var next = new HashSet<string>(items.Select(item => item.Id), StringComparer.OrdinalIgnoreCase);
+            if (present.SetEquals(next)) return false;
+            if (AutoSort)
+            {
+                foreach (var path in pending.Keys.Where(path => !next.Contains(path)).ToArray())
+                    pending.Remove(path);
+                foreach (var item in items)
+                    if (!present.Contains(item.Id)) pending[item.Id] = new Pending { Item = item };
+            }
+            present = next;
+            return true;
+        }
+
+        internal void Assigned(IEnumerable<string> paths)
+        {
+            if (Waiting)
+                foreach (var path in paths) pending.Remove(path);
+        }
+
+        // 长间隔整理只复查少数候选，不反复枚举整个桌面。文件仍在写入时重新计时。
+        internal List<DesktopItem> Stable(DateTime now, int seconds)
+        {
+            var ready = new List<DesktopItem>();
+            foreach (var pair in pending.ToArray())
+            {
+                var entry = pair.Value;
+                try
+                {
+                    FileSystemInfo file = Directory.Exists(pair.Key) ? (FileSystemInfo)new DirectoryInfo(pair.Key) : new FileInfo(pair.Key);
+                    if (!file.Exists) { pending.Remove(pair.Key); continue; }
+                    var changed = file.LastWriteTimeUtc;
+                    long size = file is FileInfo ? ((FileInfo)file).Length : 0;
+                    if (entry.Since == DateTime.MinValue || now < entry.Since || entry.Changed != changed || entry.Size != size)
+                    {
+                        entry.Changed = changed;
+                        entry.Size = size;
+                        entry.Since = now;
+                    }
+                    else if ((now - entry.Since).TotalSeconds >= seconds)
+                    {
+                        ready.Add(entry.Item);
+                        pending.Remove(pair.Key);
+                    }
+                }
+                catch (IOException) { pending.Remove(pair.Key); }
+                catch (UnauthorizedAccessException) { pending.Remove(pair.Key); }
+            }
+            return ready;
         }
     }
 

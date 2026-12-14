@@ -65,7 +65,7 @@ namespace SoulDesk.DesktopGrid
                     file.Flush(true);
                 }
                 if (File.Exists(path))
-                    File.Replace(pending, path, backup, true);
+                    Replace(pending, path, backup);
                 else
                     File.Move(pending, path);
             }
@@ -73,6 +73,21 @@ namespace SoulDesk.DesktopGrid
             {
                 if (File.Exists(pending))
                     File.Delete(pending);
+            }
+        }
+
+        private static void Replace(string pending, string path, string backup)
+        {
+            // 共享冲突或系统暂时无法移走旧文件时，两份文件仍在原位。只重试同一次原子替换。
+            for (int attempt = 0; ; attempt++)
+            {
+                try { File.Replace(pending, path, backup, true); return; }
+                catch (IOException error)
+                {
+                    int code = error.HResult & 0xffff;
+                    if (attempt >= 3 || (code != 32 && code != 33 && code != 1175)) throw;
+                    System.Threading.Thread.Sleep(12 << attempt);
+                }
             }
         }
     }
@@ -509,6 +524,7 @@ namespace SoulDesk.DesktopGrid
     {
         public string Id, Time;
         public int Count;
+        public bool Invalid;
         internal string File;
     }
 
@@ -522,8 +538,8 @@ namespace SoulDesk.DesktopGrid
         internal bool CanUndo { get { return undo != null; } }
         internal bool NeedsRecovery { get; private set; }
         internal string RecoveryBlocked { get; private set; }
-        internal string RecoveryBackupTime { get; private set; }
-        internal string RecoverySnapshotTime { get; private set; }
+        internal GridBackupInfo RecoveryBackup { get; private set; }
+        internal GridBackupInfo RecoverySnapshot { get; private set; }
 
         internal GridStore(string root)
         {
@@ -576,17 +592,16 @@ namespace SoulDesk.DesktopGrid
             damagedStamp = Stamp(path);
             string blocked;
             var current = CheckedLayout(path, out blocked);
-            if (current == null && blocked == null && damagedStamp == null && !NeedsRecovery)
-            {
-                if (File.Exists(backup)) current = CheckedLayout(backup);
-                else if (!File.Exists(snapshot) && !BackupSlots(10).Any(File.Exists)) current = GridState.Empty();
-            }
+            // 主文件丢失但仍有备份时沿用损坏恢复入口，不能默默启用旧的整理和搜索授权。
+            if (current == null && blocked == null && damagedStamp == null && !NeedsRecovery &&
+                !File.Exists(backup) && !File.Exists(snapshot) && !BackupSlots(10).Any(File.Exists))
+                current = GridState.Empty();
             NeedsRecovery = current == null;
             RecoveryBlocked = blocked;
             // 损坏时只向主设置提供恢复选项，空模型不得覆盖磁盘上任何一份布局。
             State = current ?? GridState.Empty();
-            RecoveryBackupTime = NeedsRecovery && blocked == null && CheckedLayout(backup) != null ? Stamp(backup) : null;
-            RecoverySnapshotTime = NeedsRecovery && blocked == null && CheckedLayout(snapshot) != null ? Stamp(snapshot) : null;
+            RecoveryBackup = NeedsRecovery && blocked == null ? BackupInfo(backup) : null;
+            RecoverySnapshot = NeedsRecovery && blocked == null ? BackupInfo(snapshot) : null;
         }
 
         internal void Recover(string action, string expected)
@@ -597,21 +612,19 @@ namespace SoulDesk.DesktopGrid
             bool timed = action == "layout-recover-timed";
             if (!useBackup && action != "layout-recover-snapshot" && !timed)
                 throw new InvalidOperationException("请选择有效的恢复来源。");
-            string source = useBackup ? path + ".bak" : snapshot;
+            var source = useBackup ? RecoveryBackup : RecoverySnapshot;
             string blocked;
-            if (expected == null || (!timed && (expected != (useBackup ? RecoveryBackupTime : RecoverySnapshotTime) ||
-                Stamp(source) != expected)) || damagedStamp != Stamp(path) ||
+            if (expected == null || (!timed && (source == null || expected != source.Id)) || damagedStamp != Stamp(path) ||
                 CheckedLayout(path, out blocked) != null || blocked != null)
                 throw new InvalidOperationException("布局或备份已变化，请刷新后再确认。");
-            var next = timed ? ReadTimed(expected) : CheckedLayout(source);
-            if (next == null) throw new InvalidDataException("无法校验备份，原布局已保留。");
+            var next = timed ? ReadTimed(expected) : ReadConfirmed(source.File, expected);
             // 主布局已无法提供可信的整理和搜索选择。恢复后由用户自行重新开启。
             next.AutoSort = next.IncludePublic = next.SearchIndexed = false;
             next.EverythingCli = null;
             LocalJson.Write(path, next, path + ".damaged-" + GridState.NewId());
             State = next;
             NeedsRecovery = false;
-            RecoveryBackupTime = RecoverySnapshotTime = null;
+            RecoveryBackup = RecoverySnapshot = null;
         }
 
         private void RequireLayout()
@@ -679,25 +692,23 @@ namespace SoulDesk.DesktopGrid
         }
 
         // 用户手动保留的一份快照与每次写入轮换的 .bak 分开，不接收外部路径。
-        internal string SnapshotTime
-        {
-            get { return Stamp(snapshot); }
-        }
+        internal GridBackupInfo Snapshot { get { return BackupInfo(snapshot, true); } }
 
         internal void SaveSnapshot(string expected)
         {
-            if (SnapshotTime != expected) throw new InvalidOperationException("快照已变化，请刷新后再保存。");
+            RequireLayout();
+            var current = Snapshot;
+            if (current == null ? expected != null || File.Exists(snapshot) : current.Id == null || current.Id != expected)
+                throw new InvalidOperationException("快照已变化或无法核对，请刷新后再保存。");
             State.Validate();
+            // 首次启动时空布局只存在于内存。先保存主文件，避免重启时把单独的快照误判成布局丢失。
+            if (!File.Exists(path)) LocalJson.Write(path, State);
             Export(snapshot);
         }
 
         internal void RestoreSnapshot(string expected)
         {
-            if (expected == null || SnapshotTime != expected)
-                throw new InvalidOperationException("快照不存在或已经变化，请刷新后重新确认。");
-            var next = CheckedLayout(snapshot);
-            if (next == null) throw new InvalidDataException("无法读取本机快照，原布局已保留。");
-            ApplyLayout(next);
+            ApplyLayout(ReadConfirmed(snapshot, expected));
         }
 
         // 只轮换本应用的有限槽位。调小份数时不清理已有快照，也不接收来自界面的文件路径。
@@ -708,28 +719,42 @@ namespace SoulDesk.DesktopGrid
 
         internal GridBackupInfo[] AutomaticBackups()
         {
-            var list = new List<GridBackupInfo>();
-            foreach (var file in BackupSlots(10).Where(File.Exists))
-            {
-                GridBackupInfo info;
-                if (ReadSlot(file, out info) != null) list.Add(info);
-            }
-            return list.OrderByDescending(item => item.Time, StringComparer.Ordinal).ToArray();
+            return BackupSlots(10).Where(File.Exists).Select(file => BackupInfo(file)).Where(item => item != null)
+                .OrderByDescending(item => item.Time, StringComparer.Ordinal).ToArray();
+        }
+
+        private static GridBackupInfo BackupInfo(string file, bool includeInvalid = false)
+        {
+            GridBackupInfo info;
+            var saved = ReadSlot(file, out info);
+            return saved != null || includeInvalid ? info : null;
         }
 
         private static GridState ReadSlot(string file, out GridBackupInfo info)
         {
             info = null;
             string time = Stamp(file), blocked, digest = null;
+            if (time == null) return null;
             // 确认时核对同一次读取的内容，防止旧槽位在相同写入时间下已被替换。
             var saved = CheckedLayout(file, out blocked, text =>
             {
                 using (var sha = SHA256.Create())
                     digest = Convert.ToBase64String(sha.ComputeHash(Encoding.UTF8.GetBytes(text)));
             });
-            if (saved == null || time == null || Stamp(file) != time) return null;
-            info = new GridBackupInfo { Id = Path.GetFileName(file) + "|" + time + "|" + digest, Time = time,
-                Count = saved.Boxes.Count, File = file };
+            if (Stamp(file) != time) return null;
+            info = new GridBackupInfo { File = file, Time = time, Invalid = saved == null,
+                Id = digest == null ? null : Path.GetFileName(file) + "|" + time + "|" + digest,
+                Count = saved == null ? 0 : saved.Boxes.Count };
+            return saved;
+        }
+
+        private static GridState ReadConfirmed(string file, string id)
+        {
+            GridBackupInfo info;
+            var saved = ReadSlot(file, out info);
+            if (id == null || info == null || info.Id != id)
+                throw new InvalidOperationException("布局备份已变化，请重新读取后再确认。");
+            if (saved == null) throw new InvalidDataException("无法校验备份，原布局已保留。");
             return saved;
         }
 
@@ -737,11 +762,8 @@ namespace SoulDesk.DesktopGrid
         {
             string file = BackupSlots(10).FirstOrDefault(slot => id != null &&
                 id.StartsWith(Path.GetFileName(slot) + "|", StringComparison.Ordinal));
-            GridBackupInfo info = null;
-            var saved = file == null ? null : ReadSlot(file, out info);
-            if (saved == null || info.Id != id)
-                throw new InvalidOperationException("定时快照已变化，请刷新后再确认。");
-            return saved;
+            if (file == null) throw new InvalidOperationException("找不到对应的定时快照。");
+            return ReadConfirmed(file, id);
         }
 
         internal void RestoreTimed(string id)

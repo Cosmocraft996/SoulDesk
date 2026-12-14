@@ -65,15 +65,17 @@ namespace SoulDesk.DesktopGrid
                 }
                 if (args[0] == "--restore")
                 {
-                    if (!isolated)
-                        recovery.RequestRestore();
+                    // 主动恢复系统图标即暂停。即使开关写入失败也要尝试交还桌面。
+                    try { GridActivation.Save(root, false); }
+                    finally { if (!isolated) recovery.RequestRestore(); }
                     return 0;
                 }
                 if (args[0] != "--open")
                     return 2;
                 using (var mutex = new Mutex(false, MutexName(root, "ui")))
                 {
-                    if (!Acquire(mutex, 0))
+                    // 更新后宿主可能已经重启，旧控制器还在交还桌面。
+                    if (!Acquire(mutex, hostRequests == null ? 0 : 4000))
                     {
                         if (hostRequests == null) recovery.Signal("open", "");
                         return 0;
@@ -164,8 +166,7 @@ namespace SoulDesk.DesktopGrid
         private DesktopFolderView desktopView;
         private bool filterFailed;
         private readonly List<GridSurface> surfaces = new List<GridSurface>();
-        private readonly Dictionary<string, DateTime> observed = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, FileStamp> candidates = new Dictionary<string, FileStamp>(StringComparer.OrdinalIgnoreCase);
+        private readonly DesktopFileTracker tracked = new DesktopFileTracker();
         private List<DesktopItem> icons = new List<DesktopItem>();
         private ShellDesktop shell;
         private Process guard;
@@ -384,6 +385,24 @@ namespace SoulDesk.DesktopGrid
             manager.RefreshState();
         }
 
+        internal void ResumeIfEnabled()
+        {
+            if (Active || lease != null || !GridActivation.ShouldResume(root, Isolated, CanEnable)) return;
+            desired = true;
+            Status = "正在恢复桌面格子";
+        }
+
+        internal void SetEnabled(bool value)
+        {
+            if (value && !CanEnable)
+                throw new InvalidOperationException("当前安装包缺少桌面格子运行文件。");
+            if (value && !Active && lease != null)
+                throw new InvalidOperationException("正在交还 Windows 桌面图标，请稍后再启用。");
+            // 仅明确的开关操作改变偏好。退出、临时隐藏和运行故障都可能释放桌面。
+            GridActivation.Save(root, value);
+            if (Active != value) Toggle();
+        }
+
         internal void Toggle()
         {
             if (!Active && !CanEnable)
@@ -454,8 +473,7 @@ namespace SoulDesk.DesktopGrid
                 shell = candidate;
                 filterFailed = false;
                 icons = ShellDesktop.Files();
-                if (observed.Count == 0)
-                    foreach (var item in icons) observed[item.Id] = DateTime.MinValue;
+                tracked.Reset(icons, Store.State.AutoSort);
                 topology = attachedTopology = Topology();
                 changingTopology = null;
                 topologyTicks = 0;
@@ -511,6 +529,7 @@ namespace SoulDesk.DesktopGrid
                 {
                     if (!icons.Any(item => excluded.Contains(item.Id))) return;
                     desktopView = new DesktopFolderView();
+                    owner.WallpaperChanged = false;
                     desktopView.PrepareDesktop(shell.View, excluded);
                 }
                 else desktopView.ChangeFilter(excluded);
@@ -520,11 +539,20 @@ namespace SoulDesk.DesktopGrid
 
         private void PrepareDesktopFilter()
         {
-            if (desktopView == null || !desktopView.Loading) return;
+            if (desktopView == null) return;
             try
             {
-                if (desktopView.Ready())
-                    desktopView.Present(owner.Handle);
+                if (owner.WallpaperChanged)
+                {
+                    owner.WallpaperChanged = false;
+                    desktopView.RefreshWallpaper();
+                }
+                if (desktopView.Loading)
+                {
+                    if (desktopView.Ready()) desktopView.Present(owner.Handle);
+                }
+                else if (topologyTicks == 0 && !DesktopFolderView.Active(lease))
+                    throw new InvalidOperationException("Windows 文件视图已经失效。");
             }
             catch (Exception error) { FallbackToExplorer(error); }
         }
@@ -628,6 +656,9 @@ namespace SoulDesk.DesktopGrid
             }
             if (!exiting && Options.BackupHours > 0 && DateTime.UtcNow >= nextBackupCheck)
                 CheckBackup();
+            // 等待 Explorer、准备首帧和隔离运行均没有可用租约。主动恢复图标也必须取消这次启用。
+            if (Hosted && Active && (Isolated || !enabled) && !GridActivation.Saved(root))
+                Stop(false);
             if (hostSettings != null && !exiting)
                 hostSettings.HandleRequest(manager);
             if (lease != null)
@@ -757,58 +788,25 @@ namespace SoulDesk.DesktopGrid
             try
             {
                 if (fileChanges == null) fileChanges = new DesktopFileChanges(ShellDesktop.Folders());
-                bool settling = Store.State.AutoSort && observed.Values.Any(at => at != DateTime.MinValue);
-                if (fileChanges.ScanDue(DateTime.UtcNow, settling))
+                bool changed = false;
+                if (fileChanges.ScanDue(DateTime.UtcNow))
                 {
-                    var current = ShellDesktop.Files();
-                    var files = new HashSet<string>(current.Select(item => item.Id), StringComparer.OrdinalIgnoreCase);
-                    var added = current.Where(item => !observed.ContainsKey(item.Id)).ToList();
-                    var gone = observed.Keys.Where(id => !files.Contains(id)).ToList();
-                    foreach (var item in added) observed[item.Id] = DateTime.UtcNow;
-                    foreach (var id in gone)
-                    {
-                        observed.Remove(id);
-                        candidates.Remove(id);
-                    }
-                    icons = current;
-                    // 文件移动和删除由 Shell 自己更新。格子只同步引用和可接收的桌面路径。
-                    if (AutoSort(current) || added.Count + gone.Count > 0) Render();
+                    icons = ShellDesktop.Files();
+                    changed = tracked.Update(icons);
                 }
+                if (AutoSort() || changed) Render();
                 foreach (var surface in surfaces) surface.RefreshMappedFolder();
             }
             catch (IOException) { StopWatchingFiles(); }
             catch (UnauthorizedAccessException) { StopWatchingFiles(); }
         }
 
-        private bool AutoSort(IEnumerable<DesktopItem> files)
+        private bool AutoSort()
         {
-            if (!Store.State.AutoSort)
-                return false;
-            var stable = new List<DesktopItem>();
-            var now = DateTime.UtcNow;
-            foreach (var item in files.Where(entry => observed[entry.Id] != DateTime.MinValue))
-            {
-                FileStamp current;
-                try { current = FileStamp.Read(item.Id); }
-                catch (IOException) { continue; }
-                catch (UnauthorizedAccessException) { continue; }
-                FileStamp former;
-                if (!candidates.TryGetValue(item.Id, out former) || former.Changed != current.Changed || former.Size != current.Size)
-                {
-                    observed[item.Id] = now;
-                    candidates[item.Id] = current;
-                    continue;
-                }
-                if (now - observed[item.Id] >= TimeSpan.FromSeconds(
-                    GridPreferences.Integer(Store.State, "AutoSortDelaySeconds", 4)))
-                    stable.Add(item);
-            }
+            if (!Store.State.AutoSort || !tracked.Waiting) return false;
+            var stable = tracked.Stable(DateTime.UtcNow, GridPreferences.Integer(Store.State, "AutoSortDelaySeconds", 4));
+            if (stable.Count == 0) return false;
             var changes = Propose(stable);
-            foreach (var item in stable)
-            {
-                observed[item.Id] = DateTime.MinValue;
-                candidates.Remove(item.Id);
-            }
             if (changes.Count == 0)
                 return false;
             try
@@ -1232,6 +1230,13 @@ namespace SoulDesk.DesktopGrid
                     return;
                 }
                 IntPtr parent = shell == null ? IntPtr.Zero : shell.Parent;
+                if (shell != null && tracked.AutoSort != Store.State.AutoSort)
+                {
+                    // 启用瞬间重新取清单，关闭期间及上次目录通知后出现的文件不参与自动整理。
+                    if (Store.State.AutoSort) icons = ShellDesktop.Files();
+                    tracked.Reset(icons, Store.State.AutoSort);
+                }
+                tracked.Assigned(Store.State.Tabs().SelectMany(tab => tab.Items));
                 var displays = DisplayChoices();
                 var projections = renderer == null ? null : new List<GridRenderBox>();
                 foreach (var item in GridLayout.Place(Store.State, displays, topology, initialBounds, Options.OfflineDisplay))
@@ -1251,7 +1256,7 @@ namespace SoulDesk.DesktopGrid
                     // 暂时消失的桌面快捷方式只从当前画面移除，不清除布局中的引用。
                     var desktop = Isolated ? null : new HashSet<string>(ShellDesktop.Folders(), StringComparer.OrdinalIgnoreCase);
                     var references = Store.State.Tabs().SelectMany(tab => tab.Items)
-                        .Where(path => desktop == null || !desktop.Contains(Path.GetDirectoryName(path)) || observed.ContainsKey(path));
+                        .Where(path => desktop == null || !desktop.Contains(Path.GetDirectoryName(path)) || tracked.Contains(path));
                     renderer.Publish(projections, icons.Select(item => item.Id).Concat(references).Where(TestPath), enabled && !QuickHidden,
                         Store.State.DefaultCollapseMode, displays, Store.State.CapsuleBar,
                         Store.State.CapsuleSpacing, Store.State.CoordinatedMove, Store.State.StackRules.ToArray(),
@@ -1314,25 +1319,13 @@ namespace SoulDesk.DesktopGrid
             base.ExitThreadCore();
         }
 
-        private struct FileStamp
-        {
-            internal DateTime Changed;
-            internal long Size;
-
-            internal static FileStamp Read(string path)
-            {
-                if (Directory.Exists(path))
-                    return new FileStamp { Changed = Directory.GetLastWriteTimeUtc(path) };
-                var file = new FileInfo(path);
-                return new FileStamp { Changed = file.LastWriteTimeUtc, Size = file.Length };
-            }
-        }
     }
 
     internal sealed class GridControlWindow : NativeWindow
     {
         private readonly Action search, visibility;
         private int searchId, visibilityId;
+        internal bool WallpaperChanged;
         internal bool SearchRegistered { get { return searchId != 0; } }
         internal bool VisibilityRegistered { get { return visibilityId != 0; } }
 
@@ -1370,6 +1363,9 @@ namespace SoulDesk.DesktopGrid
 
         protected override void WndProc(ref Message message)
         {
+            // 桌面背景或系统颜色改变。仅标记，合并同一轮通知后再读取一次。
+            if (message.Msg == 0x15 || (message.Msg == 0x1A && message.WParam == new IntPtr(0x14)))
+                WallpaperChanged = true;
             if (message.Msg == 0x0312)
             {
                 if (searchId != 0 && message.WParam == new IntPtr(searchId)) search();

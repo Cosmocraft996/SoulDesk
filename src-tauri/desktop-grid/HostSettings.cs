@@ -63,7 +63,8 @@ namespace SoulDesk.DesktopGrid
 
             try
             {
-                if (request.Action == "status")
+                if (request.Action == "resume") app.ResumeIfEnabled();
+                if (request.Action == "status" || request.Action == "resume")
                 {
                     LocalJson.Write(replyPath, new { request.Id, State = new { app.Phase } });
                     return;
@@ -100,6 +101,9 @@ namespace SoulDesk.DesktopGrid
             var state = app.Store.State;
             var picker = navigation != null && navigation.Key == "pick" ? navigation : request;
             var displays = app.DisplayChoices();
+            bool maintenance = request.Value == "grid-extras" || request.Key == "snapshot-save" ||
+                request.Key == "snapshot-restore" || request.Key == "backup-count" ||
+                request.Key == "backup-hours" || request.Key == "restore-timed";
             var plan = request.Value == "grid-layout" || request.Action != "read" ? app.DisplayPlan(displays) : null;
             return new
             {
@@ -107,13 +111,12 @@ namespace SoulDesk.DesktopGrid
                 Choices = !app.Store.NeedsRecovery && request.Action == "read" && picker.Key != null ? Choices(picker) : null,
                 HasHistory = File.Exists(Path.Combine(root, "organization-history.json")),
                 app.Active, app.CanEnable, app.Status, app.Hotkey, app.Isolated, app.Phase,
+                ResumeEnabled = GridActivation.Saved(root),
                 app.VisibilityHotkey, app.QuickHidden, app.Options,
-                CanUndo = app.Store.CanUndo, SnapshotTime = app.Store.SnapshotTime,
+                CanUndo = app.Store.CanUndo, Snapshot = maintenance ? app.Store.Snapshot : null,
                 app.BackupError,
-                AutomaticBackups = app.Store.NeedsRecovery || request.Value == "grid-extras" ||
-                    request.Key == "backup-count" || request.Key == "backup-hours" || request.Key == "restore-timed"
-                    ? app.Store.AutomaticBackups() : null,
-                app.Store.NeedsRecovery, app.Store.RecoveryBlocked, app.Store.RecoveryBackupTime, app.Store.RecoverySnapshotTime,
+                AutomaticBackups = maintenance || app.Store.NeedsRecovery ? app.Store.AutomaticBackups() : null,
+                app.Store.NeedsRecovery, app.Store.RecoveryBlocked, app.Store.RecoveryBackup, app.Store.RecoverySnapshot,
                 state.AutoSort, state.IncludePublic, state.SearchIndexed, state.EverythingCli,
                 state.DefaultCollapseMode, state.CapsuleBar, state.CapsuleSpacing, state.CoordinatedMove,
                 state.NewWidgetMonitor, state.Preferences, state.StackRules,
@@ -236,9 +239,7 @@ namespace SoulDesk.DesktopGrid
                     bool enabled;
                     if (!bool.TryParse(request.Value, out enabled))
                         throw new InvalidOperationException("格子开关的值无效。");
-                    if (enabled && !app.CanEnable)
-                        throw new InvalidOperationException("当前安装包缺少桌面格子运行文件。");
-                    if (app.Active != enabled) app.Toggle();
+                    app.SetEnabled(enabled);
                     return null;
                 case "setting":
                     GridRendererSession.ApplySettingsRequest(app.Store,

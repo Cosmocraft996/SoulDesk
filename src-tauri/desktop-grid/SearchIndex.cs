@@ -4,6 +4,7 @@ using System.Data.OleDb;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 namespace SoulDesk.DesktopGrid
 {
@@ -12,9 +13,9 @@ namespace SoulDesk.DesktopGrid
         private static string[] programs;
         private static DateTime expires;
 
-        internal static string Category(string path)
+        private static string Category(string path)
         {
-            if (Directory.Exists(path)) return "folder";
+            if (!File.Exists(path)) return Directory.Exists(path) ? "folder" : null;
             switch (Path.GetExtension(path).ToLowerInvariant())
             {
                 case ".lnk": case ".exe": case ".appref-ms": return "app";
@@ -24,8 +25,9 @@ namespace SoulDesk.DesktopGrid
 
         internal static SearchBatch Find(string query, string[] local, bool isolated, bool indexed, string everything,
             GridLocalOptions options = null, string category = "all", Action<SearchResult[]> progress = null,
-            System.Threading.CancellationToken cancel = default(System.Threading.CancellationToken))
+            CancellationToken cancel = default(CancellationToken))
         {
+            cancel.ThrowIfCancellationRequested();
             if (options == null) options = new GridLocalOptions();
             var result = new SearchBatch();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -35,20 +37,26 @@ namespace SoulDesk.DesktopGrid
                 foreach (string path in paths)
                 {
                     cancel.ThrowIfCancellationRequested();
-                    if (result.Items.Count == limit) break;
-                    if (!References.IsLocalPath(path) || !seen.Add(path) ||
-                        (!File.Exists(path) && !Directory.Exists(path))) continue;
+                    if (!References.IsLocalPath(path) || !seen.Add(path)) continue;
                     string type = Category(path);
-                    if (category == "all" || type == category)
+                    if (type != null && (category == "all" || type == category))
                         result.Items.Add(new SearchResult { Path = path, Kind = type });
+                    if (result.Items.Count == limit) break;
                 }
             };
-            Func<string, bool> matches = path => path.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+            Func<string, bool> matches = path =>
+            {
+                cancel.ThrowIfCancellationRequested();
+                return path.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+            };
             add(local.Where(matches).OrderBy(path => Path.GetFileName(path).StartsWith(query,
                 StringComparison.OrdinalIgnoreCase) ? 0 : 1));
-            if (result.Items.Count > 0 && progress != null) progress(result.Items.ToArray());
+            int firstCount = result.Items.Count;
+            if (firstCount > 0 && progress != null) progress(result.Items.ToArray());
+            cancel.ThrowIfCancellationRequested();
             if (options.SearchFolders && result.Items.Count < limit)
-                add(local.Where(Directory.Exists).Take(20).SelectMany(ReadDirectory).Where(matches));
+                add(local.Where(path => { cancel.ThrowIfCancellationRequested(); return Directory.Exists(path); })
+                    .Take(20).SelectMany(path => ReadDirectory(path, cancel)).Where(matches));
             if (!isolated && options.SearchStartMenu && result.Items.Count < limit && (category == "app" || category == "all"))
             {
                 try
@@ -56,7 +64,7 @@ namespace SoulDesk.DesktopGrid
                     if (programs == null || DateTime.UtcNow >= expires)
                     {
                         var menu = new[] { Environment.SpecialFolder.Programs, Environment.SpecialFolder.CommonPrograms }
-                            .Select(Environment.GetFolderPath).Where(Directory.Exists).SelectMany(StartMenu).ToArray();
+                            .Select(Environment.GetFolderPath).Where(Directory.Exists).SelectMany(root => StartMenu(root, cancel)).ToArray();
                         programs = menu;
                         expires = DateTime.UtcNow.AddMinutes(1);
                     }
@@ -67,7 +75,9 @@ namespace SoulDesk.DesktopGrid
             }
             cancel.ThrowIfCancellationRequested();
             if (isolated || result.Items.Count >= limit) return result;
-            if (result.Items.Count > 0 && progress != null && (indexed || everything != null)) progress(result.Items.ToArray());
+            if (result.Items.Count > firstCount && progress != null && (indexed || everything != null))
+                progress(result.Items.ToArray());
+            cancel.ThrowIfCancellationRequested();
             int localCount = result.Items.Count;
             if (everything != null)
             {
@@ -78,28 +88,39 @@ namespace SoulDesk.DesktopGrid
             cancel.ThrowIfCancellationRequested();
             if (indexed && result.Items.Count == localCount && result.Items.Count < limit)
             {
-                try { add(Windows(query, limit)); }
+                try { add(Windows(query, limit, cancel)); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception) { result.Note = "索引不可用，已保留本地结果"; }
             }
             return result;
         }
 
-        private static IEnumerable<string> ReadDirectory(string folder)
+        private static IEnumerable<string> ReadDirectory(string folder, CancellationToken cancel)
         {
-            try { return Directory.EnumerateFileSystemEntries(folder).Take(400).ToArray(); }
+            cancel.ThrowIfCancellationRequested();
+            try
+            {
+                var entries = new List<string>();
+                foreach (string path in Directory.EnumerateFileSystemEntries(folder).Take(400))
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    entries.Add(path);
+                }
+                return entries;
+            }
             catch (IOException) { return new string[0]; }
             catch (UnauthorizedAccessException) { return new string[0]; }
         }
 
-        private static IEnumerable<string> StartMenu(string root)
+        private static IEnumerable<string> StartMenu(string root, CancellationToken cancel)
         {
             var pending = new Queue<string>();
             pending.Enqueue(root);
             int visited = 0;
             while (pending.Count != 0 && visited++ < 120)
-                foreach (string path in ReadDirectory(pending.Dequeue()))
+                foreach (string path in ReadDirectory(pending.Dequeue(), cancel))
                 {
+                    cancel.ThrowIfCancellationRequested();
                     if (Directory.Exists(path))
                     {
                         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
@@ -110,13 +131,14 @@ namespace SoulDesk.DesktopGrid
                 }
         }
 
-        private static List<string> Windows(string query, int limit)
+        private static List<string> Windows(string query, int limit, CancellationToken cancel)
         {
             string escaped = query.Replace("'", "''").Replace("[", "[[]").Replace("%", "[%]").Replace("_", "[_]");
             var result = new List<string>();
             using (var connection = new OleDbConnection("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';"))
             {
                 connection.Open();
+                cancel.ThrowIfCancellationRequested();
                 using (var command = connection.CreateCommand())
                 {
                     command.CommandTimeout = 4;
@@ -124,13 +146,16 @@ namespace SoulDesk.DesktopGrid
                         escaped + "%' OR System.ItemPathDisplay LIKE '%" + escaped + "%'";
                     using (var rows = command.ExecuteReader())
                         while (rows.Read())
+                        {
+                            cancel.ThrowIfCancellationRequested();
                             if (rows.GetValue(0) is string) result.Add(rows.GetString(0));
+                        }
                 }
             }
             return result;
         }
 
-        private static string[] Everything(string executable, string query, int limit, System.Threading.CancellationToken cancel)
+        private static string[] Everything(string executable, string query, int limit, CancellationToken cancel)
         {
             if (!File.Exists(executable)) throw new FileNotFoundException();
             if (query.IndexOfAny(new[] { '"', '\r', '\n', '<', '>', '|', ':' }) >= 0 ||

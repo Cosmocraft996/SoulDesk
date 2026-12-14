@@ -1,6 +1,34 @@
 use crate::AppResult;
 use tauri::AppHandle;
 
+#[cfg(windows)]
+fn saved_enabled(root: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    // 格子引擎原子写入单个 JSON 布尔值。旧版没有开关，不能根据布局推断已启用。
+    let mut bytes = Vec::with_capacity(5);
+    std::fs::File::open(root.join("enabled.json"))
+        .and_then(|file| file.take(5).read_to_end(&mut bytes))
+        .is_ok()
+        && bytes == b"true"
+}
+
+#[cfg(windows)]
+pub(crate) fn resume_on_startup(app: &AppHandle) {
+    use tauri::Manager;
+
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let request = SettingsRequest {
+            action: "resume".into(),
+            ..Default::default()
+        };
+        if let Err(error) = request_settings(&app, request) {
+            app.state::<crate::Core>().log_error(&error);
+        }
+    });
+}
+
 pub(crate) fn restore(app: &AppHandle) -> AppResult<()> {
     #[cfg(not(windows))]
     {
@@ -22,9 +50,12 @@ pub(crate) fn restore(app: &AppHandle) -> AppResult<()> {
         if isolated {
             command.arg("--isolated");
         }
-        command
-            .spawn()
+        let status = command
+            .status()
             .map_err(|error| format!("无法启动桌面格子：{error}"))?;
+        if !status.success() {
+            return Err("恢复 Windows 桌面图标或保存格子暂停状态失败，请检查后重试。".into());
+        }
         Ok(())
     }
 }
@@ -43,7 +74,7 @@ struct StackRule {
     extensions: Vec<String>,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub(crate) struct SettingsRequest {
     action: String,
@@ -64,6 +95,9 @@ pub(crate) async fn desktop_grid_settings(
 ) -> AppResult<serde_json::Value> {
     if window.label() != "main" {
         return Err("CAPABILITY_DENIED: 仅主设置窗口可操作桌面格子".into());
+    }
+    if request.action == "resume" {
+        return Err("CAPABILITY_DENIED: 仅宿主启动时可恢复桌面格子".into());
     }
     #[cfg(windows)]
     {
@@ -107,6 +141,15 @@ fn request_settings(app: &AppHandle, request: SettingsRequest) -> AppResult<serd
     } else {
         CONTROLLER.lock().map_err(|_| "桌面格子连接状态不可用")?
     };
+    // 与手动操作串行。引擎在执行恢复前还会复查开关，避免覆盖刚刚作出的暂停选择。
+    let resuming = request.action == "resume";
+    if resuming
+        && (isolated
+            || core.quitting.load(std::sync::atomic::Ordering::Relaxed)
+            || !saved_enabled(&root))
+    {
+        return Ok(Value::Null);
+    }
     let running = if let Some(process) = controller.as_mut() {
         process
             .child
@@ -129,6 +172,9 @@ fn request_settings(app: &AppHandle, request: SettingsRequest) -> AppResult<serd
         let renderer = directory.join("SoulDeskGridWinUI.exe");
         let has_renderer =
             !isolated && renderer.is_file() && directory.join("SoulDeskGridWinUI.dll").is_file();
+        if resuming && !has_renderer {
+            return Err("无法恢复桌面格子，当前安装包缺少格子运行文件。".into());
+        }
         let session = uuid::Uuid::new_v4().simple().to_string();
         let directory = root.join(format!("host-{session}"));
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
@@ -331,4 +377,36 @@ fn unpack(path: &std::path::Path, bytes: &[u8]) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn desktop_grid_restores_only_explicit_local_choice() {
+        let root =
+            std::env::temp_dir().join(format!("desktop-integration-grid-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let flag = root.join("enabled.json");
+        fs::write(root.join("layout.json"), b"{}").unwrap();
+        assert!(!saved_enabled(&root));
+        for invalid in ["false", "", "1", "\"true\"", "true!", "truefalse"] {
+            fs::write(&flag, invalid).unwrap();
+            assert!(!saved_enabled(&root));
+        }
+        fs::write(&flag, b"true").unwrap();
+        assert!(saved_enabled(&root));
+        // 用实际打包的引擎交还隔离样本，检查下次宿主启动读到的是暂停。
+        let status = Command::new(prepare(&root, false).unwrap())
+            .arg("--restore")
+            .arg(&root)
+            .arg("--isolated")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read(flag).unwrap(), b"false");
+        assert!(!saved_enabled(&root));
+    }
 }

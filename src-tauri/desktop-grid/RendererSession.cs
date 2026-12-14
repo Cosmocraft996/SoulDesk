@@ -626,30 +626,41 @@ namespace SoulDesk.DesktopGrid
 
         public void Dispose()
         {
-            if (renderer == null)
-                return;
+            if (state.Closing) return;
+            state.Closing = true;
+            // 桌面文件清单只用于活跃会话。关闭通知只保留渲染器核验会话所需的字段。
+            if (File.Exists(stateFile))
+                try
+                {
+                    LocalJson.Write(stateFile, new GridRenderState {
+                        OwnerPid = state.OwnerPid, OwnerStarted = state.OwnerStarted, Session = state.Session,
+                        DesktopLayer = state.DesktopLayer, DesktopStarted = state.DesktopStarted,
+                        SettingsOnly = state.SettingsOnly, Isolated = state.Isolated, Closing = true,
+                        Revision = state.Revision + 1, PreferenceRows = new GridPreference[0]
+                    });
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             try
             {
-                if (!renderer.HasExited)
-                {
-                    try
-                    {
-                        state.Closing = true;
-                        state.Revision++;
-                        LocalJson.Write(stateFile, state);
-                    }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
-                    if (!renderer.WaitForExit(1200))
-                        renderer.Kill();
-                }
+                if (renderer != null && !renderer.HasExited && !renderer.WaitForExit(1200))
+                    renderer.Kill();
             }
             catch (InvalidOperationException) { }
             catch (System.ComponentModel.Win32Exception) { }
             finally
             {
-                renderer.Dispose();
+                if (renderer != null) renderer.Dispose();
                 renderer = null;
+                // 正式桌面的首帧报告也含文件路径。只处理本次会话的报告，隔离验收保留证据。
+                if (state.DesktopLayer != null)
+                    try
+                    {
+                        if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) == 0)
+                            File.Delete(Path.Combine(directory, "preview-ready.json"));
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
             }
         }
     }

@@ -33,15 +33,16 @@ type LocalOptions = {
   RecentSearches: boolean; SearchStartMenu: boolean; SearchFolders: boolean; SkipPatterns: string;
   BackupHours: number; BackupCount: number; OfflineDisplay: string;
 };
+type GridBackup = { Id: string; Time: string; Count: number };
 type GridState = {
   Focus: { Key: string; Box: string; Tab: string } | null; Choices: Choice[] | null; HasHistory: boolean;
-  SnapshotTime: string | null; BackupError: string | null;
-  AutomaticBackups: { Id: string; Time: string; Count: number }[] | null;
+  Snapshot: { Id: string | null; Time: string; Invalid: boolean } | null; BackupError: string | null;
+  AutomaticBackups: GridBackup[] | null;
   Phase: string; Options: LocalOptions; QuickHidden: boolean; VisibilityHotkey: boolean; Overview: GridPlacement[] | null;
   CapsuleGroups: string[][] | null; CapsuleOrdered: boolean;
   NeedsRecovery: boolean; RecoveryBlocked: string | null;
-  RecoveryBackupTime: string | null; RecoverySnapshotTime: string | null;
-  Active: boolean; CanEnable: boolean; Status: string; Hotkey: boolean; Isolated: boolean; CanUndo: boolean;
+  RecoveryBackup: GridBackup | null; RecoverySnapshot: GridBackup | null;
+  Active: boolean; ResumeEnabled: boolean; CanEnable: boolean; Status: string; Hotkey: boolean; Isolated: boolean; CanUndo: boolean;
   AutoSort: boolean; IncludePublic: boolean; SearchIndexed: boolean; EverythingCli: string | null;
   DefaultCollapseMode: string; CapsuleBar: string | null; CapsuleSpacing: number; CoordinatedMove: boolean;
   NewWidgetMonitor: string | null; StackRules: GridRule[]; Preferences: Record<string, string>;
@@ -244,17 +245,20 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
   const [display, setDisplay] = useState('');
   const [pending, setPending] = useState<{ action: 'save' | 'restore'; stamp: string } | null>(null);
   const [repair, setRepair] = useState<{ key: string; stamp: string }>();
-  const snapshotAction = pending && pending.stamp === state?.SnapshotTime ? pending.action : null;
+  const snapshotAction = pending && pending.stamp === state?.Snapshot?.Id ? pending.action : null;
   const queue = useRef(Promise.resolve());
   const pickerId = useRef(0);
-  const reading = useRef<GridTab | null>(null);
+  const pageVersion = useRef(0);
+  const reading = useRef<number | null>(null);
   const changing = useRef(false);
   const mounted = useRef(false);
   const inHost = isTauri();
 
   async function run(request: Request, quiet = false) {
-    if (!inHost || changing.current || (quiet && reading.current === tab)) return;
-    if (quiet) reading.current = tab;
+    // 切换分类时让新页的读取排在未完成的保存后，旧页的选择器和焦点不能带到新页。
+    const page = pageVersion.current;
+    if (!inHost || (quiet ? reading.current === page : changing.current)) return;
+    if (quiet) reading.current = page;
     else {
       changing.current = true;
       setBusy(true);
@@ -262,9 +266,12 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
     }
     queue.current = queue.current.then(async () => {
       try {
+        if (quiet && (!mounted.current || page !== pageVersion.current)) return;
         const next = await invoke<GridState>('desktop_grid_settings', { request });
-        if (!mounted.current) return;
-        setState(previous => ({ ...next, AutomaticBackups: next.AutomaticBackups ?? previous?.AutomaticBackups ?? null }));
+        if (!mounted.current || page !== pageVersion.current) return;
+        setState(previous => ({ ...next,
+          Snapshot: next.AutomaticBackups === null ? previous?.Snapshot ?? null : next.Snapshot,
+          AutomaticBackups: next.AutomaticBackups ?? previous?.AutomaticBackups ?? null }));
         setReadError('');
         if (next.Focus) {
           const { Key, Box, Tab } = next.Focus;
@@ -302,12 +309,12 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
         }
       } catch (reason) {
         if (mounted.current) {
-          if (quiet) setReadError(String(reason));
-          else setError(String(reason));
+          if (!quiet) setError(String(reason));
+          else if (page === pageVersion.current) setReadError(String(reason));
         }
       } finally {
         if (quiet) {
-          if (reading.current === tab) reading.current = null;
+          if (reading.current === page) reading.current = null;
         }
         else {
           changing.current = false;
@@ -319,7 +326,9 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
   }
 
   useEffect(() => {
+    pageVersion.current++;
     mounted.current = true;
+    setReadError('');
     setPending(null);
     setRepair(undefined);
     setPicker(undefined);
@@ -329,9 +338,9 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
     const read = () => { void run({ Action: 'read', Value: tab }, true); };
     read();
     window.addEventListener('focus', read);
-    const interval = window.setInterval(() => {
-      if (tab === 'grid-general' && document.visibilityState === 'visible' && document.hasFocus()) read();
-    }, 1400);
+    const interval = tab === 'grid-general' ? window.setInterval(() => {
+      if (document.visibilityState === 'visible' && document.hasFocus()) read();
+    }, 1400) : undefined;
     return () => {
       mounted.current = false;
       window.removeEventListener('focus', read);
@@ -351,10 +360,11 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
 
   const disabled = !state || busy;
   if (state?.NeedsRecovery) {
-    const source = (title: string, key: string, stamp: string | null, time = stamp) => {
-      if (!stamp) return null;
+    const source = (title: string, key: string, backup: GridBackup | null) => {
+      if (!backup) return null;
+      const { Id: stamp, Time: time } = backup;
       const confirming = repair?.key === key && repair.stamp === stamp;
-      return <SettingsRow key={key + stamp} title={title} description={new Date(time!).toLocaleString()} icon={Folder}>
+      return <SettingsRow key={key + stamp} title={title} description={new Date(time).toLocaleString()} icon={Folder}>
         {confirming ? <>
           <button type="button" disabled={busy} onClick={() => setRepair(undefined)}>取消</button>
           <button type="button" disabled={busy} onClick={() => {
@@ -373,11 +383,11 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
             void run({ Action: 'command', Key: 'layout-reload' });
           }}>重新读取布局</button>
         </SettingsRow>
-        {source('自动备份', 'layout-recover-backup', state.RecoveryBackupTime)}
-        {source('本机快照', 'layout-recover-snapshot', state.RecoverySnapshotTime)}
+        {source('自动备份', 'layout-recover-backup', state.RecoveryBackup)}
+        {source('本机快照', 'layout-recover-snapshot', state.RecoverySnapshot)}
         {!state.RecoveryBlocked && state.AutomaticBackups?.map(item =>
-          source('定时快照 · ' + item.Count + ' 个格子', 'layout-recover-timed', item.Id, item.Time))}
-        {!state.RecoveryBlocked && !state.RecoveryBackupTime && !state.RecoverySnapshotTime && !state.AutomaticBackups?.length &&
+          source('定时快照 · ' + item.Count + ' 个格子', 'layout-recover-timed', item))}
+        {!state.RecoveryBlocked && !state.RecoveryBackup && !state.RecoverySnapshot && !state.AutomaticBackups?.length &&
           <p className="notice" role="status">没有通过校验的备份。请保留原文件，修复布局后重新读取。</p>}
       </SettingsGroup>
       {error && <p className="notice error" role="alert">{error}</p>}
@@ -506,7 +516,7 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
         return <>{button('选择 es.exe', 'everything-pick', disabled || !!state?.Isolated)}
           <button type="button" disabled={disabled || !state?.EverythingCli} onClick={() => setting('everything-clear', null)}>清除</button></>;
       case 'Settings.DataBackup.Snapshots.Title': {
-        const stamp = state?.SnapshotTime ?? null;
+        const stamp = state?.Snapshot?.Id ?? null;
         const apply = (action: 'save' | 'restore') => {
           setPending(null);
           void run({ Action: 'command', Key: `snapshot-${action}`, Value: stamp });
@@ -517,8 +527,8 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
             {snapshotAction === 'restore' ? '确认恢复布局' : '确认替换快照'}
           </button>
         </> : <>
-          <button type="button" disabled={disabled} onClick={() => stamp ? setPending({ action: 'save', stamp }) : apply('save')}>保存快照</button>
-          <button type="button" disabled={disabled || !stamp} onClick={() => stamp && setPending({ action: 'restore', stamp })}>恢复快照</button>
+          <button type="button" disabled={disabled || (!!state?.Snapshot && !stamp)} onClick={() => stamp ? setPending({ action: 'save', stamp }) : apply('save')}>保存快照</button>
+          <button type="button" disabled={disabled || !stamp || state?.Snapshot?.Invalid} onClick={() => stamp && setPending({ action: 'restore', stamp })}>恢复快照</button>
           {button('撤销上次布局', 'undo', disabled || !state?.CanUndo)}
         </>;
       }
@@ -548,7 +558,8 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
       const description = item.Key === 'Settings.DataBackup.Snapshots.Title'
         ? snapshotAction === 'restore' ? '将恢复格子、位置、外观和文件引用。原文件、自动整理和搜索来源保持不变。'
           : snapshotAction === 'save' ? '仅保留一份本机快照。确认后会替换旧快照。'
-          : `${state?.SnapshotTime ? '保存于 ' + new Date(state.SnapshotTime).toLocaleString() + '。' : ''}只保存布局、外观和文件引用，不复制原文件。`
+          : state?.Snapshot?.Invalid ? state.Snapshot.Id ? '快照已损坏，确认替换前会保留原件。' : '无法读取快照，请检查文件权限或占用情况。'
+          : `${state?.Snapshot ? '保存于 ' + new Date(state.Snapshot.Time).toLocaleString() + '。' : ''}只保存布局、外观和文件引用，不复制原文件。`
         : item.Key === 'Settings.Search.Everything.Title' && state?.EverythingCli
         ? state.EverythingCli : item.Description;
       return [<SettingsRow key={key} title={item.Title}
@@ -589,18 +600,21 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
       <SettingsGroup title="运行状态" id="grid-status">
         <SettingsRow title={!state ? '桌面格子' : state.Active ? '桌面格子已启用' : '桌面格子已暂停'} icon={Grid2X2}
           description={state ? (!state.CanEnable ? '当前安装包缺少格子运行文件，仍可编辑设置。' :
-            state.Status === '桌面格子已启用' ? '格外项目使用 Windows 的右键菜单和排列方式。暂停后保留格子布局。' : state.Status) :
+            state.Status === '桌面格子已启用' || state.Status === 'Windows 桌面图标正在显示'
+              ? '重启或保留数据重装后沿用上次开关。暂停会保留格子布局。' : state.Status) :
             inHost ? '正在连接桌面格子。' : '在 SoulDesk 中运行后可启用格子。'}>
-          <button type="button" className="primary" disabled={disabled || (!state?.CanEnable && !state?.Active)}
+          <button type="button" className="primary" disabled={disabled || state?.Phase === 'detaching' || (!state?.CanEnable && !state?.Active)}
             onClick={() => void run({ Action: 'enabled', Value: String(!state?.Active) })}>{state?.Active ? '暂停格子' : '启用格子'}</button>
         </SettingsRow>
         {running && row('快速显隐', visibility(), state?.QuickHidden
-          ? '格子暂时隐藏，格外图标仍可使用。'
+          ? '临时隐藏不改变开关，下次启动会重新显示。'
           : options?.VisibilityShortcut && state?.VisibilityHotkey ? `快捷键 ${options.VisibilityShortcut}` : '在「胶囊与布局」中可设置快捷键。', EyeOff)}
         {row('Windows 桌面图标', <button type="button" disabled={!inHost || busy} onClick={async () => {
           try { await invoke('window_action', { action: 'desktop-grid-restore' }); }
           catch (reason) { setError(String(reason)); }
-        }}>恢复 Windows 桌面图标</button>, '暂停格子，重新显示已加入格子的桌面项目。')}
+        }}>恢复 Windows 桌面图标</button>, state?.ResumeEnabled && !state.Active
+          ? '下次启动仍会尝试启用格子。恢复 Windows 桌面图标可取消自动恢复。'
+          : '暂停格子并记住关闭状态，重新显示已加入格子的桌面项目。')}
       </SettingsGroup>
       <section id="grid-boxes" className="grid-collection" tabIndex={-1}>
         <div className="grid-bar">

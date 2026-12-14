@@ -221,9 +221,11 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
           ],
         };
         const { Action, Key, Value } = args.request;
+        if (f.gridGate) await f.gridGate(args.request);
         if (Action === 'read' && f.gridReadFails) throw Error('格子控制器暂时不可用');
         if (Action === 'enabled') {
           grid.Active = Value === 'true';
+          grid.ResumeEnabled = grid.Active;
           grid.Phase = grid.Active ? 'attached' : 'paused';
         }
         if (Action === 'command' && Key === 'toggle-visibility') grid.QuickHidden = !grid.QuickHidden;
@@ -242,8 +244,8 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
         if (Action === 'read' && Key) return structuredClone({ ...grid, Choices: f.choices ?? [] });
         if (args.request.Selection && f.fail) throw Error('项目或归类规则已变化，请重新选择。');
         if (Action === 'box' && Key === 'opacity') grid.Boxes.find(box => box.Id === args.request.Box).OpacityOverride = Value == null ? null : Number(Value);
-        if (Key === 'snapshot-save') grid.SnapshotTime = '2026-12-12T12:20:00.000Z';
-        if (Key === 'layout-recover-snapshot' && Value === grid.RecoverySnapshotTime) {
+        if (Key === 'snapshot-save') grid.Snapshot = { Id: 'snapshot-1', Time: '2026-12-12T12:20:00.000Z' };
+        if (Key === 'layout-recover-snapshot' && Value === grid.RecoverySnapshot?.Id) {
           if (f.fail) throw Error('备份已变化');
           grid.NeedsRecovery = false;
         }
@@ -357,6 +359,7 @@ test('桌面格子使用独立设置分类，暂停时可保存并从同一入�
     const menu = [...document.querySelectorAll('.settings-nav-group')].find(group => group.firstElementChild.textContent === '桌面格子');
     assert.equal(menu.querySelectorAll('button').length, 6);
     assert.ok(document.querySelector('#grid-status'));
+    assert.match(document.querySelector('#grid-status').textContent, /保留数据重装后沿用上次开关/);
     f.gridReadFails = true;
     await act(async () => window.dispatchEvent(new Event('focus')));
     assert.match(document.querySelector('.desktop-grid-settings [role="alert"]').textContent, /暂时不可用/);
@@ -367,9 +370,14 @@ test('桌面格子使用独立设置分类，暂停时可保存并从同一入�
     assert.ok(textButton(document, '暂停格子'));
     await click(textButton(document, '临时隐藏格子'));
     assert.ok(f.grid.QuickHidden && f.grid.Active);
+    assert.match(document.querySelector('#grid-status').textContent, /临时隐藏不改变开关/);
     await click(textButton(document, '重新显示格子'));
     assert.ok(!f.grid.QuickHidden && f.grid.Active);
     await click(textButton(document, '暂停格子'));
+    f.grid.ResumeEnabled = true;
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    assert.match(document.querySelector('#grid-status').textContent, /可取消自动恢复/);
+    f.grid.ResumeEnabled = false;
     await click(textButton(menu, '文件与堆栈'));
     const extensions = button('显示文件后缀名');
     assert.equal(extensions.checked, false);
@@ -383,6 +391,30 @@ test('桌面格子使用独立设置分类，暂停时可保存并从同一入�
     await click(textButton(document, '桌面与侧栏'));
     assert.equal(document.querySelector('#grid-status'), null);
     assert.equal(textButton(document, '恢复 Windows 桌面图标'), undefined);
+  } finally { await f.close(); }
+});
+
+test('格子设置保存中切换分类仍读取新页面，过期回复不再打开旧选择器', async () => {
+  const f = await fixture({ query: '?tab=grid-general' });
+  const requests = () => f.calls.filter(([name]) => name === 'desktop_grid_settings').map(([, args]) => args.request);
+  let finish;
+  try {
+    f.gridGate = request => request.Action === 'enabled' ? new Promise(resolve => { finish = resolve; }) : undefined;
+    await click(textButton(document, '启用格子'));
+    assert.ok(finish);
+    await click(textButton(document, '搜索与维护'));
+    f.grid.Snapshot = { Id: 'fresh', Time: '2026-12-12T12:20:00.000Z' };
+    await act(async () => finish());
+    assert.deepEqual(requests().at(-1), { Action: 'read', Value: 'grid-extras' });
+    assert.equal(textButton(document, '恢复快照').disabled, false);
+    await click(textButton(document, '桌面整理'));
+    f.gridGate = request => request.Key === 'organize' ? new Promise(resolve => { finish = resolve; }) : undefined;
+    f.choices = [{ Path: 'C:\\桌面\\旧记录.txt', Name: '旧记录.txt', Tab: 'old' }];
+    await click(textButton(document, '预览归类'));
+    await click(textButton(document, '搜索与维护'));
+    await act(async () => finish());
+    await click(textButton(document, '桌面整理'));
+    assert.equal(textButton(document, '应用归类'), undefined);
   } finally { await f.close(); }
 });
 
@@ -566,13 +598,17 @@ test('格子主设置支持独立不透明度、恢复跟随和确认快照，�
     await press('取消');
     await press('恢复快照');
     assert.ok(textButton(document, '确认恢复布局'));
-    f.grid.SnapshotTime = '2026-12-12T12:21:00.000Z';
+    f.grid.Snapshot.Id = 'snapshot-2';
     await refresh();
     assert.equal(textButton(document, '确认恢复布局'), undefined);
     assert.equal(requests().length, 3);
     await press('恢复快照');
     await press('确认恢复布局');
-    assert.deepEqual(requests().at(-1), { Action: 'command', Key: 'snapshot-restore', Value: f.grid.SnapshotTime });
+    assert.deepEqual(requests().at(-1), { Action: 'command', Key: 'snapshot-restore', Value: f.grid.Snapshot.Id });
+    f.grid.Snapshot.Invalid = true;
+    await refresh();
+    assert.ok(textButton(document, '恢复快照').disabled);
+    assert.match(document.body.textContent, /快照已损坏/);
   } finally { await f.close(); }
 });
 
@@ -591,7 +627,7 @@ test('受损布局只提供已验证来源，恢复需要再次确认，失败�
     assert.match(document.body.textContent, /请解除文件占用/);
     assert.doesNotMatch(document.body.textContent, /没有通过校验的备份/);
     f.grid.RecoveryBlocked = null;
-    f.grid.RecoverySnapshotTime = '2026-12-12T05:12:52Z';
+    f.grid.RecoverySnapshot = { Id: 'recovery-snapshot', Time: '2026-12-12T05:12:52Z' };
     await refresh();
     assert.equal(textButton(document, '使用自动备份'), undefined);
     await press('使用本机快照');
@@ -606,7 +642,7 @@ test('受损布局只提供已验证来源，恢复需要再次确认，失败�
     await press('使用本机快照');
     await press('确认恢复布局');
     assert.deepEqual(writes().at(-1)[1].request, {
-      Action: 'command', Key: 'layout-recover-snapshot', Value: f.grid.RecoverySnapshotTime,
+      Action: 'command', Key: 'layout-recover-snapshot', Value: f.grid.RecoverySnapshot.Id,
     });
     assert.ok(textButton(document, '启用格子'));
     assert.equal(f.grid.Active, false);
