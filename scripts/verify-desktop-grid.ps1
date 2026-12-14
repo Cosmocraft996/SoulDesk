@@ -1,4 +1,4 @@
-﻿param([string]$Renderer)
+﻿param([string]$Renderer, [switch]$NativeFolder)
 
 # 只在新建样本目录及隐藏的 Win32 桌面运行，不接管当前 Explorer。
 $ErrorActionPreference = 'Stop'
@@ -17,6 +17,10 @@ $sources += (Get-Item -LiteralPath "$root\scripts\desktop-grid-test.cs", "$root\
 if ($LASTEXITCODE) { throw '格子验收程序编译失败。' }
 & $probe --model "$output/model"
 if ($LASTEXITCODE) { throw '格子布局、外观或文件引用检查失败。' }
+if ($NativeFolder) {
+    & $probe --native-folder $output
+    if ($LASTEXITCODE) { throw 'Windows 文件视图、筛选或系统菜单检查失败。' }
+}
 if ($Renderer) {
     $exe = (Resolve-Path -LiteralPath $Renderer).Path
     if ([IO.Path]::GetFileName($exe) -ne 'SoulDeskGridWinUI.exe') { throw '请提供完整包的格子程序路径。' }

@@ -11,6 +11,7 @@ namespace SoulDesk.DesktopGrid
         public WindowIdentity Owner, Desktop;
         public WindowIdentity Renderer;
         public string RendererSession, RendererImage;
+        public bool SystemView;
     }
 
     internal sealed class Recovery
@@ -97,7 +98,7 @@ namespace SoulDesk.DesktopGrid
                 armed = true;
                 if (Requested(lease))
                     return;
-                Native.Visible(lease.Desktop, false, () => ShellDesktop.Matches(lease.Desktop));
+                bool filtered = false;
                 Signal("ready", token);
                 var lastResponse = Stopwatch.StartNew();
                 var lastFrame = Stopwatch.StartNew();
@@ -106,8 +107,18 @@ namespace SoulDesk.DesktopGrid
                 {
                     if (!lease.Owner.Same(WindowIdentity.Read(lease.Owner.Hwnd)))
                         break;
-                    if (Native.IsWindowVisible(lease.Desktop.Hwnd))
+                    // 只有当前引擎提供了已就绪的系统文件视图，才暂时让出原列表。
+                    // 用户自行关闭了「显示桌面图标」时，不替用户把它重新打开。
+                    bool requested = DesktopFolderView.Active(lease);
+                    if (Native.IsWindowVisible(lease.Desktop.Hwnd) == filtered)
                         break;
+                    if (requested != filtered)
+                    {
+                        if (requested) Signal("filtered", token);
+                        Native.Visible(lease.Desktop, !requested, () => ShellDesktop.Matches(lease.Desktop));
+                        filtered = requested;
+                        if (!filtered) Signal("filtered", "");
+                    }
                     if (lease.Renderer != null)
                     {
                         using (var process = lease.Renderer.OpenProcess())
@@ -177,9 +188,15 @@ namespace SoulDesk.DesktopGrid
                     References.IsLocalPath(lease.RendererImage));
         }
 
-        internal static void Restore(GridLease lease)
+        internal bool MustRestore(GridLease lease)
         {
-            if (Valid(lease) && ShellDesktop.Matches(lease.Desktop))
+            // 0.5.25 及更早的交接一律需要恢复。新会话只负责自己实际隐藏过的列表。
+            return lease != null && (!lease.SystemView || Signaled("filtered", lease.Token));
+        }
+
+        internal void Restore(GridLease lease)
+        {
+            if (MustRestore(lease) && Valid(lease) && ShellDesktop.Matches(lease.Desktop))
                 Native.Visible(lease.Desktop, true, () => ShellDesktop.Matches(lease.Desktop));
         }
 

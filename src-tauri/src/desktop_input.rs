@@ -131,17 +131,12 @@ fn desktop_hit(click: Click) -> DesktopHit {
         {
             return DesktopHit::Other;
         }
-        if process(window) != shell {
-            return if GetPropW(
-                window,
-                windows_sys::w!("SoulDesk.DesktopGrid.ProjectedIcon"),
-            )
-            .is_null()
-            {
-                DesktopHit::Other
-            } else {
-                DesktopHit::Icon
-            };
+        // 格子正在筛选桌面时，Windows 文件视图由格子进程承载。沿用系统列表的逐项命中判断。
+        if process(window) != shell
+            && (class(window) != "SysListView32"
+                || GetPropW(window, windows_sys::w!("SoulDesk.DesktopGrid.ShellView")).is_null())
+        {
+            return DesktopHit::Other;
         }
         match class(window).as_str() {
             "Progman" | "WorkerW" | "SHELLDLL_DefView" => DesktopHit::Blank,

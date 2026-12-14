@@ -589,7 +589,7 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
       <SettingsGroup title="运行状态" id="grid-status">
         <SettingsRow title={!state ? '桌面格子' : state.Active ? '桌面格子已启用' : '桌面格子已暂停'} icon={Grid2X2}
           description={state ? (!state.CanEnable ? '当前安装包缺少格子运行文件，仍可编辑设置。' :
-            state.Status === '桌面格子已启用' ? '暂停后恢复 Windows 桌面图标，保留格子布局。' : state.Status) :
+            state.Status === '桌面格子已启用' ? '格外项目使用 Windows 的右键菜单和排列方式。暂停后保留格子布局。' : state.Status) :
             inHost ? '正在连接桌面格子。' : '在 SoulDesk 中运行后可启用格子。'}>
           <button type="button" className="primary" disabled={disabled || (!state?.CanEnable && !state?.Active)}
             onClick={() => void run({ Action: 'enabled', Value: String(!state?.Active) })}>{state?.Active ? '暂停格子' : '启用格子'}</button>
@@ -600,7 +600,7 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
         {row('Windows 桌面图标', <button type="button" disabled={!inHost || busy} onClick={async () => {
           try { await invoke('window_action', { action: 'desktop-grid-restore' }); }
           catch (reason) { setError(String(reason)); }
-        }}>恢复 Windows 桌面图标</button>, '结束格子接管，将原生图标交还给资源管理器。')}
+        }}>恢复 Windows 桌面图标</button>, '暂停格子，重新显示已加入格子的桌面项目。')}
       </SettingsGroup>
       <section id="grid-boxes" className="grid-collection" tabIndex={-1}>
         <div className="grid-bar">

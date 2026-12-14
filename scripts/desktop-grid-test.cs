@@ -31,17 +31,24 @@ internal static partial class GridAcceptance
             {
                 VerifyModel(Path.GetFullPath(args[1]));
                 VerifyRendererModel(Path.Combine(Path.GetFullPath(args[1]), "renderer"));
-                VerifyDesktopLabel();
                 VerifyShellIdentity(Path.Combine(Path.GetFullPath(args[1]), "shell-identity"));
                 VerifyOrganization(Path.Combine(Path.GetFullPath(args[1]), "organization"));
                 VerifyHostedActions(Path.Combine(Path.GetFullPath(args[1]), "hosted"));
-                Console.WriteLine("PASS grid model, hosted actions, categories, shortcuts, reference order, icon mask, shell refresh, timed backup, undo, placement, search, renderer ownership");
+                Console.WriteLine("PASS grid model, hosted actions, categories, shortcuts, reference order, native desktop ownership, file exclusions, timed backup, undo, placement, search, renderer ownership");
+                return 0;
+            }
+            if (args.Length == 2 && args[0] == "--native-folder")
+            {
+                Native.DpiAware();
+                Application.EnableVisualStyles();
+                VerifyNativeFolder(Path.Combine(Path.GetFullPath(args[1]), "shell-" + Guid.NewGuid().ToString("N")));
+                Console.WriteLine("PASS Windows folder view, file menus, auto arrange, shell filtering and refresh");
                 return 0;
             }
             if (args.Length == 2 && args[0] == "--surface")
             {
                 LaunchPrivateDesktop(Path.GetFullPath(args[1]));
-                Console.WriteLine("PASS isolated grid surfaces, link drop, collapse, tabs, mapped folder, search, import");
+                Console.WriteLine("PASS isolated native desktop handoff, grid surfaces, link drop, collapse, tabs, mapped folder, search, import");
                 return 0;
             }
             if (args.Length == 3 && args[0] == "--package")
@@ -367,7 +374,7 @@ internal static partial class GridAcceptance
                 PostMessage(main, 0x10, IntPtr.Zero, IntPtr.Zero);
                 Wait(() => !Native.IsWindowVisible(main), 10000, "宿主设置窗口尚未收起");
                 Point position = CenterIcon(baseline[1].NativeBounds);
-                Wait(() => HitPid(position) == productPid, 8000, "安装版未保留未分组图标的鼠标位置");
+                Wait(() => ShellIcon(productPid, shortcut, position) != null, 8000, "安装版未保留未分组图标的鼠标位置");
                 DoubleClickAndCheck(position, "安装版接管后");
                 VerifyRendererGestures(root, productPid, lease.Renderer.Pid, grid,
                     document, CenterIcon(baseline[0].NativeBounds), shortcut, position);
@@ -778,8 +785,8 @@ internal static partial class GridAcceptance
                 EnableGrid(managerHandle);
                 GridLease lease = null;
                 Wait(() => (lease = recovery.Current()) != null && recovery.Signaled("ready", lease.Token) &&
-                    !Native.IsWindowVisible(lease.Desktop.Hwnd), 85000,
-                    "产品未接管桌面图标", () => ManagerContents(managerHandle) + " " + Error(root));
+                    FileViewReady(root, lease), 85000,
+                    "未能确认 Windows 桌面文件视图", () => ManagerContents(managerHandle) + " " + Error(root));
                 if (!advanced) PostMessage(managerHandle, 0x10, IntPtr.Zero, IntPtr.Zero);
                 IntPtr rendererWindow = renderer == null ? IntPtr.Zero :
                     VerifyActiveRenderer(root, renderer, lease, grouping || advanced ? "产品接管测试" : null,
@@ -787,7 +794,7 @@ internal static partial class GridAcceptance
                 long startupMs = startup.ElapsedMilliseconds;
 
                 Point position = CenterIcon(baseline[1].NativeBounds);
-                Wait(() => HitPid(position) == product.Id, 7000, "未分组图标原坐标没有命中 SoulDesk");
+                Wait(() => ShellIcon(product.Id, shortcut, position) != null, 7000, "未分组图标原坐标没有命中 Windows 文件视图");
                 DoubleClickAndCheck(position, "首次接管");
                 Require(Fingerprint(document, shortcut) == fingerprint, "接管时路径、内容或属性发生变化");
                 Trace("GRID_ACTIVE " + scenario);
@@ -827,7 +834,7 @@ internal static partial class GridAcceptance
                         stage =>
                         {
                             Require(Fingerprint(document, shortcut) == fingerprint, stage + "的样本路径、内容或属性发生变化");
-                            try { VerifyProjectedShortcut(product.Id, shortcut, position, stage, baseline[1].NativeBounds); }
+                            try { VerifyShellShortcut(product.Id, shortcut, position, stage, baseline[1].NativeBounds); }
                             catch (TimeoutException error)
                             {
                                 iconErrors.Add(error.Message);
@@ -867,7 +874,7 @@ internal static partial class GridAcceptance
                 {
                     lease = RestartTestExplorer(root, lease, renderer);
                     explorerPid = lease.Desktop.Pid;
-                    VerifyProjectedShortcut(product.Id, shortcut, position, "Explorer 重连后");
+                    VerifyShellShortcut(product.Id, shortcut, position, "Explorer 重连后");
                     host.Kill();
                 }
                 List<DesktopItem> restored = null;
@@ -948,7 +955,7 @@ internal static partial class GridAcceptance
             }
             current = recovery.Current();
             return current != null && current.Token != previous.Token && current.Desktop.Pid != previous.Desktop.Pid &&
-                shell.View.Pid == current.Desktop.Pid && recovery.Signaled("ready", current.Token);
+                shell.View.Pid == current.Desktop.Pid && recovery.Signaled("ready", current.Token) && FileViewReady(root, current);
         }, 130000, "Explorer 重启后格子未重新连接", () => Error(root));
         if (renderer != null)
         {
@@ -959,52 +966,51 @@ internal static partial class GridAcceptance
         return current;
     }
 
-    private static void VerifyProjectedShortcut(int productPid, string shortcut, Point position, string stage,
+    private static bool FileViewReady(string root, GridLease lease)
+    {
+        if (lease == null || !lease.SystemView || !ShellDesktop.Matches(lease.Desktop)) return false;
+        var layout = GridStore.ReadLayout(Path.Combine(root, "layout.json"));
+        bool needsFilter = DesktopFolderView.Exclusions(layout.Tabs(), ShellDesktop.Folders()).Count != 0;
+        return DesktopFolderView.Active(lease) == needsFilter &&
+            Native.IsWindowVisible(lease.Desktop.Hwnd) == !needsFilter;
+    }
+
+    // 格外应命中 Explorer 或引擎承载的系统列表。自绘窗即使在同一坐标和进程也不能通过。
+    private static AutomationElement ShellIcon(int engine, string path, Point point)
+    {
+        var desktop = ShellDesktop.Find();
+        if (desktop == null) return null;
+        IntPtr window = WindowFromPoint(point);
+        if (window != desktop.View.Hwnd && (HitPid(point) != engine || Native.IsWindowVisible(desktop.View.Hwnd)))
+            return null;
+        var type = new StringBuilder(128);
+        GetClassName(window, type, type.Capacity);
+        if (type.ToString() != "SysListView32") return null;
+        try
+        {
+            var element = AutomationElement.FromPoint(new System.Windows.Point(point.X, point.Y));
+            if (element == null || element.Current.ControlType != ControlType.ListItem) return null;
+            string shown = element.Current.Name;
+            return shown == Path.GetFileName(path) || shown == Path.GetFileNameWithoutExtension(path) ? element : null;
+        }
+        catch (ElementNotAvailableException) { return null; }
+    }
+
+    private static void VerifyShellShortcut(int productPid, string shortcut, Point position, string stage,
         Rectangle? originalBounds = null)
     {
-        Wait(() => HitPid(position) == productPid, 7000, stage + "未分组图标没有留在原坐标",
-            () => ProjectedShortcutLocation(productPid, shortcut, position));
-        var icon = WindowFromPoint(position);
-        string actualLabel = Title(icon, true);
-        Require(actualLabel == Path.GetFileNameWithoutExtension(shortcut) || actualLabel == Path.GetFileName(shortcut),
-            stage + "原坐标命中了其他图标 · " + actualLabel + " · " + position);
+        AutomationElement icon = null;
+        Wait(() => (icon = ShellIcon(productPid, shortcut, position)) != null, 7000,
+            stage + "未分组快捷方式没有命中 Windows 列表");
         if (originalBounds.HasValue)
         {
-            WindowRect window;
-            Require(GetWindowRect(icon, out window), stage + "无法读取未分组图标的位置");
-            var actual = Rectangle.FromLTRB(window.Left, window.Top, window.Right, window.Bottom);
-            Require(actual == originalBounds.Value, stage + "未分组图标的边界发生变化 · " + originalBounds + " → " + actual);
+            var rect = icon.Current.BoundingRectangle;
+            var actual = new Rectangle((int)rect.X, (int)rect.Y, (int)rect.Width, (int)rect.Height);
+            Require(actual.Contains(position) && CenterIcon(actual) == CenterIcon(originalBounds.Value),
+                stage + "快捷方式偏离了系统位置");
         }
         DoubleClickAndCheck(position, stage);
         Trace("GRID_DISPLAY_ICON_PASS " + stage + " " + position);
-    }
-
-    private static string ProjectedShortcutLocation(int productPid, string shortcut, Point position)
-    {
-        var locations = new List<string>();
-        var shell = ShellDesktop.Find();
-        if (shell != null)
-            EnumChildWindows(shell.Parent, (window, _) =>
-            {
-                uint pid;
-                Native.GetWindowThreadProcessId(window, out pid);
-                if (pid == productPid && Native.IsWindowVisible(window))
-                {
-                    string label = Title(window, true);
-                    if (label == Path.GetFileNameWithoutExtension(shortcut) || label == Path.GetFileName(shortcut))
-                    {
-                        WindowRect bounds;
-                        if (GetWindowRect(window, out bounds))
-                            locations.Add(Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom).ToString());
-                    }
-                }
-                return true;
-            }, IntPtr.Zero);
-        var hit = WindowFromPoint(position);
-        var type = new StringBuilder(120);
-        GetClassName(hit, type, type.Capacity);
-        return "原" + position + " PID=" + HitPid(position) + " " + type +
-            "，格子引擎 PID=" + productPid + "，投影位置=" + string.Join(", ", locations);
     }
 
     private static void EnableGrid(IntPtr manager)
@@ -1190,7 +1196,7 @@ internal static partial class GridAcceptance
         var recovery = new Recovery(root);
         GridLease latest = null;
         Wait(() => (latest = recovery.Current()) != null && recovery.Signaled("ready", latest.Token) &&
-            !recovery.Signaled("done", latest.Token) && !Native.IsWindowVisible(latest.Desktop.Hwnd), 75000,
+            !recovery.Signaled("done", latest.Token) && FileViewReady(root, latest), 75000,
             "整理后 Explorer 接管未恢复");
         Require(latest.Owner.Pid == engine && latest.Token == lease.Token && Native.IsWindowVisible(first),
             "普通文件刷新不应重启格子或交还图标");
@@ -1454,7 +1460,7 @@ internal static partial class GridAcceptance
     private static void DragToRenderer(string root, int productPid, IntPtr window, Point origin,
         string path, Point header, int collapsedHeight, bool windowEdge = false)
     {
-        Wait(() => HitPid(origin) == productPid, 5500, "拖放前原坐标没有命中桌面文件");
+        Wait(() => ShellIcon(productPid, path, origin) != null, 5500, "拖放前原坐标没有命中桌面文件");
         SetCursorPos(origin.X, origin.Y);
         Thread.Sleep(180);
         mouse_event(2, 0, 0, 0, UIntPtr.Zero);
@@ -1479,6 +1485,9 @@ internal static partial class GridAcceptance
         finally { mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
         Wait(() => GridStore.ReadLayout(Path.Combine(root, "layout.json")).Boxes[0].Current().Items.Contains(path),
             8500, "系统鼠标拖放未保存原地引用 · " + Path.GetExtension(path));
+        var lease = new Recovery(root).Current();
+        Wait(() => FileViewReady(root, lease) && ShellIcon(productPid, path, origin) == null, 10000,
+            "桌面原生列表和格子仍重复显示同一个项目");
     }
 
     private static void VerifyModel(string root)
@@ -2532,18 +2541,25 @@ internal static partial class GridAcceptance
         ExpectIconRefusal(() => ShellIcons.Bind(new[] { left, left }, bounds, end, known));
         ExpectIconRefusal(() => ShellIcons.Bind(start, bounds, new[] { IconAt(first, 0), IconAt(second, -96) }, known));
         var unknown = IconAt(Path.Combine(root, "其他.txt"), -96);
-        var moved = IconAt(second, 90);
-        var next = new[] { unknown, moved };
-        ExpectIconRefusal(() => ShellIcons.Refresh(next, next, known, result));
-        var changed = new[] { DesktopItem.FromPath(unknown.Id), known[second] }
-            .ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
-        var refreshed = ShellIcons.Refresh(next, next.Reverse().ToArray(), changed, result);
-        Require(refreshed[0].Id == unknown.Id && refreshed[0].NativeBounds == a.NativeBounds &&
-            refreshed[1].NativeBounds.Contains(moved.Center) && refreshed[1].Shared, "热刷新混淆了增删项目或同名图标");
-        ExpectIconRefusal(() => ShellIcons.Refresh(next, new[] { unknown, right }, changed, result));
-        ExpectIconRefusal(() => ShellIcons.Refresh(next, new[] { unknown, unknown }, changed, result));
-        Require(ShellIcons.Refresh(start, end, known, new DesktopItem[0]).All(item => item.NativeBounds.Contains(item.ShellCenter)),
-            "从空桌面新增图标后点击区域不含实际坐标");
+        var ordinary = new GridTab { Items = new List<string> { first, Path.Combine(root, "本机其他文件.txt") } };
+        var search = new GridTab { Search = true };
+        var mapping = new GridTab { Folder = shared };
+        var folders = new[] { user, shared };
+        var excluded = DesktopFolderView.Exclusions(new[] { ordinary, mapping, search }, folders);
+        Require(excluded.SetEquals(new[] { first }) && !excluded.Contains(second), "筛选混淆同名文件或排除了映射目录");
+        Require(DesktopFolderView.Exclusions(new[] { mapping, search }, folders).Count == 0,
+            "未引用桌面项目时仍创建了替代视图");
+        var recovery = new Recovery(root);
+        var lease = new GridLease { Token = GridState.NewId() };
+        Require(recovery.MustRestore(lease), "旧版交接无法恢复");
+        lease.SystemView = true;
+        Require(!recovery.MustRestore(lease), "用户关闭的原始桌面会被错误打开");
+        recovery.Signal("filtered", lease.Token);
+        Require(recovery.MustRestore(lease), "启用筛选后失去恢复保护");
+        recovery.Signal("filtered", GridState.NewId());
+        Require(!recovery.MustRestore(lease), "恢复信号串到另一会话");
+        Require(!ShellIcons.HasPosition(new Point(int.MaxValue, int.MaxValue)) &&
+            ShellIcons.HasPosition(new Point(-1024, -60)), "Shell 临时位置与负坐标显示器没有正确区分");
         ExpectIconRefusal(() => ShellIcons.Bind(new[] { unknown, right }, bounds, new[] { unknown, right }, known));
         var overlap = new DesktopItem { Name = "同名", NativeBounds = Rectangle.Union(a.NativeBounds, b.NativeBounds) };
         ExpectIconRefusal(() => ShellIcons.Bind(start, new[] { a, overlap }, end, known));
@@ -2563,47 +2579,133 @@ internal static partial class GridAcceptance
         throw new Exception("不一致的桌面快照被误接受。");
     }
 
-    private static void VerifyDesktopLabel()
+    [ComImport, Guid("000214e4-0000-0000-c000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellContextMenu
     {
-        using (var source = new Bitmap(24, 24))
+        [PreserveSig] int QueryContextMenu(IntPtr menu, uint index, uint first, uint last, uint flags);
+        void InvokeCommand();
+        [PreserveSig] int GetCommandString(UIntPtr id, uint type, IntPtr reserved,
+            [MarshalAs(UnmanagedType.LPWStr)] StringBuilder text, uint count);
+    }
+    [DllImport("user32.dll")] private static extern IntPtr CreatePopupMenu();
+    [DllImport("user32.dll")] private static extern bool DestroyMenu(IntPtr menu);
+
+    // 获取系统菜单的规范动词，不执行删除等文件操作。
+    private static HashSet<string> ShellVerbs(ShellIcons.IShellView view, uint selection)
+    {
+        var iid = typeof(IShellContextMenu).GUID;
+        IntPtr ptr;
+        view.GetItemObject(selection, ref iid, out ptr);
+        var menu = CreatePopupMenu();
+        var verbs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var context = (IShellContextMenu)Marshal.GetObjectForIUnknown(ptr);
+        try
         {
-            using (var graphics = Graphics.FromImage(source))
+            int count = context.QueryContextMenu(menu, 0, 1, 0x7fff, 0x10);
+            Require(count > 0, "系统右键菜单不可用");
+            for (int i = 0; i < (count & 0xffff); i++)
             {
-                graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                graphics.FillEllipse(Brushes.White, 2, 2, 19, 19);
-            }
-            foreach (int size in new[] { 20, 32, 47, 52 })
-            using (var icon = GridFile.PrepareDesktopIcon(source, size))
-            {
-                Require(icon.GetPixel(0, 0).A == 0 && icon.GetPixel(size / 2, size / 2).A == 255,
-                    "透明蒙版丢失图标或背景");
-                for (int y = 0; y < size; y++)
-                    for (int x = 0; x < size; x++)
-                    {
-                        var pixel = icon.GetPixel(x, y);
-                        Require(pixel.A == 0 || (pixel.A == 255 && pixel.R == pixel.G && pixel.G == pixel.B),
-                            "图标边缘存在可与透明底混色的像素");
-                    }
+                var buffer = new StringBuilder(200);
+                if (context.GetCommandString(new UIntPtr((uint)i), 4, IntPtr.Zero, buffer, 200) == 0 && buffer.Length > 0)
+                    verbs.Add(buffer.ToString());
             }
         }
-        using (var bitmap = new Bitmap(110, 42))
-        using (var graphics = Graphics.FromImage(bitmap))
-        using (var font = GridLook.Font(8.5f))
+        finally
         {
-            graphics.Clear(LooseSurface.TransparentBackground);
-            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            GridFile.DrawDesktopLabel(graphics, "报告 sample.lnk", font, new Rectangle(0, 0, 109, 41));
-            bool drewWhite = false;
-            for (int y = 0; y < bitmap.Height; y++)
-                for (int x = 0; x < bitmap.Width; x++)
+            DestroyMenu(menu);
+            Marshal.ReleaseComObject(context);
+            Marshal.Release(ptr);
+        }
+        return verbs;
+    }
+
+    private static void VerifyNativeFolder(string root)
+    {
+        Directory.CreateDirectory(root);
+        string document = Path.Combine(root, "同名.txt");
+        string shortcut = Path.Combine(root, "同名.lnk");
+        string other = Path.Combine(root, "保留.txt");
+        File.WriteAllText(document, "document");
+        File.WriteAllText(other, "untouched");
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+        dynamic link = shell.CreateShortcut(shortcut);
+        link.TargetPath = document;
+        link.Save();
+        Marshal.ReleaseComObject(link);
+        Marshal.ReleaseComObject(shell);
+        string initial = Fingerprint(document, other, shortcut);
+        Func<string, HashSet<string>> exclude = file => new HashSet<string>(new[] { file }, StringComparer.OrdinalIgnoreCase);
+        using (var surface = new DesktopFolderView())
+        {
+            surface.PrepareFixture(root, exclude(document));
+            Action<int> ready = count => Wait(() =>
+            {
+                Application.DoEvents();
+                if (!surface.Ready()) return false;
+                int actual;
+                surface.Items.ItemCount(2, out actual);
+                return actual == count;
+            }, 7800, "系统文件视图没有按预期显示项目");
+            ready(2);
+            var items = surface.Items;
+            var view = surface.View;
+            var before = ShellIcons.Layout.Capture(items);
+            Require(before.Positions.ContainsKey(shortcut) && before.Positions.ContainsKey(other) &&
+                !before.Positions.ContainsKey(document), "过滤误伤同名快捷方式或保留了已入格文档");
+            items.SetCurrentFolderFlags(1, 0);
+            uint flags;
+            items.GetCurrentFolderFlags(out flags);
+            Require((flags & 1) == 0, "系统手动排列不可用");
+            items.SetCurrentFolderFlags(1, 1);
+            items.GetCurrentFolderFlags(out flags);
+            Require((flags & 1) == 1, "系统自动排列不可用");
+            var delivered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < 2; i++)
+            {
+                items.SelectItem(i, 1 | 4 | 16);
+                var verbs = ShellVerbs(view, 1);
+                Require(verbs.Contains("delete") && verbs.Contains("properties") && verbs.Contains("copy"),
+                    "系统文件菜单缺少删除、属性或复制 · " + string.Join(", ", verbs));
+                // 读取该选择真正提供的拖放数据，不接触系统剪贴板。
+                var iid = typeof(System.Runtime.InteropServices.ComTypes.IDataObject).GUID;
+                IntPtr ptr;
+                view.GetItemObject(1, ref iid, out ptr);
+                var data = Marshal.GetObjectForIUnknown(ptr);
+                try
                 {
-                    Color pixel = bitmap.GetPixel(x, y);
-                    if (pixel.ToArgb() == LooseSurface.TransparentBackground.ToArgb()) continue;
-                    Require(pixel.R == pixel.G && pixel.G == pixel.B, "桌面文件标签与底色混色");
-                    drewWhite |= pixel.ToArgb() == Color.White.ToArgb();
+                    var drop = new DataObject(data);
+                    var paths = drop.GetFileDropList();
+                    Require(paths.Count == 1, "Shell 选择未提供原始文件路径");
+                    delivered.Add(paths[0]);
                 }
-            Require(drewWhite, "未绘制桌面文件标签");
+                finally { Marshal.ReleaseComObject(data); Marshal.Release(ptr); }
+            }
+            Require(delivered.SetEquals(new[] { shortcut, other }), "Shell 拖放把快捷方式改成了目标文件");
+            surface.ChangeFilter(exclude(shortcut));
+            ready(2);
+            var changed = ShellIcons.Layout.Capture(items);
+            Require(surface.View == view && changed.Positions.ContainsKey(document) && !changed.Positions.ContainsKey(shortcut),
+                "切换成员重建了视图或快捷方式被解析为目标文件");
+            items.SetCurrentFolderFlags(5, 0);
+            var movable = ShellIcons.Layout.Capture(items);
+            movable.Positions[document] = new Point(420, 220);
+            movable.Apply(items);
+            Wait(() =>
+            {
+                Application.DoEvents();
+                return ShellIcons.Layout.Capture(items).Positions[document] == movable.Positions[document];
+            }, 3000, "手动排列未保留指定位置");
+            view.Refresh();
+            string added = Path.Combine(root, "刷新后新增.txt");
+            File.WriteAllText(added, "new");
+            ready(3);
+            var refreshed = ShellIcons.Layout.Capture(items);
+            Require(!refreshed.Positions.ContainsKey(shortcut) && refreshed.Positions.ContainsKey(added), "系统刷新后丢失过滤或未显示新增文件");
+            surface.ChangeFilter(new HashSet<string>());
+            ready(4);
+            Require(ShellIcons.Layout.Capture(items).Positions.ContainsKey(shortcut), "释放后未恢复原始快捷方式");
         }
+        Require(initial == Fingerprint(document, other, shortcut), "系统筛选改变了原始文件或属性");
     }
 
     private static void VerifyWinUISurface(string root, string renderer)
@@ -2847,6 +2949,47 @@ internal static partial class GridAcceptance
         Wait(() => { Application.DoEvents(); return !Native.IsWindowVisible(window); }, 6500, "设置窗口关闭后仍可见");
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetProp(IntPtr window, string name);
+
+    // 用隐藏桌面中的自有窗口模拟原列表，验证就绪、退出与命中标记。绝不对真实 Explorer 发消息。
+    private static void VerifyNativeHandoff(string root)
+    {
+        Directory.CreateDirectory(root);
+        string grouped = Path.Combine(root, "格内.txt"), outside = Path.Combine(root, "格外.txt");
+        File.WriteAllText(grouped, "inside");
+        File.WriteAllText(outside, "outside");
+        using (var parent = new Form { FormBorderStyle = FormBorderStyle.None, Size = new Size(880, 600) })
+        using (var original = new ListView { Dock = DockStyle.Fill })
+        using (var surface = new DesktopFolderView())
+        {
+            parent.Controls.Add(original);
+            parent.Show();
+            var lease = new GridLease { Owner = WindowIdentity.Read(parent.Handle), Desktop = WindowIdentity.Read(original.Handle) };
+            surface.PrepareFixture(root, new HashSet<string> { grouped }, parent.Handle);
+            Require(!DesktopFolderView.Active(lease) && original.Visible, "筛选未就绪就请求隐藏系统列表");
+            Wait(() =>
+            {
+                Application.DoEvents();
+                return surface.Ready() && ShellIcons.Layout.Capture(surface.Items).Positions.ContainsKey(outside);
+            }, 7500, "隔离系统列表未就绪");
+            surface.Present(parent.Handle);
+            Application.DoEvents();
+            Require(DesktopFolderView.Active(lease), "未识别同一桌面窗口下的系统筛选视图");
+            IntPtr shell;
+            surface.View.GetWindow(out shell);
+            var list = Native.FindWindowEx(shell, IntPtr.Zero, "SysListView32", null);
+            Require(list != IntPtr.Zero && Native.IsWindowVisible(list) &&
+                GetProp(list, "SoulDesk.DesktopGrid.ShellView") != IntPtr.Zero, "系统文件列表未显示或缺少命中标记");
+            Require(!ShellIcons.Layout.Capture(surface.Items).Positions.ContainsKey(grouped), "已入格文件未被排除");
+            surface.Hide();
+            Require(!DesktopFolderView.Active(lease), "筛选视图消失后原桌面仍会被隐藏");
+            surface.Present(parent.Handle);
+            DesktopFolderView.Withdraw(parent.Handle);
+            Require(!DesktopFolderView.Active(lease) && original.Visible, "移出最后一项后仍占用原列表");
+        }
+    }
+
     private static void VerifySurfaces(string root)
     {
         Native.DpiAware();
@@ -2963,19 +3106,7 @@ internal static partial class GridAcceptance
             Require(new Recovery(root).Current() == null, "隔离预览发起了 Explorer 交接");
             var manager = Application.OpenForms.OfType<GridManager>().Single();
             VerifyManagerSettings(app, manager, root);
-            using (var loose = new LooseSurface(app))
-            {
-                var item = DesktopItem.FromPath(document);
-                item.ProjectedBounds = new Rectangle(5, 5, 90, 76);
-                loose.SetItems(Point.Empty, new List<DesktopItem> { item });
-                var icon = loose.Controls.OfType<GridFile>().Single();
-                loose.SetItems(Point.Empty, new List<DesktopItem> { item });
-                Require(loose.Controls.OfType<GridFile>().Single() == icon, "无关布局更新重建了图标");
-                var added = DesktopItem.FromPath(dropFile);
-                added.ProjectedBounds = new Rectangle(105, 5, 90, 76);
-                loose.SetItems(Point.Empty, new List<DesktopItem> { added, item });
-                Require(loose.Controls.Count == 2 && loose.Controls.Contains(icon), "增加图标时重建了已有图标");
-            }
+            VerifyNativeHandoff(Path.Combine(root, "native-handoff"));
             Require(PostMessage(manager.Handle, 0x10, IntPtr.Zero, IntPtr.Zero), "无法发送测试关闭消息");
             Wait(() =>
             {

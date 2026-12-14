@@ -158,7 +158,7 @@ internal static partial class GridAcceptance
                 VerifyActiveRenderer(root, renderer, lease);
                 PostMessage(main, 0x10, IntPtr.Zero, IntPtr.Zero);
                 Wait(() => !Native.IsWindowVisible(main), 10000, "宿主设置窗口尚未收起");
-                try { VerifyProjectedShortcut(productPid, shortcut, position, "安装版设置启用后", originalBounds); }
+                try { VerifyShellShortcut(productPid, shortcut, position, "安装版设置启用后", originalBounds); }
                 catch (TimeoutException)
                 {
                     Trace("GRID_INSTALLED_SETTINGS_DETAIL " + Error(root));
@@ -179,14 +179,14 @@ internal static partial class GridAcceptance
                 var grid = VerifyActiveRenderer(root, renderer, lease);
                 PostMessage(main, 0x10, IntPtr.Zero, IntPtr.Zero);
                 Wait(() => !Native.IsWindowVisible(main), 10000, "托盘打开的主设置窗口尚未收起");
-                VerifyProjectedShortcut(productPid, shortcut, position, "安装版托盘启用后", originalBounds);
+                VerifyShellShortcut(productPid, shortcut, position, "安装版托盘启用后", originalBounds);
                 Trace("GRID_INSTALLED_TRAY_OPEN_PASS");
                 int originalExplorerPid = lease.Desktop.Pid;
                 int finalExplorerPid = 0;
                 VerifyRendererDisplayLayout(root, lease, grid, renderer, driver, true,
                     stage =>
                     {
-                        VerifyProjectedShortcut(productPid, shortcut, position, stage, originalBounds);
+                        VerifyShellShortcut(productPid, shortcut, position, stage, originalBounds);
                         Require(Fingerprint(document, shortcut) == fingerprint, stage + "样本文件的路径、内容或属性发生变化");
                     },
                     dual =>
@@ -237,8 +237,7 @@ internal static partial class GridAcceptance
         ClickGridSetting(settings, "启用格子");
         Wait(() => (lease = recovery.Current()) != null && lease.Owner != null &&
             (previous == null || lease.Token != previous.Token) && recovery.Signaled("ready", lease.Token) &&
-            ShellDesktop.Matches(lease.Desktop) && !Native.IsWindowVisible(lease.Desktop.Hwnd), 85000,
-            "安装版未完成桌面图标接管", () => Error(root));
+            FileViewReady(root, lease), 85000, "安装版未完成桌面文件视图核对", () => Error(root));
         using (var engine = lease.Owner.OpenProcess())
             Require(engine != null && engine.ProcessName.Length == 64 &&
                 References.Equal(Path.GetDirectoryName(engine.MainModule.FileName), Path.Combine(root, "bin")) &&
@@ -337,7 +336,7 @@ internal static partial class GridAcceptance
             next = recovery.Current();
             return next != null && next.Token != previous.Token && next.RendererSession != previous.RendererSession &&
                 (!requirePreviousDone || recovery.Signaled("done", previous.Token)) && recovery.Signaled("ready", next.Token) &&
-                !Native.IsWindowVisible(next.Desktop.Hwnd);
+                FileViewReady(root, next);
         }, 85000, "显示器变更后未完成桌面图标的重新接管", () => Error(root));
         Trace("GRID_DISPLAY_HANDOFF " + next.RendererSession);
         return next;

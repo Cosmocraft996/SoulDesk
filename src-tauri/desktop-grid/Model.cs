@@ -805,7 +805,6 @@ namespace SoulDesk.DesktopGrid
         internal string Name;
         internal Rectangle NativeBounds;
         internal Point ShellCenter;
-        internal Rectangle ProjectedBounds;
         internal bool Shared;
 
         internal static DesktopItem FromPath(string path)

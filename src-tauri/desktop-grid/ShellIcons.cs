@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 
 namespace SoulDesk.DesktopGrid
 {
-    // 只声明此次使用的 Shell 查询。占位成员保留 Windows SDK 中的接口顺序。
+    // 占位成员保留 Windows SDK 中的接口顺序。所有位置均为当前文件视图的客户区坐标。
     internal static class ShellIcons
     {
         [ComImport, Guid("85CB6900-4D95-11CF-960C-0080C7F4EE85"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
@@ -32,9 +32,34 @@ namespace SoulDesk.DesktopGrid
             void QueryActiveShellView(out IShellView view);
         }
         [ComImport, Guid("000214E3-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        private interface IShellView { void GetWindow(out IntPtr window); }
+        internal interface IShellView
+        {
+            void GetWindow(out IntPtr window);
+            void ContextSensitiveHelp();
+            [PreserveSig] int TranslateAccelerator(ref KeyMessage message);
+            void EnableModeless(); void UIActivate(); void Refresh(); void CreateViewWindow(); void DestroyViewWindow();
+            void GetCurrentInfo(); void AddPropertySheetPages(); void SaveViewState(); void SelectItem();
+            void GetItemObject(uint selection, ref Guid iid, out IntPtr instance);
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct KeyMessage
+        {
+            internal IntPtr Window;
+            internal uint Id;
+            internal IntPtr WParam, LParam;
+            internal uint Time;
+            internal Point Point;
+            internal uint Private;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct SortColumn
+        {
+            internal Guid Format;
+            internal uint Property;
+            internal int Direction;
+        }
         [ComImport, Guid("1AF3A467-214F-4298-908E-06B03E0B39F9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        private interface IFolderView2
+        internal interface IFolderView2
         {
             void GetCurrentViewMode(); void SetCurrentViewMode();
             void GetFolder(ref Guid iid, out IntPtr folder);
@@ -42,22 +67,31 @@ namespace SoulDesk.DesktopGrid
             void ItemCount(uint flags, out int count);
             void Items(); void GetSelectionMarkedItem(); void GetFocusedItem();
             void GetItemPosition(IntPtr child, out Point position);
-            void GetSpacing(); void GetDefaultSpacing(); void GetAutoArrange(); void SelectItem(); void SelectAndPositionItems();
+            void GetSpacing(out Point spacing); void GetDefaultSpacing(); void GetAutoArrange();
+            void SelectItem(int index, uint flags);
+            void SelectAndPositionItems(uint count,
+                [In, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] IntPtr[] items,
+                [In, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] Point[] positions, uint flags);
             void SetGroupBy(); void GetGroupBy(); void SetViewProperty(); void GetViewProperty();
             void SetTileViewProperties(); void SetExtendedTileViewProperties(); void SetText();
-            void SetCurrentFolderFlags(); void GetCurrentFolderFlags(); void GetSortColumnCount();
-            void SetSortColumns(); void GetSortColumns(); void GetItem(); void GetVisibleItem(); void GetSelectedItem();
-            void GetSelection(); void GetSelectionState(); void InvokeVerbOnSelection(); void SetViewModeAndIconSize();
+            void SetCurrentFolderFlags(uint mask, uint flags); void GetCurrentFolderFlags(out uint flags);
+            void GetSortColumnCount(out int count);
+            void SetSortColumns([In, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 1)] SortColumn[] columns, int count);
+            void GetSortColumns([Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 1)] SortColumn[] columns, int count);
+            void GetItem(int index, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IShellItem item);
+            void GetVisibleItem(); void GetSelectedItem();
+            void GetSelection(); void GetSelectionState(); void InvokeVerbOnSelection();
+            void SetViewModeAndIconSize(uint mode, int pixels);
             void GetViewModeAndIconSize(out uint mode, out int pixels);
         }
         [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        private interface IShellItem
+        internal interface IShellItem
         {
             void BindToHandler(); void GetParent();
             void GetDisplayName(uint form, [MarshalAs(UnmanagedType.LPWStr)] out string name);
         }
         [DllImport("shell32.dll", PreserveSig = false)]
-        private static extern void SHCreateItemWithParent(IntPtr absolute, IntPtr folder, IntPtr child,
+        internal static extern void SHCreateItemWithParent(IntPtr absolute, IntPtr folder, IntPtr child,
             ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IShellItem item);
         [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr window);
         [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window, ref Point point);
@@ -68,12 +102,11 @@ namespace SoulDesk.DesktopGrid
             internal Point Anchor, Center;
         }
 
-        internal static List<IconPosition> Read(WindowIdentity icons, int maximumItems)
+        internal static T WithDesktop<T>(WindowIdentity icons, Func<IFolderView2, T> read)
         {
             object windows = null, desktop = null;
             IShellView view = null;
             IShellBrowser browser = null;
-            IntPtr folder = IntPtr.Zero;
             try
             {
                 windows = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39")));
@@ -88,9 +121,33 @@ namespace SoulDesk.DesktopGrid
                 browser.QueryActiveShellView(out view);
                 IntPtr window;
                 view.GetWindow(out window);
-                if (window == IntPtr.Zero || window != GetParent(icons.Hwnd))
+                if (window == IntPtr.Zero || window != GetParent(icons.Hwnd) || !ShellDesktop.Matches(icons))
                     throw new InvalidOperationException("Shell 返回的视图与当前桌面窗口不一致。");
-                var items = (IFolderView2)view;
+                return read((IFolderView2)view);
+            }
+            finally
+            {
+                if (view != null) Marshal.ReleaseComObject(view);
+                if (browser != null) Marshal.ReleaseComObject(browser);
+                if (desktop != null) Marshal.ReleaseComObject(desktop);
+                if (windows != null) Marshal.ReleaseComObject(windows);
+            }
+        }
+
+        internal static List<IconPosition> Read(WindowIdentity icons, int maximumItems)
+        {
+            return WithDesktop(icons, items => Read(icons.Hwnd, items, maximumItems));
+        }
+
+        // 读取和还原位置使用同一个子 PIDL，不按显示名称或索引寻找目标。
+        private static List<IconPosition> Read(IntPtr window, IFolderView2 items, int maximumItems,
+            IDictionary<string, Point> place = null)
+        {
+            var children = new List<IntPtr>();
+            var destinations = new List<Point>();
+            IntPtr folder = IntPtr.Zero;
+            try
+            {
                 uint mode;
                 int size;
                 items.GetViewModeAndIconSize(out mode, out size);
@@ -100,9 +157,9 @@ namespace SoulDesk.DesktopGrid
                 int count;
                 const uint allViewItems = 2;
                 items.ItemCount(allViewItems, out count);
-                if (count < 0 || count > maximumItems) throw new InvalidOperationException("Explorer 显示的项目数量超出可核对的范围。");
+                if (count < 0 || count > maximumItems)
+                    throw new InvalidOperationException("Explorer 显示的项目数量超出可核对的范围。");
                 var result = new List<IconPosition>(count);
-                var itemId = typeof(IShellItem).GUID;
                 for (int i = 0; i < count; i++)
                 {
                     IntPtr child = IntPtr.Zero;
@@ -111,18 +168,30 @@ namespace SoulDesk.DesktopGrid
                     {
                         items.Item(i, out child);
                         if (child == IntPtr.Zero) throw new InvalidOperationException("无法读取 Shell 项目标识。");
+                        var itemId = typeof(IShellItem).GUID;
                         SHCreateItemWithParent(IntPtr.Zero, folder, child, ref itemId, out item);
-                        string id, label;
-                        // 身份和位置取自同一个子 PIDL，快捷方式保留其自身路径。
-                        const uint desktopAbsoluteParsing = 0x80028000;
-                        item.GetDisplayName(desktopAbsoluteParsing, out id);
-                        item.GetDisplayName(0, out label);
+                        string id, label = null;
+                        item.GetDisplayName(0x80028000, out id);
                         Point point;
                         items.GetItemPosition(child, out point);
-                        var center = new Point(checked(point.X + size / 2), checked(point.Y + size / 2));
-                        if (!ClientToScreen(icons.Hwnd, ref point) || !ClientToScreen(icons.Hwnd, ref center))
-                            throw new InvalidOperationException("无法读取图标的屏幕坐标。");
+                        var center = Point.Empty;
+                        if (window != IntPtr.Zero)
+                        {
+                            if (!HasPosition(point)) throw new InvalidOperationException("桌面项目正在排列。");
+                            center = new Point(checked(point.X + size / 2), checked(point.Y + size / 2));
+                            item.GetDisplayName(0, out label);
+                            if (!ClientToScreen(window, ref point) || !ClientToScreen(window, ref center))
+                                throw new InvalidOperationException("无法读取图标的屏幕坐标。");
+                        }
                         result.Add(new IconPosition { Id = id, Label = label, Anchor = point, Center = center });
+                        Point destination;
+                        if (place != null && place.TryGetValue(id, out destination) && HasPosition(destination) &&
+                            destination != point)
+                        {
+                            children.Add(child);
+                            destinations.Add(destination);
+                            child = IntPtr.Zero;
+                        }
                     }
                     finally
                     {
@@ -133,46 +202,74 @@ namespace SoulDesk.DesktopGrid
                 int after;
                 items.ItemCount(allViewItems, out after);
                 if (after != count) throw new InvalidOperationException("采集期间桌面项目数量变化。");
+                if (children.Count != 0)
+                    items.SelectAndPositionItems((uint)children.Count, children.ToArray(), destinations.ToArray(),
+                        0x80000000 | 0x40000000 | 0x80); // 保持选择与焦点，只移动明确匹配的项目。
                 return result;
             }
             finally
             {
+                foreach (var child in children) Marshal.FreeCoTaskMem(child);
                 if (folder != IntPtr.Zero) Marshal.Release(folder);
-                if (view != null) Marshal.ReleaseComObject(view);
-                if (browser != null) Marshal.ReleaseComObject(browser);
-                if (desktop != null) Marshal.ReleaseComObject(desktop);
-                if (windows != null) Marshal.ReleaseComObject(windows);
             }
         }
 
-        // 接管后原生列表不可见，仍可从同一个 Shell 视图读取项目标识和坐标。
-        // 沿用接管时测得的点击区域，新增图标以 Shell 中心点定位，不按文件名猜测身份。
-        internal static List<DesktopItem> Refresh(IList<IconPosition> before, IList<IconPosition> after,
-            IDictionary<string, DesktopItem> allowed, IList<DesktopItem> previous)
+        // Shell 刷新时可能已经列出项目，但暂时用 INT_MAX 表示尚未确定的位置。
+        internal static bool HasPosition(Point point)
         {
-            var known = previous.ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
-            var bounds = new List<DesktopItem>(before.Count);
-            foreach (var row in before)
+            return point.X != int.MaxValue && point.Y != int.MaxValue && point.X != int.MinValue && point.Y != int.MinValue;
+        }
+
+        internal sealed class Layout
+        {
+            private const uint Arrange = 1, Snap = 4;
+            internal uint Flags, Mode;
+            internal int Size;
+            internal Point Spacing;
+            internal SortColumn[] Sort;
+            internal Dictionary<string, Point> Positions;
+
+            internal static Layout Capture(IFolderView2 items)
             {
-                if (string.IsNullOrEmpty(row.Id)) throw new InvalidOperationException("桌面项目身份缺失。");
-                DesktopItem prior;
-                if (!known.TryGetValue(row.Id, out prior))
-                    prior = previous.FirstOrDefault(item => item.ShellCenter == row.Center) ?? previous.FirstOrDefault();
-                Rectangle area;
-                if (prior != null)
-                {
-                    area = prior.NativeBounds;
-                    area.Offset(row.Center.X - prior.ShellCenter.X, row.Center.Y - prior.ShellCenter.Y);
-                }
-                else
-                {
-                    // 从空桌面开始时没有样本，按图标大小给名称留出空间。
-                    int size = Math.Max(16, (row.Center.X - row.Anchor.X) * 2);
-                    area = new Rectangle(row.Anchor.X - 10, row.Anchor.Y, size + 20, size + 26);
-                }
-                bounds.Add(new DesktopItem { Name = row.Label, NativeBounds = area });
+                var layout = new Layout();
+                items.GetCurrentFolderFlags(out layout.Flags);
+                items.GetViewModeAndIconSize(out layout.Mode, out layout.Size);
+                items.GetSpacing(out layout.Spacing);
+                int columns;
+                items.GetSortColumnCount(out columns);
+                if (columns < 0 || columns > 64) throw new InvalidOperationException("无法读取 Windows 排序设置。");
+                layout.Sort = new SortColumn[columns];
+                if (columns > 0) items.GetSortColumns(layout.Sort, columns);
+                layout.Positions = Read(IntPtr.Zero, items, 16384)
+                    .ToDictionary(item => item.Id, item => item.Anchor, StringComparer.OrdinalIgnoreCase);
+                return layout;
             }
-            return Bind(before, bounds, after, allowed);
+
+            internal void Apply(IFolderView2 items, Layout baseline = null)
+            {
+                // 首次把 Windows 的排列复制到筛选视图。退出时仅同步用户实际改过的选项和位置。
+                if (baseline == null || Size != baseline.Size || Mode != baseline.Mode)
+                {
+                    uint mode;
+                    int size;
+                    items.GetViewModeAndIconSize(out mode, out size);
+                    if (mode != Mode || size != Size) items.SetViewModeAndIconSize(Mode, Size);
+                }
+                if (Sort.Length > 0 && (baseline == null || !Sort.SequenceEqual(baseline.Sort)))
+                    items.SetSortColumns(Sort, Sort.Length);
+                uint mask = (Arrange | Snap) & (baseline == null ? uint.MaxValue : Flags ^ baseline.Flags);
+                if (mask != 0) items.SetCurrentFolderFlags(mask, Flags & mask);
+                if ((Flags & Arrange) == 0)
+                {
+                    var positions = Positions;
+                    if (baseline != null)
+                        positions = Positions.Where(entry => baseline.Positions.ContainsKey(entry.Key) &&
+                            HasPosition(baseline.Positions[entry.Key]) &&
+                            baseline.Positions[entry.Key] != entry.Value).ToDictionary(entry => entry.Key,
+                                entry => entry.Value, StringComparer.OrdinalIgnoreCase);
+                    if (positions.Count != 0) Read(IntPtr.Zero, items, 16384, positions);
+                }
+            }
         }
 
         // 界面边界由两次 Shell 身份快照夹住。标签仅作交叉核对。

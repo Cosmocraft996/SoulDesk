@@ -33,6 +33,6 @@ jobs:
       - run: node scripts/desktop.mjs test --locked --lib
       - name: 核对格子设置、布局和文件引用
         shell: pwsh
-        run: ./scripts/verify-desktop-grid.ps1
+        run: ./scripts/verify-desktop-grid.ps1 -NativeFolder
       - run: pnpm build:web
       - run: node scripts/release.mjs

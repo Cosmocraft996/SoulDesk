@@ -161,12 +161,11 @@ namespace SoulDesk.DesktopGrid
         private readonly GridHostSettings hostSettings;
         private GridRendererSession renderer;
         private DesktopFileChanges fileChanges;
-        private int refreshFailures;
+        private DesktopFolderView desktopView;
+        private bool filterFailed;
         private readonly List<GridSurface> surfaces = new List<GridSurface>();
-        private readonly Dictionary<string, LooseSurface> loose = new Dictionary<string, LooseSurface>();
         private readonly Dictionary<string, DateTime> observed = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, FileStamp> candidates = new Dictionary<string, FileStamp>(StringComparer.OrdinalIgnoreCase);
-        private Dictionary<string, IconPosition> iconPositions = new Dictionary<string, IconPosition>(StringComparer.OrdinalIgnoreCase);
         private List<DesktopItem> icons = new List<DesktopItem>();
         private ShellDesktop shell;
         private Process guard;
@@ -405,7 +404,6 @@ namespace SoulDesk.DesktopGrid
                 Stop(false);
             else
             {
-                iconPositions.Clear();
                 desired = true;
                 nextAttach = DateTime.MinValue;
                 reconnectUntil = DateTime.MinValue;
@@ -453,20 +451,11 @@ namespace SoulDesk.DesktopGrid
             }
             try
             {
-                var snapshot = candidate.Capture();
-                if (snapshot.Count == 0 && ShellDesktop.Files().Any(item => IsOrganizable(item.Id)))
-                {
-                    nextAttach = DateTime.UtcNow.AddMilliseconds(900);
-                    Status = "等待 Explorer 加载桌面项目";
-                    manager.RefreshState();
-                    return;
-                }
-                PositionDesktopIcons(snapshot);
                 shell = candidate;
-                icons = snapshot;
+                filterFailed = false;
+                icons = ShellDesktop.Files();
                 if (observed.Count == 0)
-                    foreach (var item in ShellDesktop.Files())
-                        observed[item.Id] = DateTime.MinValue;
+                    foreach (var item in icons) observed[item.Id] = DateTime.MinValue;
                 topology = attachedTopology = Topology();
                 changingTopology = null;
                 topologyTicks = 0;
@@ -493,7 +482,8 @@ namespace SoulDesk.DesktopGrid
         {
             var offer = new GridLease
             {
-                Token = GridState.NewId(), Owner = WindowIdentity.Read(owner.Handle), Desktop = shell.View
+                Token = GridState.NewId(), Owner = WindowIdentity.Read(owner.Handle), Desktop = shell.View,
+                SystemView = true
             };
             if (renderer != null)
                 renderer.AddToLease(offer);
@@ -501,43 +491,65 @@ namespace SoulDesk.DesktopGrid
             guard = Program.Start("--guard", root, " " + offer.Token);
             lease = offer;
             preparing = Stopwatch.StartNew();
-            Status = "正在接管 Windows 桌面图标";
+            Status = "正在连接 Windows 桌面";
             manager.RefreshState();
         }
 
-        private void PositionDesktopIcons(List<DesktopItem> snapshot)
+        // 没有真实桌面引用时不接管任何桌面项目。映射目录、搜索格子和其他文件引用也不影响桌面。
+        private void UpdateDesktopFilter()
         {
-            var displays = Screens().ToDictionary(screen => screen.DeviceName,
-                screen => Native.MonitorId(screen) + "|" + screen.Bounds + "|" + Native.Scale(screen, 96));
-            var connected = new HashSet<string>(displays.Values, StringComparer.Ordinal);
-            var positions = new Dictionary<string, IconPosition>(StringComparer.OrdinalIgnoreCase);
-            foreach (var icon in snapshot)
+            if (!enabled || Isolated || shell == null || lease == null || filterFailed) return;
+            var excluded = DesktopFolderView.Exclusions(Store.State.Tabs(), ShellDesktop.Folders());
+            if (excluded.Count == 0)
             {
-                icon.ProjectedBounds = icon.NativeBounds;
-                IconPosition saved;
-                if (iconPositions.TryGetValue(icon.Id, out saved))
-                {
-                    // Explorer 重新排列时，保留仍处于原显示范围和缩放下的坐标。
-                    if (connected.Contains(saved.Display))
-                        icon.ProjectedBounds = saved.Bounds;
-                }
-                else
-                {
-                    string display;
-                    if (!displays.TryGetValue(Screen.FromRectangle(icon.NativeBounds).DeviceName, out display))
-                        continue;
-                    saved = new IconPosition { Display = display, Bounds = icon.NativeBounds };
-                }
-                positions.Add(icon.Id, saved);
+                CloseDesktopFilter(true);
+                return;
             }
-            iconPositions = positions;
+            try
+            {
+                if (desktopView == null)
+                {
+                    if (!icons.Any(item => excluded.Contains(item.Id))) return;
+                    desktopView = new DesktopFolderView();
+                    desktopView.PrepareDesktop(shell.View, excluded);
+                }
+                else desktopView.ChangeFilter(excluded);
+            }
+            catch (Exception error) { FallbackToExplorer(error); }
+        }
 
-            // 新增图标或拔除显示器后，Explorer 的回退位置可能与保留位置冲突。
-            if (snapshot.Any(icon => icon.ProjectedBounds != icon.NativeBounds && snapshot.Any(other =>
-                other != icon && icon.ProjectedBounds.IntersectsWith(other.ProjectedBounds) &&
-                !icon.NativeBounds.IntersectsWith(other.NativeBounds))))
-                foreach (var icon in snapshot)
-                    icon.ProjectedBounds = icon.NativeBounds;
+        private void PrepareDesktopFilter()
+        {
+            if (desktopView == null || !desktopView.Loading) return;
+            try
+            {
+                if (desktopView.Ready())
+                    desktopView.Present(owner.Handle);
+            }
+            catch (Exception error) { FallbackToExplorer(error); }
+        }
+
+        private void FallbackToExplorer(Exception error)
+        {
+            filterFailed = true;
+            CloseDesktopFilter(false);
+            Report("未能筛选 Windows 桌面，原图标仍保留 · " + error.Message);
+        }
+
+        private void CloseDesktopFilter(bool save)
+        {
+            if (desktopView == null) return;
+            var closing = desktopView;
+            desktopView = null;
+            DesktopFolderView.Withdraw(owner.Handle);
+            try
+            {
+                if (save && closing.Visible && attachedTopology == Topology())
+                    closing.SaveArrangement();
+            }
+            catch (COMException) { Report("Windows 桌面未能同步最新排列。"); }
+            catch (InvalidOperationException) { Report("桌面已变化，保留原来的排列。"); }
+            finally { closing.Dispose(); }
         }
 
         private void FailAttach(string message)
@@ -629,9 +641,9 @@ namespace SoulDesk.DesktopGrid
                     bool retry = !enabled && desired && DateTime.UtcNow < reconnectUntil;
                     bool shouldResume = reattachOnDetach || (desired && !sameDesktop) || retry;
                     ReleaseDesktopSurfaces();
-                    if (sameDesktop)
+                    if (sameDesktop && !recovery.Signaled("done", lease.Token))
                     {
-                        try { Recovery.Restore(lease); }
+                        try { recovery.Restore(lease); }
                         catch (InvalidOperationException) { return; }
                     }
                     preparing = null;
@@ -657,8 +669,8 @@ namespace SoulDesk.DesktopGrid
                     preparing = null;
                     reconnectUntil = DateTime.MinValue;
                     owner.ReplaceShortcut(false, Options.VisibilityShortcut, true, null);
-                    ShowSurfaces();
                     Status = "桌面格子已启用";
+                    ShowSurfaces();
                     manager.RefreshState();
                 }
                 if (desired && preparing != null && preparing.ElapsedMilliseconds > 55000)
@@ -707,6 +719,7 @@ namespace SoulDesk.DesktopGrid
                 if (topology != current) { Render(); return; }
             }
             if (changingTopology != null) return;
+            PrepareDesktopFilter();
             if (DateTime.UtcNow >= nextSync)
             {
                 nextSync = DateTime.UtcNow + FileSyncInterval;
@@ -725,7 +738,7 @@ namespace SoulDesk.DesktopGrid
 
         private void ReleaseDesktopSurfaces()
         {
-            // 先交还输入命中，再让守护进程显示 Explorer 的原生图标。
+            CloseDesktopFilter(!reattachOnDetach && changingTopology == null);
             owner.ReplaceShortcut(false, "", false, null);
             StopWatchingFiles();
             ClearSurfaces();
@@ -736,65 +749,32 @@ namespace SoulDesk.DesktopGrid
         {
             if (fileChanges != null) fileChanges.Dispose();
             fileChanges = null;
-            refreshFailures = 0;
         }
 
         private void SyncFiles()
         {
-            if (Isolated)
-                return;
+            if (Isolated) return;
             try
             {
                 if (fileChanges == null) fileChanges = new DesktopFileChanges(ShellDesktop.Folders());
                 bool settling = Store.State.AutoSort && observed.Values.Any(at => at != DateTime.MinValue);
-                if (!fileChanges.ScanDue(DateTime.UtcNow, settling || refreshFailures != 0))
+                if (fileChanges.ScanDue(DateTime.UtcNow, settling))
                 {
-                    foreach (var surface in surfaces) surface.RefreshMappedFolder();
-                    return;
+                    var current = ShellDesktop.Files();
+                    var files = new HashSet<string>(current.Select(item => item.Id), StringComparer.OrdinalIgnoreCase);
+                    var added = current.Where(item => !observed.ContainsKey(item.Id)).ToList();
+                    var gone = observed.Keys.Where(id => !files.Contains(id)).ToList();
+                    foreach (var item in added) observed[item.Id] = DateTime.UtcNow;
+                    foreach (var id in gone)
+                    {
+                        observed.Remove(id);
+                        candidates.Remove(id);
+                    }
+                    icons = current;
+                    // 文件移动和删除由 Shell 自己更新。格子只同步引用和可接收的桌面路径。
+                    if (AutoSort(current) || added.Count + gone.Count > 0) Render();
                 }
-                var files = ShellDesktop.Files().ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
-                var added = files.Values.Where(item => !observed.ContainsKey(item.Id)).ToList();
-                var gone = observed.Keys.Where(id => !files.ContainsKey(id)).ToList();
-                if (added.Count + gone.Count == 0)
-                {
-                    refreshFailures = 0;
-                    if (AutoSort(files.Values))
-                        Render();
-                    foreach (var surface in surfaces)
-                        surface.RefreshMappedFolder();
-                    return;
-                }
-                // 文件通知通常早于 Explorer 完成排列。快照未稳定时保留原窗口和原图标，下一轮再核对。
-                List<DesktopItem> snapshot = null;
-                try
-                {
-                    snapshot = shell.Refresh(files.Values, icons);
-                    var visible = new HashSet<string>(snapshot.Select(icon => icon.Id), StringComparer.OrdinalIgnoreCase);
-                    if (added.Any(item => !visible.Contains(item.Id) && IsOrganizable(item.Id)))
-                        snapshot = null;
-                }
-                catch (COMException) { }
-                catch (InvalidOperationException) { }
-                if (snapshot == null && ++refreshFailures < 3) return;
-                refreshFailures = 0;
-                foreach (var item in added)
-                    observed[item.Id] = DateTime.UtcNow;
-                foreach (string id in gone)
-                {
-                    observed.Remove(id);
-                    candidates.Remove(id);
-                }
-                if (Store.State.AutoSort)
-                    AutoSort(files.Values);
-                if (snapshot == null)
-                {
-                    // 连续无法核实身份或坐标时才交还原生图标，按完整接管流程恢复。
-                    Reattach();
-                    return;
-                }
-                PositionDesktopIcons(snapshot);
-                icons = snapshot;
-                Render();
+                foreach (var surface in surfaces) surface.RefreshMappedFolder();
             }
             catch (IOException) { StopWatchingFiles(); }
             catch (UnauthorizedAccessException) { StopWatchingFiles(); }
@@ -1251,31 +1231,7 @@ namespace SoulDesk.DesktopGrid
                         renderer.Publish(new GridRenderBox[0], new string[0], false);
                     return;
                 }
-                var screens = Screens();
                 IntPtr parent = shell == null ? IntPtr.Zero : shell.Parent;
-                if (!Isolated)
-                {
-                    var grouped = new HashSet<string>(Store.State.Tabs().SelectMany(tab => tab.Items), StringComparer.OrdinalIgnoreCase);
-                    foreach (var screen in screens)
-                    {
-                        var entries = icons.Where(item => !grouped.Contains(item.Id) &&
-                            Screen.FromRectangle(item.ProjectedBounds).DeviceName == screen.DeviceName).ToList();
-                        LooseSurface surface;
-                        if (entries.Count == 0 && loose.TryGetValue(screen.DeviceName, out surface))
-                        {
-                            surface.Dispose();
-                            loose.Remove(screen.DeviceName);
-                        }
-                        if (entries.Count == 0) continue;
-                        if (!loose.TryGetValue(screen.DeviceName, out surface))
-                        {
-                            surface = new LooseSurface(this);
-                            loose.Add(screen.DeviceName, surface);
-                            surface.Prepare(parent, screen.Bounds);
-                        }
-                        surface.SetItems(screen.Bounds.Location, entries);
-                    }
-                }
                 var displays = DisplayChoices();
                 var projections = renderer == null ? null : new List<GridRenderBox>();
                 foreach (var item in GridLayout.Place(Store.State, displays, topology, initialBounds, Options.OfflineDisplay))
@@ -1314,15 +1270,14 @@ namespace SoulDesk.DesktopGrid
                 if (renderer != null) renderer.SetVisible();
                 foreach (var item in surfaces) item.ShowSurface();
             }
-            foreach (var item in loose.Values) item.ShowSurface();
+            UpdateDesktopFilter();
         }
 
         private void ClearSurfaces()
         {
+            CloseDesktopFilter(false);
             foreach (var surface in surfaces) surface.Dispose();
-            foreach (var surface in loose.Values) surface.Dispose();
             surfaces.Clear();
-            loose.Clear();
         }
 
         private void CloseRenderer()
@@ -1357,12 +1312,6 @@ namespace SoulDesk.DesktopGrid
             manager.Dispose();
             timer.Dispose();
             base.ExitThreadCore();
-        }
-
-        private struct IconPosition
-        {
-            internal string Display;
-            internal Rectangle Bounds;
         }
 
         private struct FileStamp
