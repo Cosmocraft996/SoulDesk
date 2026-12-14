@@ -2619,6 +2619,16 @@ internal static partial class GridAcceptance
         return verbs;
     }
 
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW
+    {
+        void GetPath(); void GetIDList(); void SetIDList(); void GetDescription(); void SetDescription();
+        void GetWorkingDirectory(); void SetWorkingDirectory(); void GetArguments(); void SetArguments();
+        void GetHotkey(); void SetHotkey(); void GetShowCmd(); void SetShowCmd(); void GetIconLocation();
+        void SetIconLocation(); void SetRelativePath(); void Resolve();
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+    }
+
     private static void VerifyNativeFolder(string root)
     {
         Directory.CreateDirectory(root);
@@ -2627,12 +2637,15 @@ internal static partial class GridAcceptance
         string other = Path.Combine(root, "保留.txt");
         File.WriteAllText(document, "document");
         File.WriteAllText(other, "untouched");
-        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
-        dynamic link = shell.CreateShortcut(shortcut);
-        link.TargetPath = document;
-        link.Save();
-        Marshal.ReleaseComObject(link);
-        Marshal.ReleaseComObject(shell);
+        // 直接使用 Unicode 路径，避免脚本宿主按运行机的非 Unicode 代码页处理中文文件名。
+        var link = (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(
+            new Guid("00021401-0000-0000-C000-000000000046")));
+        try
+        {
+            link.SetPath(document);
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(shortcut, true);
+        }
+        finally { Marshal.ReleaseComObject(link); }
         string initial = Fingerprint(document, other, shortcut);
         Func<string, HashSet<string>> exclude = file => new HashSet<string>(new[] { file }, StringComparer.OrdinalIgnoreCase);
         using (var surface = new DesktopFolderView())
