@@ -477,7 +477,16 @@ namespace SoulDesk.DesktopGrid
                             throw new InvalidOperationException("胶囊展开方向无效。");
                         current.ExpansionDirection = request.Value;
                         break;
-                    case "remove": next.RemoveTab(current.Id, tab.Id); break;
+                    case "remove":
+                    case "remove-box":
+                    case "dissolve":
+                        if ((request.Setting != "remove" || request.Value != null) &&
+                            request.Value != string.Join(",", current.Tabs.Select(member => member.Id)))
+                            throw new InvalidOperationException("格子标签已变更，请重新确认。");
+                        if (request.Setting == "remove") next.RemoveTab(current.Id, tab.Id);
+                        else if (request.Setting == "dissolve") next.Dissolve(current);
+                        else next.RemoveBox(current.Id);
+                        break;
                     case "reset-width": current.CapsuleWidth = null; break;
                     case "group-navigation": current.GroupNavigation = request.Value; break;
                     case "group-title": current.GroupTitleDisplay = request.Value; break;

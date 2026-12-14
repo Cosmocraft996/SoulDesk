@@ -580,8 +580,8 @@ index ae01bba..dff044f 100644
 +#if SOULDESK_GRID_PREVIEW
 +        if (ReferenceGridPreview.Current?.Renderer is not null)
 +        {
-+            e.CloseWidgetItem = ReferenceGridMenuItem(GetFeatureWidgetCloseMenuText(), "\uE7E8",
-+                () => SubmitReferenceGridSetting("hidden", bool.TrueString));
++            AppendReferenceGridActions(e.Menu);
++            e.Menu.Items.Add(new MenuFlyoutSeparator());
 +            return;
 +        }
 +#endif
@@ -3267,10 +3267,10 @@ index 0000000..98ad26f
 +#endif
 diff --git a/src/DeskBox/Views/ContentWidgetWindow.ReferenceGrid.cs b/src/DeskBox/Views/ContentWidgetWindow.ReferenceGrid.cs
 new file mode 100644
-index 0000000..3116c6a
+index 0000000..02c73fe
 --- /dev/null
 +++ b/src/DeskBox/Views/ContentWidgetWindow.ReferenceGrid.cs
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,246 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Controls;
 +using DeskBox.Controls.WidgetContents;
@@ -3424,11 +3424,67 @@ index 0000000..3116c6a
 +        }
 +        flyout.Items.Add(management);
 +        flyout.Items.Add(new MenuFlyoutSeparator());
-+        var close = ReferenceGridMenuItem(localization.T("Widget.FeatureWidget.Disable"), "\uE7E8",
-+            () => SubmitReferenceGridSetting("hidden", bool.TrueString));
-+        WidgetDangerActionStyle.Apply(close);
-+        flyout.Items.Add(close);
++        AppendReferenceGridActions(flyout);
 +        return flyout;
++    }
++
++    private void AppendReferenceGridActions(MenuFlyout flyout)
++    {
++        var renderer = ReferenceGridPreview.Current!.Renderer!;
++        if (!_config.Metadata.TryGetValue(ReferenceGridPreview.BoxKey, out var id) ||
++            renderer.State.Boxes.FirstOrDefault(item => item.Box.Id == id)?.Box is not { } box ||
++            box.Active != _config.Id)
++            return;
++
++        var expected = string.Join(",", box.Tabs.Select(tab => tab.Id));
++        bool grouped = box.Tabs.Length > 1;
++        string name = box.Tabs.First(tab => tab.Id == box.Active).Name;
++        MenuFlyout? confirmation = null;
++        flyout.Closed += (_, _) =>
++        {
++            if (confirmation is not null)
++                DispatcherQueue.TryEnqueue(() => ShowFlyoutWithInteraction(confirmation, ContentWidgetShell.CloseActionButton));
++        };
++        async Task Submit(string setting)
++        {
++            try
++            {
++                if (!await renderer.SubmitSettingAsync("edit", box.Id, box.Active, setting, expected))
++                    throw new InvalidOperationException("格子会话已结束。");
++            }
++            catch (Exception error)
++            {
++                App.Log($"格子操作未完成 {error.Message}");
++                if (!ContentWidgetShell.IsLoaded) return;
++                var failure = new MenuFlyout { ShouldConstrainToRootBounds = false };
++                failure.Items.Add(new MenuFlyoutItem { Text = "操作未完成 · " + error.Message });
++                ShowFlyoutWithInteraction(failure, ContentWidgetShell.CloseActionButton);
++            }
++        }
++        void Add(string setting, string label, string title, string message, string glyph)
++        {
++            var command = ReferenceGridMenuItem(label, glyph, () =>
++                confirmation = WidgetCompactConfirmationMenuBuilder.CreateDeleteConfirmation(
++                    new WidgetCompactConfirmationOptions(title, label, () => Submit(setting))
++                    {
++                        Message = message, CancelText = "取消", ActionGlyph = glyph,
++                        IsDangerAction = setting != "dissolve"
++                    }));
++            if (setting != "dissolve") WidgetDangerActionStyle.Apply(command);
++            flyout.Items.Add(command);
++        }
++
++        flyout.Items.Add(ReferenceGridMenuItem("隐藏格子", "\uE7E8",
++            () => SubmitReferenceGridSetting("hidden", bool.TrueString)));
++        if (grouped)
++        {
++            Add("dissolve", "解散分组", $"将 {box.Tabs.Length} 个标签拆成独立格子？",
++                "保留每个标签的内容和设置。", "\uE8A9");
++            Add("remove", "移除当前标签", $"移除标签「{name}」？", "保留其他标签和原文件。", "\uE711");
++        }
++        Add("remove-box", grouped ? "删除整个格子" : "删除格子",
++            grouped ? $"删除整个格子及全部 {box.Tabs.Length} 个标签？" : $"删除格子「{name}」？",
++            "只移除布局和引用，保留原文件和目录。", "\uE74D");
 +    }
 +
 +    private static MenuFlyoutItem ReferenceGridMenuItem(string text, string glyph, Action action)

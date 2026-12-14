@@ -187,6 +187,15 @@ namespace SoulDesk.DesktopGrid
             copy.Collapsed = true;
             return copy;
         }
+
+        internal GridBox SplitOff(GridTab tab)
+        {
+            var copy = (GridBox)MemberwiseClone();
+            copy.Id = GridState.NewId();
+            copy.Active = tab.Id;
+            copy.Tabs = new List<GridTab> { tab };
+            return copy;
+        }
     }
 
     public sealed class GridPosition
@@ -208,6 +217,7 @@ namespace SoulDesk.DesktopGrid
 
     public sealed class GridState
     {
+        internal const int MaximumBoxes = 64;
         internal const int MaximumTabsPerBox = 24;
         public int Schema = 1;
         public bool AutoSort;
@@ -244,7 +254,7 @@ namespace SoulDesk.DesktopGrid
 
         internal void Validate()
         {
-            if (Schema != 1 || Boxes == null || Boxes.Count > 64 || Layouts == null || Layouts.Count > 64 ||
+            if (Schema != 1 || Boxes == null || Boxes.Count > MaximumBoxes || Layouts == null || Layouts.Count > 64 ||
                 (DefaultCollapseMode != GridBox.Smart && DefaultCollapseMode != GridBox.Click && DefaultCollapseMode != GridBox.Expanded) ||
                 (CapsuleBar != null && CapsuleBar != "Horizontal" && CapsuleBar != "Vertical") ||
                 CapsuleSpacing < 0 || CapsuleSpacing > 32)
@@ -450,6 +460,25 @@ namespace SoulDesk.DesktopGrid
             if (box == null || box.Tabs.RemoveAll(tab => tab.Id == tabId) != 1)
                 throw new InvalidOperationException("格子或标签已不存在。");
             if (box.Tabs.Count == 0) RemoveBox(boxId);
+        }
+
+        internal void Dissolve(GridBox box)
+        {
+            if (box.Tabs.Count < 2)
+                throw new InvalidOperationException("格子已不在分组中。");
+            if (Boxes.Count + box.Tabs.Count - 1 > MaximumBoxes)
+                throw new InvalidOperationException("解散后将超过 " + MaximumBoxes + " 个格子的上限。");
+
+            // 活动标签沿用原格子的各屏布局，按原标签顺序插入，保持归类规则优先级。
+            int index = Boxes.IndexOf(box);
+            var tabs = box.Tabs;
+            box.Tabs = new List<GridTab> { box.Current() };
+            foreach (var member in tabs)
+            {
+                if (member.Id != box.Active)
+                    Boxes.Insert(index, box.SplitOff(member));
+                index++;
+            }
         }
 
         internal void ReorderTab(string boxId, string source, string target, string[] expectedTabs)

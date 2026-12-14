@@ -237,7 +237,9 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
   const [fileTabId, setFileTabId] = useState('');
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
-  const [removing, setRemoving] = useState<string>();
+  const [removing, setRemoving] = useState<{
+    key: 'remove' | 'remove-box' | 'dissolve'; box: string; tab: string; members: string;
+  }>();
   const [ruleEdit, setRuleEdit] = useState<string>();
   const [picker, setPicker] = useState<Picker>();
   const [reveal, setReveal] = useState<string>();
@@ -292,14 +294,10 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
         }
         if (request.Selection) setPicker(undefined);
         if (request.Action === 'stack') setRuleEdit(undefined);
-        if (request.Action === 'box' && request.Key === 'move-tab') {
+        if (request.Action === 'box' && (request.Key === 'move-tab' || request.Key === 'dissolve' ||
+          request.Key === 'remove' || request.Key === 'remove-box')) {
           const moved = next.Boxes.find(item => item.Tabs.some(member => member.Id === request.Tab));
-          if (moved) { setBoxId(moved.Id); setFileTabId(request.Tab ?? ''); }
-          setTarget('');
-        }
-        if (request.Action === 'box' && request.Key === 'remove') {
-          setRemoving(undefined);
-          setFileTabId('');
+          choose(moved?.Id ?? request.Box ?? '', moved ? request.Tab : '');
         }
         if (request.Action === 'command' && (request.Key === 'new' || request.Key === 'search-grid')) {
           setBoxId(next.Boxes.at(-1)?.Id ?? '');
@@ -403,13 +401,16 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
   const searchBox = state?.Boxes.find(item => item.Tabs.some(member => member.Search));
   const fileTab = box?.Tabs.find(item => item.Id === fileTabId) ?? box?.Tabs.find(item => item.Id === box.Active) ?? box?.Tabs[0];
   const currentIndex = box && fileTab ? box.Tabs.indexOf(fileTab) : -1;
-  const choose = (id: string, member = '') => {
+  const members = box?.Tabs.map(item => item.Id).join(',') ?? '';
+  const pendingAction = removing && removing.box === box?.Id && removing.tab === fileTab?.Id &&
+    removing.members === members ? removing.key : undefined;
+  function choose(id: string, member = '') {
     setBoxId(id);
     setFileTabId(member);
     setPicker(undefined);
     setTarget('');
     setRemoving(undefined);
-  };
+  }
   const files = (mode: Picker['mode'], categories = false) => void run({ Action: 'read', Key: mode,
     ...(categories ? { Value: 'categories' } : mode === 'organize' ? {} : { Box: box?.Id, Tab: fileTab?.Id }) });
   const picked = picker && (picker.mode === 'organize' ? tab === 'grid-organize'
@@ -689,6 +690,32 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
           {row('显示格子', toggle('显示格子', !box.Hidden, value => boxAction('box', 'hidden', String(value !== 'true'))),
             box.Hidden ? '已隐藏，重新打开即可恢复。' : undefined, Monitor)}
         </div>
+        <div className="grid-bar grid-remove">
+          {pendingAction ? <>
+            <span>{pendingAction === 'dissolve'
+              ? `将 ${box.Tabs.length} 个标签拆成独立格子？每个标签的内容和设置都会保留。`
+              : pendingAction === 'remove'
+                ? `移除标签「${fileTab.Name}」？保留其他标签和原文件。`
+                : box.Tabs.length > 1
+                  ? `删除整个格子及全部 ${box.Tabs.length} 个标签？保留原文件和目录。`
+                  : `删除格子「${fileTab.Name}」？只移除布局和引用，保留原文件和目录。`}</span>
+            <button type="button" disabled={busy} onClick={() => setRemoving(undefined)}>取消</button>
+            <button type="button" className={pendingAction === 'dissolve' ? '' : 'grid-danger'} disabled={disabled}
+              onClick={() => boxAction('box', pendingAction, members)}>
+              {pendingAction === 'dissolve' ? '确认解散' : '确认移除'}</button>
+          </> : <>
+            {button('撤销上次布局', 'undo', disabled || !state?.CanUndo)}
+            {box.Tabs.length > 1 && <>
+              <button type="button" disabled={disabled}
+                onClick={() => setRemoving({ key: 'dissolve', box: box.Id, tab: fileTab.Id, members })}>解散分组</button>
+              <button type="button" disabled={disabled}
+                onClick={() => setRemoving({ key: 'remove', box: box.Id, tab: fileTab.Id, members })}>移除当前标签</button>
+            </>}
+            <button type="button" className="grid-danger" disabled={disabled}
+              onClick={() => setRemoving({ key: 'remove-box', box: box.Id, tab: fileTab.Id, members })}>
+              {box.Tabs.length > 1 ? '删除整个格子' : '删除格子'}</button>
+          </>}
+        </div>
         {!fileTab.Search && <GridFold id="grid-sorting" title="文件与排序" icon={Files}
           hint={fileTab.List ? '列表' : '图标'}>
           {row('显示方式', select('文件显示方式', String(fileTab.List), [['false', '图标'], ['true', '列表']], value => boxAction('box', 'list', value)))}
@@ -778,17 +805,6 @@ export function DesktopGridSettings({ tab }: { tab: GridTab }) {
             {row('悬停切换', select('单组悬停切换', String(box.GroupHover ?? ''), inheritedSwitch, value => boxAction('box', 'group-hover', value || null)))}
           </>}
         </GridFold>
-        <div className="grid-bar grid-remove">
-          {removing === fileTab.Id ? <>
-            <span>确认移除「{fileTab.Name}」的布局和引用？原文件会保留。</span>
-            <button type="button" disabled={busy} onClick={() => setRemoving(undefined)}>取消</button>
-            <button type="button" className="grid-danger" disabled={disabled} onClick={() => boxAction('box', 'remove')}>确认移除</button>
-          </> : <>
-            {button('撤销上次布局', 'undo', disabled || !state?.CanUndo)}
-            <button type="button" className="grid-danger" disabled={disabled} onClick={() => setRemoving(fileTab.Id)}>
-              {box.Tabs.length > 1 ? '移除当前标签' : '删除格子'}</button>
-          </>}
-        </div>
       </div>}
       {!box && state?.CanUndo && button('撤销上次布局', 'undo', disabled)}
     </>}

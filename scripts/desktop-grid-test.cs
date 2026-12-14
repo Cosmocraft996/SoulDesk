@@ -2237,6 +2237,22 @@ internal static partial class GridAcceptance
                 updatedBox.GroupNavigation == "Stack" && updatedBox.GroupTitleDisplay == "TextOnly" &&
                 updatedBox.GroupWheel == false && updatedBox.GroupHover,
                 "格子菜单设置重启后不一致");
+            string members = string.Join(",", updatedBox.Tabs.Select(member => member.Id));
+            edit("dissolve", members);
+            var dissolved = new GridStore(root).State;
+            Require(dissolved.Boxes.Count == updatedBox.Tabs.Count && dissolved.Boxes.All(item => item.Tabs.Count == 1) &&
+                dissolved.Boxes.Single(item => item.Id == updatedBox.Id).Active == updatedBox.Active &&
+                dissolved.Tabs().Select(member => member.Id).SequenceEqual(updatedBox.Tabs.Select(member => member.Id)) &&
+                dissolved.Boxes.All(item => item.LocksPosition && item.ExpansionDirection == "Up") &&
+                dissolved.Tabs().Single(member => member.Id == destination).Items.SequenceEqual(updatedTab.Items),
+                "解散分组丢失标签、引用、顺序或原格子设置");
+            Require(store.Undo() && store.State.Boxes.Single().Tabs.Count == updatedBox.Tabs.Count, "解散分组无法撤销");
+            publish();
+            edit("remove-box", members);
+            Require(!new GridStore(root).State.Boxes.Any() && Fingerprint(document, shortcut, unrelated) == originals,
+                "删除最后一组后残留格子或改变了原文件");
+            Require(store.Undo() && store.State.Boxes.Single().Active == updatedBox.Active, "删除整组无法撤销");
+            publish();
             request.Revision = LocalJson.Read<GridRenderState>(stateFile).Revision;
             request.Id = Guid.NewGuid().ToString("N");
             request.Action = "group";
@@ -2528,11 +2544,27 @@ internal static partial class GridAcceptance
             send(new GridHostRequest { Action = "box", Key = "reorder-tab", Box = second.Id, Tab = tab,
                 Value = second.Current().Id }, false);
             Require(app.Store.State.Boxes.Single().Tabs[0].Id == tab, "主设置没有保存标签顺序");
+            var groupAction = new GridHostRequest { Action = "box", Key = "remove-box", Box = second.Id,
+                Tab = tab, Value = tab };
+            send(groupAction, true);
+            Require(app.Store.State.Boxes.Single().Tabs.Count == 2, "过期的单格确认删除了新合入的标签");
+            groupAction.Value = tab + "," + second.Active;
+            groupAction.Key = "dissolve";
+            send(groupAction, false);
+            Require(app.Store.State.Boxes.Count == 2 && app.Store.State.Boxes[0].Id == second.Id &&
+                app.Store.State.Boxes[0].Current().Items.Single() == document &&
+                app.Store.State.Boxes[0].Current().Rules == "*.txt", "设置解散分组后未保留原规则和文件");
+            send(new GridHostRequest { Action = "command", Key = "undo" }, false);
+            groupAction.Key = "remove-box";
+            send(groupAction, false);
+            Require(!new GridStore(root).State.Boxes.Any() && Fingerprint(document, shortcut) == original,
+                "设置删除整组后仍有引用或改变了原件");
+            send(new GridHostRequest { Action = "command", Key = "undo" }, false);
             send(new GridHostRequest { Action = "box", Key = "move-tab", Box = second.Id, Tab = tab }, false);
             var split = app.Store.State.Boxes.Last();
             Require(split.Id != second.Id && split.Current().Items.Single() == document, "拆出标签丢失项目");
             host.Focus("grid-general", "pick", tab);
-            send(new GridHostRequest { Action = "box", Key = "remove", Box = split.Id, Tab = tab }, false);
+            send(new GridHostRequest { Action = "box", Key = "remove-box", Box = split.Id, Tab = tab, Value = tab }, false);
             Require(!send(read, false).Contains("启动.lnk"), "设置仍为已删除的格子加载文件");
             send(new GridHostRequest { Action = "command", Key = "undo" }, false);
             Require(!send(read, false).Contains("启动.lnk"), "撤销删除后重新触发了过期菜单操作");
@@ -2969,6 +3001,7 @@ internal static partial class GridAcceptance
             var box = state.Add("隔离窗口", null);
             box.SetCollapseMode(GridBox.Expanded);
             state.Attach(box.Current().Id, new[] { left, right });
+            box.Tabs.Add(new GridTab { Name = "拆分样本" });
             var json = new JavaScriptSerializer();
             string key = "Manual:" + GridState.NewId();
             box.Current().StackSettings["FileStackMemberOverrides"] = json.Serialize(
@@ -3013,6 +3046,8 @@ internal static partial class GridAcceptance
                 var probe = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(launch);
                 var menu = (Dictionary<string, object>)probe["menu"];
                 var commands = ((System.Collections.IEnumerable)menu["labels"]).Cast<string>().ToArray();
+                Require(commands.Contains("隐藏格子") && commands.Contains("删除整个格子") &&
+                    commands.Contains("移除当前标签") && commands.Contains("解散分组"), "格子菜单缺少分组操作");
                 Require(commands.Any(label => label.Contains("搜索文件和应用")) &&
                     commands.Any(label => label.Contains("搜索格子设置")) &&
                     !commands.Any(label => label.Contains("功能格子")) &&
@@ -3131,6 +3166,24 @@ internal static partial class GridAcceptance
                             (reverse ? b.Left < a.Left : a.Left < b.Left);
                     }, 8000, "横向胶囊栏未在原窗口应用顺序 · " + reverse);
                 }
+                var group = app.Store.State.Boxes[0];
+                var action = new GridRenderRequest { Box = group.Id, Tab = group.Active, Setting = "dissolve",
+                    Value = string.Join(",", group.Tabs.Select(member => member.Id)) };
+                GridRendererSession.ApplySetting(app.Store, action, app.DisplayChoices());
+                app.RefreshAfterSettings();
+                var separate = FindPreviewForm("拆分样本 · 桌面格子", out restoredOwner);
+                Require(restoredOwner == owner && Native.IsWindowVisible(restored), "解散时关闭了原格子或重启了渲染器");
+                app.Undo();
+                Wait(() => { Application.DoEvents(); return !Native.IsWindow(separate); }, 6500, "撤销解散后拆出窗口仍存在");
+                action.Setting = "remove-box";
+                GridRendererSession.ApplySetting(app.Store, action, app.DisplayChoices());
+                app.RefreshAfterSettings();
+                Wait(() => { Application.DoEvents(); return !Native.IsWindow(restored); }, 6500, "删除整组后格子仍显示");
+                app.Undo();
+                FindPreviewForm("原窗改名 · 桌面格子", out restoredOwner);
+                Require(restoredOwner == owner && app.Store.State.Boxes[0].Tabs.Count == 2 &&
+                    File.ReadAllText(left) == "left stack" && File.ReadAllText(right) == "right stack",
+                    "撤销删除整组后没有恢复标签或改变了文件");
                 Require(new Recovery(root).Current() == null, "隔离 WinUI 会话发起了 Explorer 交接");
             }
             finally { app.Stop(true); }

@@ -208,7 +208,7 @@ namespace SoulDesk.DesktopGrid
                         string target = group.Key;
                         if (categories && target.StartsWith("@", StringComparison.Ordinal))
                         {
-                            if (state.Boxes.Count >= 64) throw new InvalidOperationException("格子数量将超过 64 个，请改用已有格子。");
+                            if (state.Boxes.Count >= GridState.MaximumBoxes) throw new InvalidOperationException("格子数量将超过 64 个，请改用已有格子。");
                             target = NewBox(state, target.Substring(1), false).Active;
                         }
                         state.Attach(target, group.Select(row => row.Path));
@@ -337,7 +337,8 @@ namespace SoulDesk.DesktopGrid
                         box.SetCollapseMode(request.Value);
                     }, true);
                     return;
-                case "remove": case "name": case "list": case "icon-size": case "stack": case "sort": case "folder-open": case "opacity":
+                case "remove": case "remove-box": case "dissolve":
+                case "name": case "list": case "icon-size": case "stack": case "sort": case "folder-open": case "opacity":
                 case "position-lock": case "size-lock": case "hidden": case "direction": case "reset-width":
                 case "group-navigation": case "group-title": case "group-wheel": case "group-hover": case "bind":
                     GridRendererSession.ApplySetting(app.Store,

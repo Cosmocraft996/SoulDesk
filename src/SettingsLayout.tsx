@@ -68,7 +68,7 @@ const destinations: Destination[] = [
   { tab: 'appearance', label: '宿主衬底', id: 'widget-backdrop', terms: '组件背景' },
   { tab: 'desktop', label: '侧栏偏好', id: 'panel-preferences', terms: '面板 宽度 遮罩 透明度 滑入 滑出 挂件 双击' },
   { tab: 'grid-general', label: '桌面格子', id: 'grid-status', terms: '启用 暂停 管理 Windows 桌面图标 恢复' },
-  { tab: 'grid-general', label: '我的格子', id: 'grid-boxes', terms: '创建 新建格子 映射目录 重命名 添加桌面项目 选择本机文件 移出引用 删除格子 显示 隐藏 标签 分组 拆分' },
+  { tab: 'grid-general', label: '我的格子', id: 'grid-boxes', terms: '创建 新建格子 映射目录 重命名 添加桌面项目 选择本机文件 移出引用 删除格子 删除整个格子 移除当前标签 解散分组 解散格子 显示 隐藏 拆分' },
   { tab: 'grid-general', label: '格内文件排序', id: 'grid-sorting', terms: '手动排序 拖动排序 文件列表 图标大小' },
   { tab: 'grid-general', label: '单格不透明度', id: 'grid-opacity', terms: '独立不透明度 独立设置 透明度 跟随全局' },
   { tab: 'grid-files', label: '自定义叠放规则', id: 'grid-stack-rules', terms: '堆栈 文件格式 编辑规则 扩展名' },

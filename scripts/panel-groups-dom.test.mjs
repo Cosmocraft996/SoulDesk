@@ -418,6 +418,46 @@ test('格子设置保存中切换分类仍读取新页面，过期回复不再�
   } finally { await f.close(); }
 });
 
+test('格子删除和解散只提交已确认的成员，标签变化时取消原确认', async () => {
+  const f = await fixture({ query: '?tab=grid-general' });
+  const press = label => click(textButton(document, label));
+  const refresh = () => act(async () => window.dispatchEvent(new Event('focus')));
+  const edits = () => f.calls.filter(([name, args]) => name === 'desktop_grid_settings' && args.request.Action === 'box')
+    .map(([, args]) => args.request);
+  try {
+    await press('添加搜索格子');
+    await press('删除格子');
+    assert.match(document.querySelector('.grid-remove').textContent, /保留原文件和目录/);
+    const group = f.grid.Boxes[0];
+    group.Tabs.push({ Id: 't2', Name: '资料', Artwork: {}, Sort: 'manual', List: false });
+    await refresh();
+    assert.equal(textButton(document, '确认移除'), undefined);
+    await press('删除整个格子');
+    assert.match(document.querySelector('.grid-remove').textContent, /全部 2 个标签/);
+    await press('取消');
+    assert.deepEqual(edits(), []);
+    await press('移除当前标签');
+    await press('确认移除');
+    await press('删除整个格子');
+    await press('确认移除');
+    await click(textButton(document.querySelector('.grid-tabs'), '资料'));
+    await press('解散分组');
+    f.gridGate = request => {
+      if (request.Key === 'dissolve') f.grid.Boxes.push({ ...group, Id: 'new', Active: 't2', Name: '资料',
+        Tabs: group.Tabs.splice(1) });
+    };
+    await press('确认解散');
+    assert.equal(button('当前标签名称').value, '资料');
+    assert.equal(document.querySelector('.grid-boxes [aria-pressed="true"]').title, '资料');
+    await press('删除格子');
+    await press('确认移除');
+    assert.deepEqual(edits().map(r => [r.Key, r.Box, r.Tab, r.Value]), [
+      ['remove', 'g1', 't1', 't1,t2'], ['remove-box', 'g1', 't1', 't1,t2'],
+      ['dissolve', 'g1', 't2', 't1,t2'], ['remove-box', 'new', 't2', 't2'],
+    ]);
+  } finally { await f.close(); }
+});
+
 test('格子管理内完成新建、选择、归类和移除确认，菜单定向到原格子', async () => {
   const f = await fixture({ query: '?tab=grid-general' });
   const press = label => click(textButton(document, label));
@@ -452,7 +492,7 @@ test('格子管理内完成新建、选择、归类和移除确认，菜单定�
     assert.ok(textButton(document, '确认移除'));
     await click(document.querySelector('.grid-boxes [title="资料"]'));
     assert.equal(textButton(document, '确认移除'), undefined);
-    assert.ok(!requests().some(request => request.Key === 'remove'));
+    assert.ok(!requests().some(request => request.Key === 'remove' || request.Key === 'remove-box'));
     f.grid.Focus = { Key: 'appearance', Box: 'g2', Tab: 't2' };
     await act(async () => window.dispatchEvent(new Event('focus')));
     assert.equal(button('当前标签名称').value, '工具');
@@ -665,6 +705,8 @@ test('格子搜索能定位单格、快照和撤销，不展示未接入的上�
     assert.ok(button('定时快照间隔'));
     await click((await search('独立不透明度'))[0]);
     assert.equal(document.activeElement.id, 'grid-opacity');
+    await click((await search('解散分组'))[0]);
+    assert.equal(document.activeElement.id, 'grid-boxes');
     await click((await search('保存快照'))[0]);
     assert.ok(textButton(document, '保存快照'));
     assert.doesNotMatch(document.body.textContent, /暂未接入|云备份/);
