@@ -164,7 +164,9 @@ namespace SoulDesk.DesktopGrid
         private GridRendererSession renderer;
         private DesktopFileChanges fileChanges;
         private DesktopFolderView desktopView;
-        private bool filterFailed;
+        private HashSet<string> confirmedExclusions;
+        private DateTime retryFilterAt;
+        private int filterRetrySeconds;
         private readonly List<GridSurface> surfaces = new List<GridSurface>();
         private readonly DesktopFileTracker tracked = new DesktopFileTracker();
         private List<DesktopItem> icons = new List<DesktopItem>();
@@ -471,7 +473,7 @@ namespace SoulDesk.DesktopGrid
             try
             {
                 shell = candidate;
-                filterFailed = false;
+                ClearFilterRetry();
                 icons = ShellDesktop.Files();
                 tracked.Reset(icons, Store.State.AutoSort);
                 topology = attachedTopology = Topology();
@@ -514,20 +516,19 @@ namespace SoulDesk.DesktopGrid
         }
 
         // 没有真实桌面引用时不接管任何桌面项目。映射目录、搜索格子和其他文件引用也不影响桌面。
-        private void UpdateDesktopFilter()
+        private void UpdateDesktopFilter(HashSet<string> excluded)
         {
-            if (!enabled || Isolated || shell == null || lease == null || filterFailed) return;
-            var excluded = DesktopFolderView.Exclusions(Store.State.Tabs(), ShellDesktop.Folders());
-            if (excluded.Count == 0)
+            if (excluded.Count == 0 || !icons.Any(item => excluded.Contains(item.Id)))
             {
                 CloseDesktopFilter(true);
+                ClearFilterRetry();
                 return;
             }
+            if (DateTime.UtcNow < retryFilterAt) return;
             try
             {
                 if (desktopView == null)
                 {
-                    if (!icons.Any(item => excluded.Contains(item.Id))) return;
                     desktopView = new DesktopFolderView();
                     owner.WallpaperChanged = false;
                     desktopView.PrepareDesktop(shell.View, excluded);
@@ -539,7 +540,11 @@ namespace SoulDesk.DesktopGrid
 
         private void PrepareDesktopFilter()
         {
-            if (desktopView == null) return;
+            if (desktopView == null)
+            {
+                if (filterRetrySeconds > 0 && DateTime.UtcNow >= retryFilterAt) Render();
+                return;
+            }
             try
             {
                 if (owner.WallpaperChanged)
@@ -549,23 +554,40 @@ namespace SoulDesk.DesktopGrid
                 }
                 if (desktopView.Loading)
                 {
-                    if (desktopView.Ready()) desktopView.Present(owner.Handle);
+                    if (!desktopView.Ready()) return;
+                    desktopView.Present(owner.Handle);
                 }
-                else if (topologyTicks == 0 && !DesktopFolderView.Active(lease))
+                bool changed = !ReferenceEquals(confirmedExclusions, desktopView.Excluded);
+                if ((changed || topologyTicks == 0) && !DesktopFolderView.Active(lease))
                     throw new InvalidOperationException("Windows 文件视图已经失效。");
+                // 守护进程确认新视图后才让出原列表。在此之前，新加入的项目仍只显示在桌面。
+                if (!changed || Native.IsWindowVisible(lease.Desktop.Hwnd)) return;
+                confirmedExclusions = desktopView.Excluded;
+                ClearFilterRetry();
             }
             catch (Exception error) { FallbackToExplorer(error); }
+            Render();
+        }
+
+        private void ClearFilterRetry()
+        {
+            if (filterRetrySeconds > 0 && enabled)
+                Report("桌面格子已启用");
+            filterRetrySeconds = 0;
+            retryFilterAt = DateTime.MinValue;
         }
 
         private void FallbackToExplorer(Exception error)
         {
-            filterFailed = true;
+            filterRetrySeconds = Math.Min(30, Math.Max(2, filterRetrySeconds * 2));
+            retryFilterAt = DateTime.UtcNow.AddSeconds(filterRetrySeconds);
             CloseDesktopFilter(false);
-            Report("未能筛选 Windows 桌面，原图标仍保留 · " + error.Message);
+            Report("桌面项目暂留在原处，将自动重试 · " + error.Message);
         }
 
         private void CloseDesktopFilter(bool save)
         {
+            confirmedExclusions = null;
             if (desktopView == null) return;
             var closing = desktopView;
             desktopView = null;
@@ -701,7 +723,7 @@ namespace SoulDesk.DesktopGrid
                     reconnectUntil = DateTime.MinValue;
                     owner.ReplaceShortcut(false, Options.VisibilityShortcut, true, null);
                     Status = "桌面格子已启用";
-                    ShowSurfaces();
+                    Render();
                     manager.RefreshState();
                 }
                 if (desired && preparing != null && preparing.ElapsedMilliseconds > 55000)
@@ -793,6 +815,19 @@ namespace SoulDesk.DesktopGrid
                 {
                     icons = ShellDesktop.Files();
                     changed = tracked.Update(icons);
+                    if (desktopView != null && confirmedExclusions != null)
+                    {
+                        try
+                        {
+                            var retained = desktopView.RecheckFilter();
+                            if (retained != null)
+                            {
+                                confirmedExclusions = retained;
+                                changed = true;
+                            }
+                        }
+                        catch (Exception error) { FallbackToExplorer(error); changed = true; }
+                    }
                 }
                 if (AutoSort() || changed) Render();
                 foreach (var surface in surfaces) surface.RefreshMappedFolder();
@@ -1237,6 +1272,9 @@ namespace SoulDesk.DesktopGrid
                     tracked.Reset(icons, Store.State.AutoSort);
                 }
                 tracked.Assigned(Store.State.Tabs().SelectMany(tab => tab.Items));
+                var desktop = shell == null ? null : new HashSet<string>(ShellDesktop.Folders(), StringComparer.OrdinalIgnoreCase);
+                var excluded = desktop == null ? null : DesktopFolderView.Exclusions(Store.State.Tabs(), desktop);
+                if (enabled && excluded != null && lease != null) UpdateDesktopFilter(excluded);
                 var displays = DisplayChoices();
                 var projections = renderer == null ? null : new List<GridRenderBox>();
                 foreach (var item in GridLayout.Place(Store.State, displays, topology, initialBounds, Options.OfflineDisplay))
@@ -1254,28 +1292,20 @@ namespace SoulDesk.DesktopGrid
                 if (renderer != null)
                 {
                     // 暂时消失的桌面快捷方式只从当前画面移除，不清除布局中的引用。
-                    var desktop = Isolated ? null : new HashSet<string>(ShellDesktop.Folders(), StringComparer.OrdinalIgnoreCase);
                     var references = Store.State.Tabs().SelectMany(tab => tab.Items)
                         .Where(path => desktop == null || !desktop.Contains(Path.GetDirectoryName(path)) || tracked.Contains(path));
-                    renderer.Publish(projections, icons.Select(item => item.Id).Concat(references).Where(TestPath), enabled && !QuickHidden,
+                    var files = icons.Select(item => item.Id).Concat(references).Where(TestPath);
+                    if (excluded != null)
+                        files = DesktopFolderView.AvailableFiles(files, excluded, confirmedExclusions);
+                    renderer.Publish(projections, files, enabled && !QuickHidden,
                         Store.State.DefaultCollapseMode, displays, Store.State.CapsuleBar,
                         Store.State.CapsuleSpacing, Store.State.CoordinatedMove, Store.State.StackRules.ToArray(),
                         Store.State.Preferences, Store.State.CapsuleOrder.ToArray());
                 }
-                if (enabled)
-                    ShowSurfaces();
+                if (enabled && !QuickHidden)
+                    foreach (var item in surfaces) item.ShowSurface();
             }
             finally { rebuilding = false; }
-        }
-
-        private void ShowSurfaces()
-        {
-            if (!QuickHidden)
-            {
-                if (renderer != null) renderer.SetVisible();
-                foreach (var item in surfaces) item.ShowSurface();
-            }
-            UpdateDesktopFilter();
         }
 
         private void ClearSurfaces()

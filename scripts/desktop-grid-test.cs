@@ -2732,6 +2732,13 @@ internal static partial class GridAcceptance
         var folders = new[] { user, shared };
         var excluded = DesktopFolderView.Exclusions(new[] { ordinary, mapping, search }, folders);
         Require(excluded.SetEquals(new[] { first }) && !excluded.Contains(second), "筛选混淆同名文件或排除了映射目录");
+        var paths = new[] { first, second, ordinary.Items[1] };
+        var both = new HashSet<string>(new[] { first, second }, StringComparer.OrdinalIgnoreCase);
+        Require(DesktopFolderView.AvailableFiles(paths, excluded, null).SequenceEqual(paths.Skip(1)) &&
+            DesktopFolderView.AvailableFiles(paths, both, excluded).SequenceEqual(new[] { first, paths[2] }) &&
+            DesktopFolderView.AvailableFiles(paths, both, both).SequenceEqual(paths) &&
+            DesktopFolderView.AvailableFiles(paths, both, null).SequenceEqual(paths.Skip(2)) &&
+            ordinary.Items.SequenceEqual(new[] { first, paths[2] }), "筛选交接或失败时重复显示，或破坏了原路径引用");
         Require(DesktopFolderView.Exclusions(new[] { mapping, search }, folders).Count == 0,
             "未引用桌面项目时仍创建了替代视图");
         var recovery = new Recovery(root);
@@ -2901,7 +2908,15 @@ internal static partial class GridAcceptance
         {
             surface.BackColor = Color.FromArgb(29, 73, 121);
             SetFolderBackground(surface, surface.BackColor);
-            surface.PrepareFixture(root, exclude(document));
+            // 首次 Shell 枚举已开始，但控制器尚未取得 View 时又有项目入格。
+            surface.PrepareFixture(root, exclude(shortcut));
+            var firstPass = Stopwatch.StartNew();
+            while (firstPass.ElapsedMilliseconds < 360)
+            {
+                Application.DoEvents();
+                Thread.Sleep(15);
+            }
+            surface.ChangeFilter(exclude(document));
             Action<int> ready = count => Wait(() =>
             {
                 Application.DoEvents();
@@ -2970,6 +2985,24 @@ internal static partial class GridAcceptance
             VerifyFolderBackground(surface);
             var refreshed = ShellIcons.Layout.Capture(items);
             Require(!refreshed.Positions.ContainsKey(shortcut) && refreshed.Positions.ContainsKey(added), "系统刷新后丢失过滤或未显示新增文件");
+            Require(surface.RecheckFilter() == null && !surface.Loading, "没有重复图标时不应重刷列表");
+            // 模拟系统更新后同路径项目已在列表中，而排除名单没有再发生变化。
+            surface.Excluded.Add(added);
+            var retained = surface.RecheckFilter();
+            Require(retained != null && retained.SetEquals(new[] { shortcut }), "修复重复显示时影响了其他已入格的项目");
+            ready(2);
+            var repaired = ShellIcons.Layout.Capture(items);
+            Require(!repaired.Positions.ContainsKey(added) && !repaired.Positions.ContainsKey(shortcut) &&
+                repaired.Positions.ContainsKey(other) && repaired.Positions.ContainsKey(document) &&
+                surface.View == view, "重新筛选影响了格外项目或重建了系统视图");
+            // 使用同一个快捷方式的副本模拟软件在原位置重新安装。只替换隔离目录内的测试样本。
+            string replacement = Path.Combine(root, "更新中的快捷方式.lnk");
+            File.Copy(shortcut, replacement);
+            File.Replace(replacement, shortcut, null);
+            view.Refresh();
+            ready(2);
+            Require(!ShellIcons.Layout.Capture(items).Positions.ContainsKey(shortcut) &&
+                surface.RecheckFilter() == null, "更新后相同路径的快捷方式仍同时出现在桌面");
             surface.ChangeFilter(new HashSet<string>());
             ready(4);
             Require(ShellIcons.Layout.Capture(items).Positions.ContainsKey(shortcut), "释放后未恢复原始快捷方式");
