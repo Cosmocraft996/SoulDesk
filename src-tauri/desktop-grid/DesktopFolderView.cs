@@ -73,7 +73,7 @@ namespace SoulDesk.DesktopGrid
         private readonly DesktopItemFilter filter = new DesktopItemFilter();
         private readonly Stopwatch loading = new Stopwatch();
         private IExplorerBrowser browser;
-        private bool initialized, listening, refreshPending;
+        private bool initialized, listening, refreshPending, retriedStaleView;
         private IntPtr list, shellWindow;
         private FolderBackground background;
         private Bitmap wallpaper;
@@ -223,13 +223,6 @@ namespace SoulDesk.DesktopGrid
                 StringComparer.OrdinalIgnoreCase);
         }
 
-        // 仅限制发送给格子界面的文件清单。布局中的原始引用保留，恢复筛选后自动显示。
-        internal static IEnumerable<string> AvailableFiles(IEnumerable<string> files, HashSet<string> excluded,
-            HashSet<string> confirmed)
-        {
-            return files.Where(path => !excluded.Contains(path) || (confirmed != null && confirmed.Contains(path)));
-        }
-
         internal void PrepareDesktop(WindowIdentity desktop, HashSet<string> excluded)
         {
             source = desktop;
@@ -319,9 +312,17 @@ namespace SoulDesk.DesktopGrid
             }
             filter.Excluded = excluded;
             loading.Restart();
+            retriedStaleView = false;
             // BrowseToIDList 已开始枚举时 GetCurrentView 可能还没返回。拿到视图后再用最新名单刷新。
             refreshPending = View == null;
             if (!refreshPending) View.Refresh();
+        }
+
+        private bool MatchesFilter(ShellIcons.Layout shown)
+        {
+            if (shown.Positions.Keys.Any(filter.Excluded.Contains)) return false;
+            return original == null || !original.Positions.Keys.Any(id => !filter.Excluded.Contains(id) &&
+                !shown.Positions.ContainsKey(id) && (!References.IsLocalPath(id) || File.Exists(id) || Directory.Exists(id)));
         }
 
         internal bool Ready()
@@ -346,10 +347,18 @@ namespace SoulDesk.DesktopGrid
                     return false;
                 }
                 var shown = TryCaptureLayout();
-                if (shown == null || shown.Positions.Keys.Any(filter.Excluded.Contains)) return false;
-                if (original != null && original.Positions.Keys.Any(id => !filter.Excluded.Contains(id) &&
-                    !shown.Positions.ContainsKey(id) && (!References.IsLocalPath(id) || File.Exists(id) || Directory.Exists(id))))
+                if (shown == null) return false;
+                if (!MatchesFilter(shown))
+                {
+                    // 拖放结束时 Shell 可能仍在返回上一次枚举的结果。给正常异步刷新留出时间，
+                    // 然后用当前名单重筛一次，不重建窗口，也不延长本轮交接的超时。
+                    if (!retriedStaleView && loading.ElapsedMilliseconds >= 750)
+                    {
+                        retriedStaleView = true;
+                        View.Refresh();
+                    }
                     return false;
+                }
                 list = Native.FindWindowEx(shellWindow, IntPtr.Zero, "SysListView32", null);
                 if (list == IntPtr.Zero) return false;
                 PrepareBackground();
@@ -365,7 +374,7 @@ namespace SoulDesk.DesktopGrid
                 }
                 background.Verify(list);
                 var placed = TryCaptureLayout();
-                if (placed == null || placed.Positions.Keys.Any(filter.Excluded.Contains)) return false;
+                if (placed == null || !MatchesFilter(placed)) return false;
                 if (baseline == null) baseline = placed;
                 else
                     foreach (var pair in placed.Positions)

@@ -14,6 +14,16 @@ namespace SoulDesk.DesktopGrid
         internal GridDisplayInfo Display;
         internal bool Offline;
 
+        // 只裁剪送到窗口的成员。原布局、拖入许可和格内顺序不随桌面交接改变。
+        internal GridRenderBox WithoutPending(HashSet<string> pending)
+        {
+            if (!Box.Tabs.Any(tab => tab.Items.Any(pending.Contains))) return this;
+            var copy = (GridRenderBox)MemberwiseClone();
+            copy.Box = LocalJson.Copy(Box);
+            foreach (var tab in copy.Box.Tabs) tab.Items.RemoveAll(pending.Contains);
+            return copy;
+        }
+
         internal static GridRenderBox At(GridBox box, Rectangle bounds, Size? logicalSize = null)
         {
             return new GridRenderBox
@@ -54,6 +64,7 @@ namespace SoulDesk.DesktopGrid
         public string Completed;
         public string LastAction;
         public string[] Accepted = new string[0];
+        public bool DesktopDropPending;
         public string Error;
     }
 
@@ -119,11 +130,17 @@ namespace SoulDesk.DesktopGrid
         private readonly string stateFile;
         private readonly string requestFile;
         private readonly GridRenderState state = new GridRenderState();
+        private readonly Func<IEnumerable<string>> readDesktopFiles;
+        private GridRenderBox[] layoutBoxes;
+        private HashSet<string> desktopReferences;
+        private long layoutRevision;
         private Process renderer;
         private string publishedSettingsReply;
 
-        internal GridRendererSession(string root, WindowIdentity desktopLayer = null, bool settingsOnly = false)
+        internal GridRendererSession(string root, WindowIdentity desktopLayer = null, bool settingsOnly = false,
+            Func<IEnumerable<string>> readDesktopFiles = null)
         {
+            this.readDesktopFiles = readDesktopFiles;
             using (var process = Process.GetCurrentProcess())
             {
                 state.OwnerPid = process.Id;
@@ -200,6 +217,7 @@ namespace SoulDesk.DesktopGrid
             state.Revision++;
             try { LocalJson.Write(stateFile, state); }
             catch { state.Visible = !visible; state.Revision--; throw; }
+            layoutRevision = state.Revision;
         }
 
         internal void PublishSettings(GridState preferences, bool isolated, bool focus = false, string page = null,
@@ -239,10 +257,10 @@ namespace SoulDesk.DesktopGrid
         internal void Publish(IEnumerable<GridRenderBox> boxes, IEnumerable<string> files, bool visible,
             string defaultCollapseMode = GridBox.Smart, GridDisplayInfo[] displays = null,
             string capsuleBar = null, int capsuleSpacing = 8, bool coordinatedMove = true, GridStackRule[] stackRules = null,
-            Dictionary<string, string> preferences = null, string[] capsuleOrder = null)
+            Dictionary<string, string> preferences = null, string[] capsuleOrder = null,
+            HashSet<string> desktopItems = null, HashSet<string> confirmed = null)
         {
-            state.Boxes = boxes.ToArray();
-            state.Files = files.Where(References.IsLocalPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            layoutBoxes = boxes.ToArray();
             state.Visible = visible;
             state.DefaultCollapseMode = defaultCollapseMode;
             state.Displays = displays ?? new GridDisplayInfo[0];
@@ -252,6 +270,31 @@ namespace SoulDesk.DesktopGrid
             state.CoordinatedMove = coordinatedMove;
             state.StackRules = stackRules ?? new GridStackRule[0];
             state.Preferences = preferences ?? new Dictionary<string, string>();
+            PublishDesktopFiles(files, desktopItems, confirmed);
+            layoutRevision = state.Revision;
+        }
+
+        // 目录通知可以先于拖放请求送达。用最新路径校验请求，保留原来指向的格子和标签。
+        internal void PublishDesktopFiles(IEnumerable<string> files, HashSet<string> desktopItems, HashSet<string> confirmed)
+        {
+            desktopReferences = desktopItems;
+            state.Files = files.Where(References.IsLocalPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            PublishDesktopVisibility(confirmed);
+        }
+
+        // Windows 的筛选确认只改变可见成员，不改变文件许可，也不作废正在途中的拖放。
+        internal void PublishDesktopVisibility(HashSet<string> confirmed)
+        {
+            state.Boxes = layoutBoxes;
+            state.DesktopDropPending = false;
+            if (desktopReferences != null && desktopReferences.Count > 0)
+            {
+                var pending = new HashSet<string>(desktopReferences, StringComparer.OrdinalIgnoreCase);
+                if (confirmed != null) pending.ExceptWith(confirmed);
+                state.DesktopDropPending = state.LastAction == "group" && pending.Overlaps(state.Accepted);
+                if (pending.Count != 0)
+                    state.Boxes = layoutBoxes.Select(box => box.WithoutPending(pending)).ToArray();
+            }
             state.Revision++;
             LocalJson.Write(stateFile, state);
         }
@@ -270,6 +313,7 @@ namespace SoulDesk.DesktopGrid
             state.Completed = request.Id;
             state.LastAction = request.Action != null && request.Action.Length < 32 ? request.Action : null;
             state.Accepted = new string[0];
+            state.DesktopDropPending = false;
             state.Error = null;
             try
             {
@@ -287,7 +331,9 @@ namespace SoulDesk.DesktopGrid
         private bool Apply(GridStore store, GridRenderRequest request, string topology,
             Func<GridBox, Rectangle, GridPosition> locate, Action<string, string> show)
         {
-            if (!state.Visible || request.Revision != state.Revision)
+            bool membership = request.Action == "group" || request.Action == "transfer" || request.Action == "release";
+            long oldestRevision = membership ? layoutRevision : state.Revision;
+            if (!state.Visible || request.Revision < oldestRevision || request.Revision > state.Revision)
                 throw new InvalidOperationException("格子已更新，请重新操作。");
             if (state.SettingsOnly)
                 return ApplySettingsRequest(store, request, state.Isolated, state.Displays, show);
@@ -596,7 +642,7 @@ namespace SoulDesk.DesktopGrid
             return true;
         }
 
-        private static string[] ApplyMembers(GridStore store, GridRenderRequest request, string[] allowedFiles)
+        private string[] ApplyMembers(GridStore store, GridRenderRequest request, string[] allowedFiles)
         {
             var tab = store.State.Tabs().SingleOrDefault(item => item.Id == request.Tab);
             if (tab == null || !tab.AcceptsReferences || request.Paths == null ||
@@ -606,6 +652,9 @@ namespace SoulDesk.DesktopGrid
             var allowed = new HashSet<string>(request.Action == "group" ? allowedFiles.AsEnumerable() : tab.Items,
                 StringComparer.OrdinalIgnoreCase);
             var items = request.Paths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            // 新建、重命名的图标可能比目录通知先到。仅由控制器重新列举桌面，整批验证后再改布局。
+            if (request.Action == "group" && readDesktopFiles != null && items.Any(item => !allowed.Contains(item)))
+                allowed.UnionWith(readDesktopFiles());
             if (items.Any(item => !allowed.Contains(item)))
                 throw new InvalidOperationException("项目已不在当前格子或桌面列表。");
             if (request.Action == "group")

@@ -79,13 +79,15 @@ namespace SoulDesk.DesktopGrid
         private static void Replace(string pending, string path, string backup)
         {
             // 共享冲突或系统暂时无法移走旧文件时，两份文件仍在原位。只重试同一次原子替换。
+            // 拖放保存布局还要轮换备份，给旧文件的占用者多两次释放机会，不延长心跳等会话写入。
+            int retries = backup == null ? 3 : 5;
             for (int attempt = 0; ; attempt++)
             {
                 try { File.Replace(pending, path, backup, true); return; }
                 catch (IOException error)
                 {
                     int code = error.HResult & 0xffff;
-                    if (attempt >= 3 || (code != 32 && code != 33 && code != 1175)) throw;
+                    if (attempt >= retries || (code != 32 && code != 33 && code != 1175)) throw;
                     System.Threading.Thread.Sleep(12 << attempt);
                 }
             }

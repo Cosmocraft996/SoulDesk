@@ -440,6 +440,35 @@ diff --git a/src/DeskBox/Services/WidgetGroupMenuBuilder.cs b/src/DeskBox/Servic
      private static async Task TryExecuteAsync(
          Func<Task<bool>> operation,
          string description)
+diff --git a/src/DeskBox/Helpers/NativeDropTarget.cs b/src/DeskBox/Helpers/NativeDropTarget.cs
+--- a/src/DeskBox/Helpers/NativeDropTarget.cs
++++ b/src/DeskBox/Helpers/NativeDropTarget.cs
+@@ -1434,6 +1434,25 @@
+         return TryQueryFormat(pDataObj, s_fileGroupDescriptorFormat, TYMED_HGLOBAL, -1);
+     }
+
++#if SOULDESK_GRID_PREVIEW
++    // 仅在放下时取 Windows 的原始文件列表。不要把 .lnk 转成目标程序，也不接管拖放源。
++    internal static IReadOnlyList<string> ReadReferenceFiles(Windows.ApplicationModel.DataTransfer.DataPackageView data)
++    {
++        nint view = WinRT.MarshalInspectable<Windows.ApplicationModel.DataTransfer.DataPackageView>.FromManaged(data);
++        nint source = 0;
++        try
++        {
++            var iid = typeof(System.Runtime.InteropServices.ComTypes.IDataObject).GUID;
++            if (view == 0 || Marshal.QueryInterface(view, in iid, out source) < 0) return [];
++            return TryExtractHDropPathHints(source);
++        }
++        finally
++        {
++            if (source != 0) Marshal.Release(source);
++            WinRT.MarshalInspectable<Windows.ApplicationModel.DataTransfer.DataPackageView>.DisposeAbi(view);
++        }
++    }
++#endif
+     private static IReadOnlyList<string> TryExtractHDropPathHints(
+         IntPtr pDataObj)
+     {
 diff --git a/src/DeskBox/Services/WidgetLayerService.cs b/src/DeskBox/Services/WidgetLayerService.cs
 --- a/src/DeskBox/Services/WidgetLayerService.cs
 +++ b/src/DeskBox/Services/WidgetLayerService.cs
@@ -697,28 +726,28 @@ index 9549021..8971ce6 100644
          _nativeFileDropSubclassProc ??= CallbackDepth.WrapSubclassProc(NativeFileDropSubclassProc);
          if (!_isNativeFileDropSubclassInstalled)
          {
-@@ -480,6 +484,11 @@ public sealed partial class ContentWidgetWindow
+@@ -480,6 +484,12 @@ public sealed partial class ContentWidgetWindow
          _lastXamlFileDropUtc = DateTimeOffset.UtcNow;
          CancelPendingNativeFileDropFallback();
          StopGroupFileDropTracking(disposeCachedBatch: true);
 +#if SOULDESK_GRID_PREVIEW
 +        // 内容或边缘都可能在胶囊展开时失去 Drop。根窗口使用同一处理器，事件只消费一次。
-+        if (ReferenceGridPreview.Current?.Renderer is not null && CurrentContent is FileWidgetContentAdapter file)
++        if (ReferenceGridPreview.Current?.Renderer is not null && CurrentContent is FileWidgetContentAdapter file &&
++            !(e.Handled && file.IsInternalReorderDrag(e.DataView)))
 +            _ = FileSurfaceContent.ApplyReferenceHostDropAsync(file, e);
 +#endif
      }
  
      private void BeginGroupFileDropTracking(DataPackageView dataView)
-@@ -647,6 +656,15 @@ public sealed partial class ContentWidgetWindow
+@@ -647,6 +657,14 @@ public sealed partial class ContentWidgetWindow
          {
              if (CurrentContent is FileWidgetContentAdapter file)
              {
 +#if SOULDESK_GRID_PREVIEW
 +                if (ReferenceGridPreview.Current?.Renderer is not null)
 +                {
-+                    if (file.ViewModel.MappedFolderPath is null)
-+                        await file.ViewModel.ImportPathsAsync(batch.Files.Where(item => !item.ForceManagedCopy)
-+                            .Select(item => item.Path));
++                    if (file.ViewModel.MappedFolderPath is null && batch.Files.All(item => !item.ForceManagedCopy))
++                        await file.ViewModel.ImportPathsAsync(batch.Files.Select(item => item.Path));
 +                    return;
 +                }
 +#endif
@@ -1550,10 +1579,10 @@ index 6bb1355..2137dd6 100644
              CompleteCompactArrangementDrag();
 diff --git a/src/DeskBox/App.ReferenceGridPreview.cs b/src/DeskBox/App.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..d1654a8
+index 0000000..e88c75a
 --- /dev/null
 +++ b/src/DeskBox/App.ReferenceGridPreview.cs
-@@ -0,0 +1,557 @@
+@@ -0,0 +1,559 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Contracts;
 +using DeskBox.Controls.WidgetContents;
@@ -1670,6 +1699,8 @@ index 0000000..d1654a8
 +            {
 +                foreach (var entry in _referenceWindows.Where(entry => entry.Window.Config.Name is "图标拖排" or "列表拖排"))
 +                    await ((FileWidgetContentAdapter)entry.Content).RequireSurface().VerifyReferenceReorderAsync();
++                foreach (var entry in _referenceWindows.Where(entry => entry.Window.Config.Name == "拖入样本"))
++                    await ((FileWidgetContentAdapter)entry.Content).RequireSurface().VerifyReferenceDropAsync(preview);
 +                if (isolated.Refresh())
 +                    await SetReferenceWindowsAsync(ReferenceDefinitions(isolated.State));
 +            }
@@ -2166,10 +2197,10 @@ new file mode 100644
 +#endif
 diff --git a/src/DeskBox/Services/ReferenceGridPreview.cs b/src/DeskBox/Services/ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..48e85cb
+index 0000000..9947538
 --- /dev/null
 +++ b/src/DeskBox/Services/ReferenceGridPreview.cs
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,399 @@
 +#if SOULDESK_GRID_PREVIEW
 +using System.Text.Json;
 +using DeskBox.Controls;
@@ -2400,6 +2431,17 @@ index 0000000..48e85cb
 +        (UsesDesktop || IsFixtureLocation(candidate)) &&
 +        (Renderer is null || Path.IsPathFullyQualified(candidate) && Renderer.Contains(candidate));
 +
++    // 拖放可能早于目录变更通知。这里只准提交候选，能否加入仍由宿主重新列举后决定。
++    internal bool CanRequestDrop(string path)
++    {
++        if (IsFixturePath(path)) return true;
++        if (!UsesDesktop || Renderer is null || !Path.IsPathFullyQualified(path)) return false;
++        var parent = Path.GetDirectoryName(path);
++        return !string.IsNullOrEmpty(parent) &&
++            (Paths.Equals(parent, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)) ||
++             Paths.Equals(parent, Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory)));
++    }
++
 +    private bool IsFixtureLocation(string candidate)
 +    {
 +        if (!Path.IsPathFullyQualified(candidate))
@@ -2459,8 +2501,8 @@ index 0000000..48e85cb
 +    {
 +        if (Renderer is null)
 +            return Task.FromResult(Attach(group, files, index));
-+        var paths = files.Where(IsFixturePath).Select(Path.GetFullPath).Distinct(Paths).ToArray();
-+        if (paths.Length == 0)
++        var paths = files.Select(Path.GetFullPath).Distinct(Paths).ToArray();
++        if (paths.Length == 0 || !paths.All(CanRequestDrop))
 +            return Task.FromResult<IReadOnlyList<string>>([]);
 +        return Renderer.SubmitAsync("group", group, paths, before, cancellationToken, displayOrder);
 +    }
@@ -2560,7 +2602,7 @@ index 0000000..48e85cb
 +#endif
 diff --git a/src/DeskBox/Services/ReferenceGridRenderer.cs b/src/DeskBox/Services/ReferenceGridRenderer.cs
 new file mode 100644
-index 0000000..c1be077
+index 0000000..74cc337
 --- /dev/null
 +++ b/src/DeskBox/Services/ReferenceGridRenderer.cs
 @@ -0,0 +1,237 @@
@@ -2603,7 +2645,7 @@ index 0000000..c1be077
 +        DisplayInfo[]? Displays, string? CapsuleBar, int CapsuleSpacing, bool CoordinatedMove, StackRule[]? StackRules,
 +        bool SettingsOnly, bool Isolated, bool AutoSort, bool IncludePublic, bool SearchIndexed, string? EverythingCli,
 +        long SettingsFocus, string? SettingsPage, Dictionary<string, string>? Preferences, Preference[]? PreferenceRows, string? NewWidgetMonitor,
-+        string[]? CapsuleOrder = null);
++        string[]? CapsuleOrder = null, bool DesktopDropPending = false);
 +
 +    private readonly string _directory;
 +    private readonly SemaphoreSlim _submissions = new(1);
@@ -2918,10 +2960,10 @@ index 0000000..9f10f23
 +#endif
 diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..98ad26f
+index 0000000..746ba30
 --- /dev/null
 +++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,406 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Models;
 +using DeskBox.Services;
@@ -3083,21 +3125,46 @@ index 0000000..98ad26f
 +    private void ReferenceFailure(Exception error)
 +    {
 +        App.Log($"格子文件引用操作未完成 {error.Message}");
-+        if (!_isDisposed) ShowFeedback(new WidgetFeedbackRequest("操作未完成，请刷新格子后重试。", WidgetFeedbackSeverity.Warning));
++        string message = error switch
++        {
++            OperationCanceledException => "尚未收到保存确认，请在格子管理中核对。",
++            InvalidOperationException => error.Message,
++            _ => "格子操作未完成，请检查原文件是否仍可访问。"
++        };
++        if (!_isDisposed) ShowFeedback(new WidgetFeedbackRequest(message, WidgetFeedbackSeverity.Warning));
++    }
++
++    private async Task NotifyPendingDropAsync(string[] paths)
++    {
++        // 正常交接不提示。只有同一批路径已保存、但 Windows 仍未让出图标时才提醒。
++        await Task.Delay(2000);
++        if (_isDisposed || ReferenceGridPreview.Current?.Renderer?.State is not
++            { Visible: true, Closing: false, DesktopDropPending: true } state ||
++            !state.Accepted.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return;
++        ShowFeedback(new WidgetFeedbackRequest("已保存到格子，正在等待 Windows 更新桌面。", WidgetFeedbackSeverity.Info));
 +    }
 +
 +    private static DataPackageOperation ReferenceEffect(DataPackageOperation allowed) =>
 +        allowed.HasFlag(DataPackageOperation.Link) ? DataPackageOperation.Link :
 +        allowed.HasFlag(DataPackageOperation.Copy) ? DataPackageOperation.Copy : DataPackageOperation.None;
 +
++    private static bool HasReferenceFiles(DataPackageView data) =>
++        data.Contains("FileDrop") || data.Contains(StandardDataFormats.StorageItems);
++
++    private static DataPackageOperation ReferenceDropEffect(DataPackageView data, DataPackageOperation allowed,
++        WidgetViewModel model)
++    {
++        if (model.MappedFolderPath is not null || ReferenceGridPreview.Current is not { } workspace)
++            return DataPackageOperation.None;
++        var paths = GetPackagePaths(data);
++        bool supported = paths.Length > 0 ? paths.All(workspace.CanRequestDrop) :
++            HasReferenceFiles(data) || allowed.HasFlag(DataPackageOperation.Link) && data.Contains(StandardDataFormats.Text);
++        return supported ? ReferenceEffect(allowed) : DataPackageOperation.None;
++    }
++
 +    internal static void SetReferenceDropEffect(DragEventArgs args, WidgetViewModel model)
 +    {
-+        var paths = GetPackagePaths(args.DataView);
-+        bool supported = ReferenceGridPreview.Current is { } workspace && paths.Any(workspace.IsFixturePath) ||
-+            paths.Length == 0 && (args.DataView.Contains(StandardDataFormats.StorageItems) ||
-+                args.AllowedOperations.HasFlag(DataPackageOperation.Link) && args.DataView.Contains(StandardDataFormats.Text));
-+        args.AcceptedOperation = supported && model.MappedFolderPath is null
-+            ? ReferenceEffect(args.AllowedOperations) : DataPackageOperation.None;
++        args.AcceptedOperation = ReferenceDropEffect(args.DataView, args.AllowedOperations, model);
 +        args.DragUIOverride.Caption = args.AcceptedOperation == DataPackageOperation.None ? "" : "添加到格子";
 +        args.Handled = true;
 +    }
@@ -3185,7 +3252,7 @@ index 0000000..98ad26f
 +    {
 +        if (file.Surface is { } surface && surface._activeDragSourcePaths.Length > 0)
 +            return surface.ApplyReferenceDropAsync(args);
-+        return ImportReferenceDropAsync(file.ViewModel, args, null);
++        return ImportReferenceDropAsync(file.ViewModel, args, null, file.Surface);
 +    }
 +
 +    private async Task ApplyReferenceDropAsync(DragEventArgs args)
@@ -3204,7 +3271,7 @@ index 0000000..98ad26f
 +            var point = args.GetPosition(view);
 +            int? index = view.Items.Count > 0 && ReorderDropIndexCalculator.IsPointerOverRealizedItem(view, point)
 +                ? ReorderDropIndexCalculator.Compute(view, point, _externalDropInsertionIndex) : null;
-+            await ImportReferenceDropAsync(ViewModel, args, index);
++            await ImportReferenceDropAsync(ViewModel, args, index, this);
 +        }
 +        finally
 +        {
@@ -3213,7 +3280,8 @@ index 0000000..98ad26f
 +        }
 +    }
 +
-+    private static async Task ImportReferenceDropAsync(WidgetViewModel model, DragEventArgs args, int? index)
++    private static async Task ImportReferenceDropAsync(WidgetViewModel model, DragEventArgs args, int? index,
++        FileSurfaceContent? surface)
 +    {
 +        if (!s_referenceDropEvents.TryAdd(args, new object()))
 +            return;
@@ -3223,35 +3291,20 @@ index 0000000..98ad26f
 +        string[] eligible;
 +        try
 +        {
-+            var effect = ReferenceEffect(args.AllowedOperations);
-+            if (model.MappedFolderPath is not null || effect == DataPackageOperation.None ||
-+                ReferenceGridPreview.Current is not { } workspace)
++            var effect = ReferenceDropEffect(args.DataView, args.AllowedOperations, model);
++            if (effect == DataPackageOperation.None || ReferenceGridPreview.Current is not { } workspace)
 +                return;
-+            var paths = GetPackagePaths(args.DataView);
-+            if (paths.Length == 0 && args.AllowedOperations.HasFlag(DataPackageOperation.Link) &&
-+                args.DataView.Contains(StandardDataFormats.Text))
++            eligible = await ReadReferenceDropAsync(args.DataView, args.AllowedOperations);
++            if (eligible.Length == 0 || !eligible.All(workspace.CanRequestDrop))
 +            {
-+                try
-+                {
-+                    var text = await args.DataView.GetTextAsync();
-+                    if (text.StartsWith(ReferencePathPrefix, StringComparison.Ordinal))
-+                        paths = [text[ReferencePathPrefix.Length..]];
-+                }
-+                catch (System.Runtime.InteropServices.COMException error)
-+                {
-+                    App.Log($"读取桌面格子原路径拖放格式失败 {error.Message}");
-+                }
-+            }
-+            if (paths.Length == 0 && args.DataView.Contains(StandardDataFormats.StorageItems))
-+                paths = (await args.DataView.GetStorageItemsAsync()).Select(item => item.Path).ToArray();
-+            eligible = paths.Where(workspace.IsFixturePath).ToArray();
-+            if (eligible.Length == 0)
++                surface?.ShowFeedback(new WidgetFeedbackRequest("请选择桌面上的文件或快捷方式。", WidgetFeedbackSeverity.Warning));
 +                return;
++            }
 +            args.AcceptedOperation = effect;
 +        }
 +        catch (Exception error)
 +        {
-+            App.Log($"读取原地拖放项目失败 {error}");
++            surface?.ReferenceFailure(error);
 +            return;
 +        }
 +        finally
@@ -3260,8 +3313,60 @@ index 0000000..98ad26f
 +        }
 +
 +        // 文件拖放源可能在 Windows 的拖放循环里，先完成系统回调再等待引擎确认。
-+        try { await model.ImportPathsAsync(eligible, preferredManualIndex: index); }
-+        catch (Exception error) { App.Log($"保存原地拖放项目失败 {error}"); }
++        try
++        {
++            var accepted = await model.ImportPathsAsync(eligible, preferredManualIndex: index);
++            if (accepted.Count != eligible.Length) throw new InvalidOperationException("未收到格子保存确认。");
++            if (surface is not null && ReferenceGridPreview.UsesDesktop)
++                _ = surface.NotifyPendingDropAsync(eligible);
++        }
++        catch (Exception error) { surface?.ReferenceFailure(error); }
++    }
++
++    private static async Task<string[]> ReadReferenceDropAsync(DataPackageView data, DataPackageOperation allowed)
++    {
++        var paths = GetPackagePaths(data);
++        if (paths.Length == 0 && data.Contains("FileDrop"))
++            paths = NativeDropTarget.ReadReferenceFiles(data).ToArray();
++        if (paths.Length == 0 && allowed.HasFlag(DataPackageOperation.Link) && data.Contains(StandardDataFormats.Text))
++        {
++            try
++            {
++                var text = await data.GetTextAsync();
++                if (text.StartsWith(ReferencePathPrefix, StringComparison.Ordinal))
++                    paths = [text[ReferencePathPrefix.Length..]];
++            }
++            catch (System.Runtime.InteropServices.COMException error)
++            {
++                App.Log($"读取桌面格子原路径拖放格式失败 {error.Message}");
++            }
++        }
++        if (paths.Length == 0 && HasReferenceFiles(data))
++            paths = (await data.GetStorageItemsAsync()).Select(item => item.Path).ToArray();
++        return paths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
++    }
++
++    // 隔离验收使用 Windows 拖放数据包，覆盖空格子接收同名文档和快捷方式。
++    internal async Task VerifyReferenceDropAsync(ReferenceGridPreview workspace)
++    {
++        var document = Path.Combine(workspace.FixtureRoot, "拖入样本.txt");
++        var shortcut = Path.Combine(workspace.FixtureRoot, "拖入样本.lnk");
++        var data = new DataPackage();
++        if (!NativeShellFileDragProvider.TryAttach(data, new[] { document, shortcut }) ||
++            !NativeDropTarget.ReadReferenceFiles(data.GetView()).SequenceEqual(
++                new[] { document, shortcut }, StringComparer.OrdinalIgnoreCase))
++            throw new InvalidOperationException("Windows 文件拖放包没有保留原始路径。");
++        var view = data.GetView();
++        const DataPackageOperation effects = DataPackageOperation.Copy | DataPackageOperation.Link | DataPackageOperation.Move;
++        if (IsInternalReorderDrag(view) || ReferenceDropEffect(view, effects, ViewModel) != DataPackageOperation.Link ||
++            ReferenceDropEffect(view, DataPackageOperation.Copy, ViewModel) != DataPackageOperation.Copy ||
++            ReferenceDropEffect(view, DataPackageOperation.Move, ViewModel) != DataPackageOperation.None)
++            throw new InvalidOperationException("外部文件被误判为格内拖排，或允许拖放源移动原件。");
++        var paths = await ReadReferenceDropAsync(view, effects);
++        if (paths.Length != 2 || !paths.All(workspace.CanRequestDrop) ||
++            !paths.SequenceEqual(new[] { document, shortcut }, StringComparer.OrdinalIgnoreCase) ||
++            (await ViewModel.ImportPathsAsync(paths)).Count != 2)
++            throw new InvalidOperationException("未能按原路径拖入同名文档与快捷方式。");
 +    }
 +}
 +#endif
@@ -7833,6 +7938,68 @@ index 07ff73a..d7772fe 100644
          if (!TryGetFolderDropTarget(sender, out _, out WidgetItem targetFolder))
          {
              if (TryGetRecycleBinDropTarget(sender, out _, out WidgetItem binTile))
+@@ -2166,7 +2173,15 @@
+     private void StackSurface_DragOver(
+         object sender,
+         DragEventArgs e)
+     {
++#if SOULDESK_GRID_PREVIEW
++        // 外部文件交给格子处理，独立弹层里的事件不会冒泡到格子根节点。
++        if (ReferenceGridPreview.Current is not null && !IsInternalReorderDrag(e.DataView))
++        {
++            if (ReferenceEquals(sender, _stackPopoverSurface)) SetReferenceDropEffect(e, ViewModel);
++            return;
++        }
++#endif
+         e.Handled = true;
+         ClearExternalDropPreviewPlacement();
+         if (sender is not Border
+@@ -2306,7 +2321,15 @@
+     private async void StackSurface_Drop(
+         object sender,
+         DragEventArgs e)
+     {
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is not null && !IsInternalReorderDrag(e.DataView))
++        {
++            if (ReferenceEquals(sender, _stackPopoverSurface))
++                await ImportReferenceDropAsync(ViewModel, e, null, this);
++            return;
++        }
++#endif
+         e.Handled = true;
+         e.AcceptedOperation = DataPackageOperation.None;
+         int? preferredStackMemberIndex = null;
+@@ -2367,6 +2390,15 @@
+                 stack,
+                 out WidgetItem[] items))
+         {
++#if SOULDESK_GRID_PREVIEW
++            // 同格内不适用堆叠的拖动只交给排序处理，不调用上游的文件导入。
++            if (ReferenceGridPreview.Current is not null)
++            {
++                ClearStackMemberDropTarget();
++                e.Handled = false;
++                return;
++            }
++#endif
+             if (!payload.HasSurfacePathData || _isImportBusy)
+             {
+                 e.AcceptedOperation = DataPackageOperation.None;
+diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.StackPopover.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.StackPopover.cs
+--- a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.StackPopover.cs
++++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.StackPopover.cs
+@@ -2529,7 +2529,10 @@
+     private void StackPopoverItems_DragOver(
+         object sender,
+         DragEventArgs e)
+     {
++#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current is not null && !IsInternalReorderDrag(e.DataView)) return;
++#endif
+         if (sender is not ListViewBase view)
+         {
+             return;
 diff --git a/src/DeskBox/Controls/WidgetContents/SearchWidgetContent.xaml.cs b/src/DeskBox/Controls/WidgetContents/SearchWidgetContent.xaml.cs
 index 4983b8e..21562cc 100644
 --- a/src/DeskBox/Controls/WidgetContents/SearchWidgetContent.xaml.cs

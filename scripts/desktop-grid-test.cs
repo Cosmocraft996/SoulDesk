@@ -31,10 +31,11 @@ internal static partial class GridAcceptance
             {
                 VerifyModel(Path.GetFullPath(args[1]));
                 VerifyRendererModel(Path.Combine(Path.GetFullPath(args[1]), "renderer"));
+                VerifyDropHandoff(Path.Combine(Path.GetFullPath(args[1]), "drop-handoff"));
                 VerifyShellIdentity(Path.Combine(Path.GetFullPath(args[1]), "shell-identity"));
                 VerifyOrganization(Path.Combine(Path.GetFullPath(args[1]), "organization"));
                 VerifyHostedActions(Path.Combine(Path.GetFullPath(args[1]), "hosted"));
-                Console.WriteLine("PASS grid model, hosted actions, categories, shortcuts, reference order, native desktop ownership, file exclusions, timed backup, undo, placement, search, renderer ownership");
+                Console.WriteLine("PASS grid model, hosted actions, categories, shortcuts, reference order, desktop drop handoff, file exclusions, timed backup, undo, placement, search, renderer ownership");
                 return 0;
             }
             if (args.Length == 2 && args[0] == "--native-folder")
@@ -60,7 +61,7 @@ internal static partial class GridAcceptance
             if (args.Length == 3 && args[0] == "--winui-surface")
             {
                 LaunchPrivateDesktop(Path.GetFullPath(args[2]), Path.GetFullPath(args[1]), winui: true);
-                Console.WriteLine("PASS isolated WinUI menus, reference order, F5 reuse, quick hide, placement, capsule order and shutdown");
+                Console.WriteLine("PASS isolated WinUI menus, Shell multi-file drop, reference order, F5 reuse, quick hide, placement, capsule order and shutdown");
                 return 0;
             }
             if (args.Length >= 3 && args[0] == "--surface-child")
@@ -1989,6 +1990,113 @@ internal static partial class GridAcceptance
             "没有有效来源时不应提供恢复选项");
     }
 
+    private static void VerifyDropHandoff(string root)
+    {
+        string desktop = Directory.CreateDirectory(Path.Combine(root, "desktop")).FullName;
+        string link = Path.Combine(desktop, "应用.lnk"), doc = Path.Combine(desktop, "说明.txt");
+        string fresh = Path.Combine(desktop, "刚刚创建.txt"), outside = Path.Combine(root, "未授权.txt");
+        File.WriteAllText(link, "link");
+        File.WriteAllText(doc, "doc");
+        File.WriteAllText(outside, "outside");
+        string original = Fingerprint(link, doc, outside);
+        var store = new GridStore(root);
+        store.Change(state => { state.Add("工作", null); state.Add("资料", null); });
+        var tabs = store.State.Boxes.Select(box => box.Active).ToArray();
+        int scans = 0;
+        using (var renderer = new GridRendererSession(root, readDesktopFiles: () =>
+        {
+            scans++;
+            return Directory.GetFileSystemEntries(desktop);
+        }))
+        {
+            string session = Directory.GetDirectories(root, "deskbox-renderer-*").Single();
+            Func<GridRenderState> read = () => LocalJson.Read<GridRenderState>(Path.Combine(session, "state.json"));
+            Action<HashSet<string>> publish = confirmed => renderer.Publish(
+                store.State.Boxes.Select(box => GridRenderBox.At(box, new Rectangle(0, 0, 324, 255))),
+                Directory.GetFileSystemEntries(desktop), true,
+                desktopItems: DesktopFolderView.Exclusions(store.State.Tabs(), new[] { desktop }), confirmed: confirmed);
+            Func<string, int, long, string[], bool> submit = (action, index, revision, files) =>
+            {
+                var current = read();
+                LocalJson.Write(Path.Combine(session, "request.json"), new GridRenderRequest {
+                    Id = GridState.NewId(), Session = current.Session, Version = current.Version, Revision = revision,
+                    Action = action, Tab = tabs[index], Target = action == "transfer" ? tabs[1 - index] : null, Paths = files });
+                return renderer.ApplyRequest(store);
+            };
+            Func<int, long, string[], bool> drop = (index, revision, files) => submit("group", index, revision, files);
+            publish(null);
+            string layout = Path.Combine(root, "layout.json");
+            using (File.Open(layout, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Require(!drop(0, read().Revision, new[] { link }), "没有写入布局却确认了拖入");
+                var refused = read();
+                Require(!string.IsNullOrEmpty(refused.Error) && !refused.DesktopDropPending &&
+                    refused.Accepted.Length == 0 && !store.State.Tabs().Any(tab => tab.Items.Any()) &&
+                    !GridStore.ReadLayout(layout).Tabs().Any(tab => tab.Items.Any()), "保存失败仍显示等待交接或改变了引用");
+            }
+            using (var held = File.Open(layout, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var release = new Thread(() => { Thread.Sleep(130); held.Dispose(); });
+                release.Start();
+                try { Require(drop(0, read().Revision, new[] { link }), "短暂占用解除后首次入格失败"); }
+                finally { release.Join(); }
+            }
+            publish(null);
+            var pending = read();
+            Require(pending.DesktopDropPending && pending.Accepted.Single() == link &&
+                pending.Files.Contains(link) && pending.Boxes[0].Box.Current().Items.Count == 0 &&
+                new GridStore(root).State.Boxes[0].Current().Items.Single() == link,
+                "等待交接时移除了拖放许可、提前显示或丢失了原路径引用");
+            string notified = Path.Combine(desktop, "通知先到.txt");
+            File.WriteAllText(notified, "notification");
+            renderer.PublishDesktopFiles(Directory.GetFileSystemEntries(desktop),
+                DesktopFolderView.Exclusions(store.State.Tabs(), new[] { desktop }), null);
+            Require(read().Files.Contains(notified) && drop(1, pending.Revision, new[] { link }),
+                "等待筛选时目录通知打断了拖入另一格的操作");
+            publish(null);
+            var before = read().Revision;
+            var confirmedLink = new HashSet<string> { link };
+            renderer.PublishDesktopVisibility(confirmedLink);
+            Require(!read().DesktopDropPending && read().Boxes[1].Box.Current().Items.Single() == link &&
+                drop(0, before, new[] { doc }), "筛选确认打断了正在拖入的第二个文件");
+            publish(confirmedLink);
+            var next = read();
+            Require(!next.Boxes[0].Box.Current().Items.Any() && next.Boxes[1].Box.Current().Items.Single() == link &&
+                scans == 0, "连续入格时其他图标消失或多余扫描");
+            Require(!drop(0, before, new[] { link }), "真正的旧布局仍允许写入");
+            renderer.PublishDesktopVisibility(null);
+            Require(read().Boxes.All(b => b.Box.Current().Items.Count == 0) &&
+                store.State.Tabs().Sum(t => t.Items.Count) == 2, "筛选暂时失效时重复显示或丢失了布局");
+            renderer.PublishDesktopVisibility(new HashSet<string> { link, doc });
+            Require(read().Boxes.All(b => b.Box.Current().Items.Count == 1), "筛选恢复后未恢复格内项目");
+            File.WriteAllText(fresh, "fresh");
+            Require(!drop(0, read().Revision, new[] { fresh, outside }) && scans == 1 && !read().DesktopDropPending &&
+                !store.State.Tabs().Any(t => t.Items.Contains(fresh)), "误收未授权项目或只保存了部分多选");
+            Require(drop(0, read().Revision, new[] { fresh }) && scans == 2 &&
+                store.State.Boxes[0].Current().Items.SequenceEqual(new[] { doc, fresh }), "目录通知前无法拖入新图标");
+            publish(new HashSet<string> { doc, link });
+            before = read().Revision;
+            var all = new HashSet<string> { doc, link, fresh };
+            renderer.PublishDesktopVisibility(all);
+            Require(submit("transfer", 0, before, new[] { doc }) &&
+                store.State.Boxes[1].Current().Items.SequenceEqual(new[] { link, doc }), "筛选确认打断了跨格操作");
+            publish(all);
+            before = read().Revision;
+            renderer.PublishDesktopVisibility(confirmedLink);
+            Require(submit("release", 1, before, new[] { doc, link }), "重筛期间无法移出多选项目");
+            publish(null);
+            before = read().Revision;
+            renderer.SetVisible(false);
+            renderer.SetVisible(true);
+            Require(!submit("release", 0, before, new[] { fresh }) &&
+                submit("release", 0, read().Revision, new[] { fresh }), "显隐切换时错误处理过期操作");
+            publish(null);
+            Require(read().Boxes.All(b => b.Box.Current().Items.Count == 0) && read().Files.Length == 4 &&
+                File.ReadAllText(notified) == "notification" &&
+                Fingerprint(link, doc, outside) == original && File.ReadAllText(fresh) == "fresh", "移出时原文件、属性或引用异常");
+        }
+    }
+
     private static void VerifyRendererModel(string root)
     {
         Directory.CreateDirectory(root);
@@ -2732,13 +2840,6 @@ internal static partial class GridAcceptance
         var folders = new[] { user, shared };
         var excluded = DesktopFolderView.Exclusions(new[] { ordinary, mapping, search }, folders);
         Require(excluded.SetEquals(new[] { first }) && !excluded.Contains(second), "筛选混淆同名文件或排除了映射目录");
-        var paths = new[] { first, second, ordinary.Items[1] };
-        var both = new HashSet<string>(new[] { first, second }, StringComparer.OrdinalIgnoreCase);
-        Require(DesktopFolderView.AvailableFiles(paths, excluded, null).SequenceEqual(paths.Skip(1)) &&
-            DesktopFolderView.AvailableFiles(paths, both, excluded).SequenceEqual(new[] { first, paths[2] }) &&
-            DesktopFolderView.AvailableFiles(paths, both, both).SequenceEqual(paths) &&
-            DesktopFolderView.AvailableFiles(paths, both, null).SequenceEqual(paths.Skip(2)) &&
-            ordinary.Items.SequenceEqual(new[] { first, paths[2] }), "筛选交接或失败时重复显示，或破坏了原路径引用");
         Require(DesktopFolderView.Exclusions(new[] { mapping, search }, folders).Count == 0,
             "未引用桌面项目时仍创建了替代视图");
         var recovery = new Recovery(root);
@@ -2893,15 +2994,7 @@ internal static partial class GridAcceptance
         string other = Path.Combine(root, "保留.txt");
         File.WriteAllText(document, "document");
         File.WriteAllText(other, "untouched");
-        // 直接使用 Unicode 路径，避免脚本宿主按运行机的非 Unicode 代码页处理中文文件名。
-        var link = (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(
-            new Guid("00021401-0000-0000-C000-000000000046")));
-        try
-        {
-            link.SetPath(document);
-            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(shortcut, true);
-        }
-        finally { Marshal.ReleaseComObject(link); }
+        CreateSampleShortcut(document, shortcut);
         string initial = Fingerprint(document, other, shortcut);
         Func<string, HashSet<string>> exclude = file => new HashSet<string>(new[] { file }, StringComparer.OrdinalIgnoreCase);
         using (var surface = new DesktopFolderView())
@@ -3006,11 +3099,38 @@ internal static partial class GridAcceptance
             surface.ChangeFilter(new HashSet<string>());
             ready(4);
             Require(ShellIcons.Layout.Capture(items).Positions.ContainsKey(shortcut), "释放后未恢复原始快捷方式");
+            // 模拟放下第二个图标时，Shell 在首次核对前返回了上一轮的枚举结果。
+            surface.ChangeFilter(exclude(document));
+            Wait(() =>
+            {
+                Application.DoEvents();
+                int count;
+                items.ItemCount(2, out count);
+                return count == 3;
+            }, 5000, "未取得交接中的文件列表");
+            surface.Excluded.Add(shortcut);
+            ready(2);
+            var settled = ShellIcons.Layout.Capture(items).Positions;
+            Require(surface.View == view && settled.Count == 2 && settled.ContainsKey(other) && settled.ContainsKey(added),
+                "松手后旧枚举结果阻塞了交接或误筛了格外项目");
             surface.ChangeFilter(new HashSet<string> { document, shortcut, other, added });
             ready(0);
             VerifyFolderBackground(surface);
         }
         Require(initial == Fingerprint(document, other, shortcut), "系统筛选改变了原始文件或属性");
+    }
+
+    private static void CreateSampleShortcut(string document, string shortcut)
+    {
+        // 直接使用 Unicode 路径，避免脚本宿主按运行机的非 Unicode 代码页处理中文文件名。
+        var link = (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(
+            new Guid("00021401-0000-0000-C000-000000000046")));
+        try
+        {
+            link.SetPath(document);
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(shortcut, true);
+        }
+        finally { Marshal.ReleaseComObject(link); }
     }
 
     private static void VerifyWinUISurface(string root, string renderer)
@@ -3025,6 +3145,11 @@ internal static partial class GridAcceptance
         string right = Path.Combine(root, "fixtures", "right-stack.txt");
         File.WriteAllText(left, "left stack");
         File.WriteAllText(right, "right stack");
+        string dropFile = Path.Combine(root, "fixtures", "拖入样本.txt");
+        string dropLink = Path.Combine(root, "fixtures", "拖入样本.lnk");
+        File.WriteAllText(dropFile, "drop");
+        CreateSampleShortcut(dropFile, dropLink);
+        string dropOriginals = Fingerprint(dropFile, dropLink);
         File.WriteAllText(Path.Combine(root, "isolated-test-data.marker"), "SoulDesk isolated test data");
         File.WriteAllText(Path.Combine(root, "test-reference-menu.request"), "isolated menu");
         File.WriteAllText(Path.Combine(root, "test-reference-order.request"), "isolated order");
@@ -3048,6 +3173,7 @@ internal static partial class GridAcceptance
             var searchBox = state.Add("搜索", null);
             searchBox.Current().Search = true;
             searchBox.SetCollapseMode(GridBox.Expanded);
+            state.Add("拖入样本", null).SetCollapseMode(GridBox.Expanded);
             foreach (var mode in new[] { "图标拖排", "列表拖排" })
             {
                 var order = state.Add(mode, null);
@@ -3087,6 +3213,12 @@ internal static partial class GridAcceptance
                     commands.Any(label => label.Contains("文件格子设置")), "格子菜单缺少搜索或文件设置，或暴露多余功能格子");
                 var windows = ((System.Collections.IEnumerable)probe["windows"]).Cast<Dictionary<string, object>>().ToArray();
                 Require(windows.Count(entry => (bool)entry["search"] && (bool)entry["xaml"]) == 1, "未加载唯一的搜索格子");
+                var dropped = windows.Single(entry => (string)entry["name"] == "拖入样本");
+                var entriesAfterDrop = ((System.Collections.IEnumerable)dropped["entries"]).Cast<string>();
+                var savedDrop = new GridStore(root).State.Tabs().Single(item => item.Name == "拖入样本");
+                Require(entriesAfterDrop.SequenceEqual(new[] { dropFile, dropLink }) &&
+                    savedDrop.Items.SequenceEqual(entriesAfterDrop) && Fingerprint(dropFile, dropLink) == dropOriginals,
+                    "WinUI 拖入同名样本后显示、引用和原件不一致");
                 foreach (string mode in new[] { "图标拖排", "列表拖排" })
                 {
                     var live = windows.Single(entry => (string)entry["name"] == mode);
@@ -3285,6 +3417,9 @@ internal static partial class GridAcceptance
         string grouped = Path.Combine(root, "格内.txt"), outside = Path.Combine(root, "格外.txt");
         File.WriteAllText(grouped, "inside");
         File.WriteAllText(outside, "outside");
+        string originals = Fingerprint(grouped, outside);
+        string sessionRoot = root + "-renderer";
+        using (var renderer = new GridRendererSession(sessionRoot))
         using (var parent = new Form { FormBorderStyle = FormBorderStyle.None, Size = new Size(880, 600) })
         using (var original = new ListView { Dock = DockStyle.Fill })
         using (var surface = new DesktopFolderView())
@@ -3292,8 +3427,17 @@ internal static partial class GridAcceptance
             parent.Controls.Add(original);
             parent.Show();
             var lease = new GridLease { Owner = WindowIdentity.Read(parent.Handle), Desktop = WindowIdentity.Read(original.Handle) };
-            surface.PrepareFixture(root, new HashSet<string> { grouped }, parent.Handle);
-            Require(!DesktopFolderView.Active(lease) && original.Visible, "筛选未就绪就请求隐藏系统列表");
+            var state = GridState.Empty();
+            var box = state.Add("交接", null);
+            state.Attach(box.Active, new[] { grouped });
+            var excluded = DesktopFolderView.Exclusions(state.Tabs(), new[] { root });
+            renderer.Publish(new[] { GridRenderBox.At(box, parent.Bounds) }, new[] { grouped, outside }, true,
+                desktopItems: excluded);
+            string session = Directory.GetDirectories(sessionRoot, "deskbox-renderer-*").Single();
+            Func<GridRenderState> read = () => LocalJson.Read<GridRenderState>(Path.Combine(session, "state.json"));
+            surface.PrepareFixture(root, excluded, parent.Handle);
+            Require(!DesktopFolderView.Active(lease) && original.Visible && read().Files.Contains(grouped) &&
+                read().Boxes.Single().Box.Current().Items.Count == 0, "筛选未就绪就隐藏原列表、重复显示或拒绝后续拖放");
             Wait(() =>
             {
                 Application.DoEvents();
@@ -3307,9 +3451,19 @@ internal static partial class GridAcceptance
             var list = Native.FindWindowEx(shell, IntPtr.Zero, "SysListView32", null);
             Require(list != IntPtr.Zero && Native.IsWindowVisible(list) &&
                 GetProp(list, "SoulDesk.DesktopGrid.ShellView") != IntPtr.Zero, "系统文件列表未显示或缺少命中标记");
-            Require(!ShellIcons.Layout.Capture(surface.Items).Positions.ContainsKey(grouped), "已入格文件未被排除");
+            // 仅让隐藏测试桌面里的自建列表让位，真实 Explorer 不参与。
+            original.Hide();
+            Require(!Native.IsWindowVisible(lease.Desktop.Hwnd) && DesktopFolderView.Active(lease), "列表交接未完成");
+            renderer.PublishDesktopVisibility(surface.Excluded);
+            var shown = ShellIcons.Layout.Capture(surface.Items).Positions;
+            Require(!shown.ContainsKey(grouped) && shown.ContainsKey(outside) &&
+                read().Boxes.Single().Box.Current().Items.Single() == grouped, "交接后格内外显示不互斥");
             surface.Hide();
             Require(!DesktopFolderView.Active(lease), "筛选视图消失后原桌面仍会被隐藏");
+            renderer.PublishDesktopVisibility(null);
+            original.Show();
+            Require(read().Boxes.Single().Box.Current().Items.Count == 0 && box.Current().Items.Single() == grouped &&
+                Fingerprint(grouped, outside) == originals, "交还列表时原文件或引用被改变");
             surface.Present(parent.Handle);
             DesktopFolderView.Withdraw(parent.Handle);
             Require(!DesktopFolderView.Active(lease) && original.Visible, "移出最后一项后仍占用原列表");

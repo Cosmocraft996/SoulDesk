@@ -480,7 +480,7 @@ namespace SoulDesk.DesktopGrid
                 changingTopology = null;
                 topologyTicks = 0;
                 if (rendererExecutable != null)
-                    renderer = new GridRendererSession(root, shell.Host);
+                    renderer = new GridRendererSession(root, shell.Host, readDesktopFiles: ReadDesktopForDrop);
                 Render();
                 if (renderer == null)
                     StartGuard();
@@ -496,6 +496,14 @@ namespace SoulDesk.DesktopGrid
             {
                 FailAttach(error.Message);
             }
+        }
+
+        private IEnumerable<string> ReadDesktopForDrop()
+        {
+            if (!enabled || Isolated || shell == null) return new string[0];
+            // 验证失败时也要让正常目录扫描看到这批变化，不能在这里提前消费通知。
+            icons = ShellDesktop.Files();
+            return icons.Select(item => item.Id);
         }
 
         private void StartGuard()
@@ -542,7 +550,8 @@ namespace SoulDesk.DesktopGrid
         {
             if (desktopView == null)
             {
-                if (filterRetrySeconds > 0 && DateTime.UtcNow >= retryFilterAt) Render();
+                if (filterRetrySeconds > 0 && DateTime.UtcNow >= retryFilterAt && shell != null && lease != null)
+                    UpdateDesktopFilter(DesktopFolderView.Exclusions(Store.State.Tabs(), ShellDesktop.Folders()));
                 return;
             }
             try
@@ -565,8 +574,8 @@ namespace SoulDesk.DesktopGrid
                 confirmedExclusions = desktopView.Excluded;
                 ClearFilterRetry();
             }
-            catch (Exception error) { FallbackToExplorer(error); }
-            Render();
+            catch (Exception error) { FallbackToExplorer(error); return; }
+            if (renderer != null) renderer.PublishDesktopVisibility(confirmedExclusions);
         }
 
         private void ClearFilterRetry()
@@ -581,7 +590,9 @@ namespace SoulDesk.DesktopGrid
         {
             filterRetrySeconds = Math.Min(30, Math.Max(2, filterRetrySeconds * 2));
             retryFilterAt = DateTime.UtcNow.AddSeconds(filterRetrySeconds);
+            bool wasFiltered = confirmedExclusions != null;
             CloseDesktopFilter(false);
+            if (wasFiltered && renderer != null) renderer.PublishDesktopVisibility(null);
             Report("桌面项目暂留在原处，将自动重试 · " + error.Message);
         }
 
@@ -811,6 +822,7 @@ namespace SoulDesk.DesktopGrid
             {
                 if (fileChanges == null) fileChanges = new DesktopFileChanges(ShellDesktop.Folders());
                 bool changed = false;
+                bool visibilityChanged = false;
                 if (fileChanges.ScanDue(DateTime.UtcNow))
                 {
                     icons = ShellDesktop.Files();
@@ -823,13 +835,15 @@ namespace SoulDesk.DesktopGrid
                             if (retained != null)
                             {
                                 confirmedExclusions = retained;
-                                changed = true;
+                                visibilityChanged = true;
                             }
                         }
-                        catch (Exception error) { FallbackToExplorer(error); changed = true; }
+                        catch (Exception error) { FallbackToExplorer(error); }
                     }
                 }
-                if (AutoSort() || changed) Render();
+                if (AutoSort()) Render();
+                else if (changed) Render(filesOnly: true);
+                else if (visibilityChanged && renderer != null) renderer.PublishDesktopVisibility(confirmedExclusions);
                 foreach (var surface in surfaces) surface.RefreshMappedFolder();
             }
             catch (IOException) { StopWatchingFiles(); }
@@ -1243,7 +1257,7 @@ namespace SoulDesk.DesktopGrid
                 return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(topology)));
         }
 
-        private void Render()
+        private void Render(bool filesOnly = false)
         {
             if (rebuilding)
                 return;
@@ -1274,7 +1288,6 @@ namespace SoulDesk.DesktopGrid
                 tracked.Assigned(Store.State.Tabs().SelectMany(tab => tab.Items));
                 var desktop = shell == null ? null : new HashSet<string>(ShellDesktop.Folders(), StringComparer.OrdinalIgnoreCase);
                 var excluded = desktop == null ? null : DesktopFolderView.Exclusions(Store.State.Tabs(), desktop);
-                if (enabled && excluded != null && lease != null) UpdateDesktopFilter(excluded);
                 var displays = DisplayChoices();
                 var projections = renderer == null ? null : new List<GridRenderBox>();
                 foreach (var item in GridLayout.Place(Store.State, displays, topology, initialBounds, Options.OfflineDisplay))
@@ -1295,13 +1308,16 @@ namespace SoulDesk.DesktopGrid
                     var references = Store.State.Tabs().SelectMany(tab => tab.Items)
                         .Where(path => desktop == null || !desktop.Contains(Path.GetDirectoryName(path)) || tracked.Contains(path));
                     var files = icons.Select(item => item.Id).Concat(references).Where(TestPath);
-                    if (excluded != null)
-                        files = DesktopFolderView.AvailableFiles(files, excluded, confirmedExclusions);
-                    renderer.Publish(projections, files, enabled && !QuickHidden,
-                        Store.State.DefaultCollapseMode, displays, Store.State.CapsuleBar,
-                        Store.State.CapsuleSpacing, Store.State.CoordinatedMove, Store.State.StackRules.ToArray(),
-                        Store.State.Preferences, Store.State.CapsuleOrder.ToArray());
+                    if (filesOnly)
+                        renderer.PublishDesktopFiles(files, excluded, confirmedExclusions);
+                    else
+                        renderer.Publish(projections, files, enabled && !QuickHidden,
+                            Store.State.DefaultCollapseMode, displays, Store.State.CapsuleBar,
+                            Store.State.CapsuleSpacing, Store.State.CoordinatedMove, Store.State.StackRules.ToArray(),
+                            Store.State.Preferences, Store.State.CapsuleOrder.ToArray(), excluded, confirmedExclusions);
                 }
+                // 先应答文件拖放，再与可能仍在拖放循环里的 Windows 文件视图交接。
+                if (enabled && excluded != null && lease != null) UpdateDesktopFilter(excluded);
                 if (enabled && !QuickHidden)
                     foreach (var item in surfaces) item.ShowSurface();
             }
