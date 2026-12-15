@@ -139,19 +139,32 @@ namespace SoulDesk.DesktopGrid
             return WithDesktop(icons, items => Read(icons.Hwnd, items, maximumItems));
         }
 
+        // 筛选只依赖 Shell 的完整项目标识。部分桌面能列出项目，但不能提供图标坐标或排序列。
+        internal static HashSet<string> Members(IFolderView2 items)
+        {
+            var rows = Read(IntPtr.Zero, items, 16384, identitiesOnly: true);
+            var members = new HashSet<string>(rows.Select(item => item.Id), StringComparer.OrdinalIgnoreCase);
+            if (members.Count != rows.Count || members.Any(string.IsNullOrEmpty))
+                throw new InvalidOperationException("Windows 返回了空白或重复的桌面项目标识。");
+            return members;
+        }
+
         // 读取和还原位置使用同一个子 PIDL，不按显示名称或索引寻找目标。
         private static List<IconPosition> Read(IntPtr window, IFolderView2 items, int maximumItems,
-            IDictionary<string, Point> place = null)
+            IDictionary<string, Point> place = null, bool identitiesOnly = false)
         {
             var children = new List<IntPtr>();
             var destinations = new List<Point>();
             IntPtr folder = IntPtr.Zero;
             try
             {
-                uint mode;
-                int size;
-                items.GetViewModeAndIconSize(out mode, out size);
-                if (size <= 0) throw new InvalidOperationException("无法读取桌面图标尺寸。");
+                int size = 0;
+                if (!identitiesOnly)
+                {
+                    uint mode;
+                    items.GetViewModeAndIconSize(out mode, out size);
+                    if (size <= 0) throw new InvalidOperationException("无法读取桌面图标尺寸。");
+                }
                 var folderId = new Guid("000214E6-0000-0000-C000-000000000046");
                 items.GetFolder(ref folderId, out folder);
                 int count;
@@ -172,6 +185,11 @@ namespace SoulDesk.DesktopGrid
                         SHCreateItemWithParent(IntPtr.Zero, folder, child, ref itemId, out item);
                         string id, label = null;
                         item.GetDisplayName(0x80028000, out id);
+                        if (identitiesOnly)
+                        {
+                            result.Add(new IconPosition { Id = id });
+                            continue;
+                        }
                         Point point;
                         items.GetItemPosition(child, out point);
                         var center = Point.Empty;

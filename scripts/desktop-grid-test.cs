@@ -2056,8 +2056,14 @@ internal static partial class GridAcceptance
             publish(null);
             var before = read().Revision;
             var confirmedLink = new HashSet<string> { link };
+            renderer.PublishDesktopVisibility(null, "Windows 文件视图缺少格外图标。");
+            var blocked = read();
+            Require(blocked.DesktopDropPending && !string.IsNullOrEmpty(blocked.DesktopFilterError) &&
+                blocked.Error == null && blocked.Accepted.Single() == link && blocked.Files.Contains(link) &&
+                !blocked.Boxes[1].Box.Current().Items.Any(), "未区分保存失败与桌面筛选受阻");
             renderer.PublishDesktopVisibility(confirmedLink);
-            Require(!read().DesktopDropPending && read().Boxes[1].Box.Current().Items.Single() == link &&
+            Require(!read().DesktopDropPending && read().DesktopFilterError == null &&
+                read().Boxes[1].Box.Current().Items.Single() == link &&
                 drop(0, before, new[] { doc }), "筛选确认打断了正在拖入的第二个文件");
             publish(confirmedLink);
             var next = read();
@@ -3023,6 +3029,15 @@ internal static partial class GridAcceptance
             var items = surface.Items;
             var view = surface.View;
             var before = ShellIcons.Layout.Capture(items);
+            Require(ShellIcons.Members(items).SetEquals(new[] { shortcut, other }),
+                "独立核对格外名单时没有按完整路径区分文档和快捷方式");
+            // 让运行时把 HRESULT 转为实际异常类型。排列接口失败不能阻止核对真实文件列表。
+            foreach (int failure in new[] { unchecked((int)0x80004001), unchecked((int)0x80070005),
+                unchecked((int)0x80070057), unchecked((int)0x80004005) })
+            {
+                Require(!DesktopFolderView.TryArrangement(() => Marshal.ThrowExceptionForHR(failure)) &&
+                    ShellIcons.Members(items).SetEquals(before.Positions.Keys), "排列不可用时无法核对格外图标");
+            }
             Require(before.Positions.ContainsKey(shortcut) && before.Positions.ContainsKey(other) &&
                 !before.Positions.ContainsKey(document), "过滤误伤同名快捷方式或保留了已入格文档");
             items.SetCurrentFolderFlags(1, 0);
@@ -3445,7 +3460,8 @@ internal static partial class GridAcceptance
             }, 7500, "隔离系统列表未就绪");
             surface.Present(parent.Handle);
             Application.DoEvents();
-            Require(DesktopFolderView.Active(lease), "未识别同一桌面窗口下的系统筛选视图");
+            Require(DesktopFolderView.Active(lease) && !surface.HandoffComplete(lease.Desktop.Hwnd),
+                "原列表仍显示时过早确认了交接");
             IntPtr shell;
             surface.View.GetWindow(out shell);
             var list = Native.FindWindowEx(shell, IntPtr.Zero, "SysListView32", null);
@@ -3453,7 +3469,7 @@ internal static partial class GridAcceptance
                 GetProp(list, "SoulDesk.DesktopGrid.ShellView") != IntPtr.Zero, "系统文件列表未显示或缺少命中标记");
             // 仅让隐藏测试桌面里的自建列表让位，真实 Explorer 不参与。
             original.Hide();
-            Require(!Native.IsWindowVisible(lease.Desktop.Hwnd) && DesktopFolderView.Active(lease), "列表交接未完成");
+            Require(surface.HandoffComplete(lease.Desktop.Hwnd) && DesktopFolderView.Active(lease), "列表交接未完成");
             renderer.PublishDesktopVisibility(surface.Excluded);
             var shown = ShellIcons.Layout.Capture(surface.Items).Positions;
             Require(!shown.ContainsKey(grouped) && shown.ContainsKey(outside) &&

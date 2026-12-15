@@ -72,6 +72,8 @@ namespace SoulDesk.DesktopGrid
         private const string ActiveProperty = "SoulDesk.DesktopGrid.FilteredView";
         private readonly DesktopItemFilter filter = new DesktopItemFilter();
         private readonly Stopwatch loading = new Stopwatch();
+        private readonly Stopwatch handoff = new Stopwatch();
+        private string waitingFor;
         private IExplorerBrowser browser;
         private bool initialized, listening, refreshPending, retriedStaleView;
         private IntPtr list, shellWindow;
@@ -208,6 +210,22 @@ namespace SoulDesk.DesktopGrid
             ShowSurface();
             if (!Native.IsWindowVisible(list) || !SetProp(owner, ActiveProperty, list))
                 throw new InvalidOperationException("无法确认 Windows 文件视图的归属。");
+            handoff.Restart();
+        }
+
+        internal bool HandoffComplete(IntPtr originalList)
+        {
+            // 筛选完成后仍要等守护进程让出原列表，不能只限制枚举阶段的耗时。
+            if (!Native.IsWindow(originalList))
+                throw new InvalidOperationException("Windows 原图标列表已重建。");
+            if (!Native.IsWindowVisible(originalList))
+            {
+                handoff.Stop();
+                return true;
+            }
+            if (handoff.ElapsedMilliseconds >= 5000)
+                throw new InvalidOperationException("Windows 桌面未让出原图标列表。");
+            return false;
         }
 
         internal static void Withdraw(IntPtr owner)
@@ -226,8 +244,13 @@ namespace SoulDesk.DesktopGrid
         internal void PrepareDesktop(WindowIdentity desktop, HashSet<string> excluded)
         {
             source = desktop;
-            original = ShellIcons.WithDesktop(desktop, ShellIcons.Layout.Capture);
-            filter.Original = new HashSet<string>(original.Positions.Keys, StringComparer.OrdinalIgnoreCase);
+            original = ShellIcons.WithDesktop(desktop, items =>
+            {
+                var layout = TryCaptureLayout(items);
+                filter.Original = layout == null ? ShellIcons.Members(items) :
+                    new HashSet<string>(layout.Positions.Keys, StringComparer.OrdinalIgnoreCase);
+                return layout;
+            });
             filter.DesktopFolders = new HashSet<string>(ShellDesktop.Folders(), StringComparer.OrdinalIgnoreCase);
             WindowArea area;
             if (!GetWindowRect(desktop.Hwnd, out area) || area.Right <= area.Left || area.Bottom <= area.Top)
@@ -272,6 +295,7 @@ namespace SoulDesk.DesktopGrid
             else SHParseDisplayName(folder, IntPtr.Zero, out pidl, 0, IntPtr.Zero);
             try { browser.BrowseToIDList(pidl, 0); }
             finally { Marshal.FreeCoTaskMem(pidl); }
+            waitingFor = "无法取得 Windows 文件视图";
             loading.Restart();
         }
 
@@ -285,27 +309,47 @@ namespace SoulDesk.DesktopGrid
         internal HashSet<string> RecheckFilter()
         {
             if (Loading || View == null) return null;
-            var shown = TryCaptureLayout();
-            if (shown == null || !shown.Positions.Keys.Any(filter.Excluded.Contains)) return null;
+            var shown = TryReadMembers();
+            if (shown == null || !shown.Overlaps(filter.Excluded)) return null;
             var retained = new HashSet<string>(filter.Excluded, StringComparer.OrdinalIgnoreCase);
-            retained.ExceptWith(shown.Positions.Keys);
-            RefreshFilter(filter.Excluded, shown);
+            retained.ExceptWith(shown);
+            RefreshFilter(filter.Excluded);
             return retained;
         }
 
-        // Shell 在异步枚举期间可能暂时无法读取位置，或两次返回不同的项目数。
-        private ShellIcons.Layout TryCaptureLayout()
+        // 仅用于可选的排列读写。COM 的未实现、无权限和参数不兼容会映射成不同的 .NET 异常。
+        internal static bool TryArrangement(Action operation)
         {
-            try { return ShellIcons.Layout.Capture(Items); }
-            catch (COMException) { return null; }
-            catch (InvalidOperationException) { return null; }
+            try { operation(); return true; }
+            catch (COMException) { }
+            catch (NotImplementedException) { }
+            catch (NotSupportedException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) { }
+            return false;
         }
 
-        private void RefreshFilter(HashSet<string> excluded, ShellIcons.Layout current = null)
+        private static ShellIcons.Layout TryCaptureLayout(ShellIcons.IFolderView2 items)
+        {
+            ShellIcons.Layout result = null;
+            TryArrangement(() => result = ShellIcons.Layout.Capture(items));
+            return result;
+        }
+
+        private HashSet<string> TryReadMembers()
+        {
+            try { return ShellIcons.Members(Items); }
+            catch (COMException) { waitingFor = "Windows 尚未返回桌面项目"; }
+            catch (InvalidOperationException error) { waitingFor = error.Message; }
+            return null;
+        }
+
+        private void RefreshFilter(HashSet<string> excluded)
         {
             if (View != null && !Loading)
             {
-                pending = current ?? TryCaptureLayout();
+                pending = TryCaptureLayout(Items);
                 if (original != null && pending != null)
                     foreach (var pair in original.Positions)
                         if (!pending.Positions.ContainsKey(pair.Key)) pending.Positions.Add(pair.Key, pair.Value);
@@ -313,23 +357,53 @@ namespace SoulDesk.DesktopGrid
             filter.Excluded = excluded;
             loading.Restart();
             retriedStaleView = false;
+            waitingFor = "Windows 尚未刷新文件视图";
             // BrowseToIDList 已开始枚举时 GetCurrentView 可能还没返回。拿到视图后再用最新名单刷新。
             refreshPending = View == null;
             if (!refreshPending) View.Refresh();
         }
 
-        private bool MatchesFilter(ShellIcons.Layout shown)
+        private bool MatchesFilter(HashSet<string> shown)
         {
-            if (shown.Positions.Keys.Any(filter.Excluded.Contains)) return false;
-            return original == null || !original.Positions.Keys.Any(id => !filter.Excluded.Contains(id) &&
-                !shown.Positions.ContainsKey(id) && (!References.IsLocalPath(id) || File.Exists(id) || Directory.Exists(id)));
+            if (shown.Overlaps(filter.Excluded))
+            {
+                waitingFor = "Windows 仍在显示已入格的图标";
+                return false;
+            }
+            if (filter.Original != null && filter.Original.Any(id => !filter.Excluded.Contains(id) &&
+                !shown.Contains(id) && (!References.IsLocalPath(id) || File.Exists(id) || Directory.Exists(id))))
+            {
+                waitingFor = "Windows 文件视图缺少格外图标";
+                return false;
+            }
+            return true;
+        }
+
+        // 排序可能重新触发枚举。每轮只向自建视图应用一次，随后重新核对成员。
+        private void ApplyPendingLayout()
+        {
+            var layout = pending;
+            pending = null;
+            if (layout == null) return;
+            TryArrangement(() =>
+            {
+                uint mode;
+                int size;
+                Items.GetViewModeAndIconSize(out mode, out size);
+                if (mode != layout.Mode || size != layout.Size)
+                    Items.SetViewModeAndIconSize(layout.Mode, layout.Size);
+                var gap = layout.Spacing;
+                if (gap.X >= 4 && gap.X <= 4096 && gap.Y >= 4 && gap.Y <= 4096)
+                    SendMessage(list, 0x1000 + 53, IntPtr.Zero, new IntPtr(gap.X | (gap.Y << 16)));
+                layout.Apply(Items);
+            });
         }
 
         internal bool Ready()
         {
             if (!Loading) return true;
             if (loading.ElapsedMilliseconds > 7000)
-                throw new InvalidOperationException("Windows 文件视图未能完成核对。");
+                throw new InvalidOperationException(waitingFor + "。");
             try
             {
                 if (View == null)
@@ -346,7 +420,7 @@ namespace SoulDesk.DesktopGrid
                     refreshPending = false;
                     return false;
                 }
-                var shown = TryCaptureLayout();
+                var shown = TryReadMembers();
                 if (shown == null) return false;
                 if (!MatchesFilter(shown))
                 {
@@ -360,23 +434,16 @@ namespace SoulDesk.DesktopGrid
                     return false;
                 }
                 list = Native.FindWindowEx(shellWindow, IntPtr.Zero, "SysListView32", null);
-                if (list == IntPtr.Zero) return false;
+                if (list == IntPtr.Zero) { waitingFor = "未找到 Windows 文件列表"; return false; }
                 PrepareBackground();
-                if (pending != null)
-                {
-                    // Shell 新建视图可能使用另一套图标间距。只修改本进程的列表，不向 Explorer 发列表消息。
-                    if (shown.Mode != pending.Mode || shown.Size != pending.Size)
-                        Items.SetViewModeAndIconSize(pending.Mode, pending.Size);
-                    var gap = pending.Spacing;
-                    if (gap.X >= 4 && gap.X <= 4096 && gap.Y >= 4 && gap.Y <= 4096)
-                        SendMessage(list, 0x1000 + 53, IntPtr.Zero, new IntPtr(gap.X | (gap.Y << 16)));
-                    pending.Apply(Items);
-                }
+                ApplyPendingLayout();
                 background.Verify(list);
-                var placed = TryCaptureLayout();
-                if (placed == null || !MatchesFilter(placed)) return false;
+                var placed = TryCaptureLayout(Items);
+                var verified = placed == null ? TryReadMembers() :
+                    new HashSet<string>(placed.Positions.Keys, StringComparer.OrdinalIgnoreCase);
+                if (verified == null || !MatchesFilter(verified)) return false;
                 if (baseline == null) baseline = placed;
-                else
+                else if (placed != null)
                     foreach (var pair in placed.Positions)
                         if (!baseline.Positions.ContainsKey(pair.Key)) baseline.Positions.Add(pair.Key, pair.Value);
                 if (!SetProp(list, ViewProperty, new IntPtr(1)))
@@ -386,7 +453,6 @@ namespace SoulDesk.DesktopGrid
                     Application.AddMessageFilter(this);
                     listening = true;
                 }
-                pending = null;
                 loading.Stop();
                 return true;
             }
@@ -406,7 +472,7 @@ namespace SoulDesk.DesktopGrid
 
         internal void SaveArrangement()
         {
-            if (source == null || View == null || Loading || baseline == null || !ShellDesktop.Matches(source)) return;
+            if (source == null || original == null || View == null || Loading || baseline == null || !ShellDesktop.Matches(source)) return;
             var active = ShellIcons.Layout.Capture(Items);
             ShellIcons.WithDesktop(source, items => { active.Apply(items, baseline); return true; });
         }

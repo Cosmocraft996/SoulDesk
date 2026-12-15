@@ -570,7 +570,7 @@ namespace SoulDesk.DesktopGrid
                 if ((changed || topologyTicks == 0) && !DesktopFolderView.Active(lease))
                     throw new InvalidOperationException("Windows 文件视图已经失效。");
                 // 守护进程确认新视图后才让出原列表。在此之前，新加入的项目仍只显示在桌面。
-                if (!changed || Native.IsWindowVisible(lease.Desktop.Hwnd)) return;
+                if (!changed || !desktopView.HandoffComplete(lease.Desktop.Hwnd)) return;
                 confirmedExclusions = desktopView.Excluded;
                 ClearFilterRetry();
             }
@@ -590,10 +590,11 @@ namespace SoulDesk.DesktopGrid
         {
             filterRetrySeconds = Math.Min(30, Math.Max(2, filterRetrySeconds * 2));
             retryFilterAt = DateTime.UtcNow.AddSeconds(filterRetrySeconds);
-            bool wasFiltered = confirmedExclusions != null;
             CloseDesktopFilter(false);
-            if (wasFiltered && renderer != null) renderer.PublishDesktopVisibility(null);
-            Report("桌面项目暂留在原处，将自动重试 · " + error.Message);
+            string reason = error is InvalidOperationException ? error.Message :
+                "Windows 文件视图不可用（0x" + error.HResult.ToString("X8") + "）。";
+            if (renderer != null) renderer.PublishDesktopVisibility(null, reason);
+            Report("桌面项目暂留在原处，将自动重试 · " + reason);
         }
 
         private void CloseDesktopFilter(bool save)
@@ -605,8 +606,9 @@ namespace SoulDesk.DesktopGrid
             DesktopFolderView.Withdraw(owner.Handle);
             try
             {
-                if (save && closing.Visible && attachedTopology == Topology())
-                    closing.SaveArrangement();
+                if (save && closing.Visible && attachedTopology == Topology() &&
+                    !DesktopFolderView.TryArrangement(closing.SaveArrangement))
+                    Report("Windows 桌面未能同步最新排列。");
             }
             catch (COMException) { Report("Windows 桌面未能同步最新排列。"); }
             catch (InvalidOperationException) { Report("桌面已变化，保留原来的排列。"); }
@@ -670,6 +672,8 @@ namespace SoulDesk.DesktopGrid
                 if (renderer.ApplyRequest(Store, topology, PositionForRenderer,
                     (command, tab) => Post(() => manager.OpenGridAction(command, tab))))
                 {
+                    // 用户主动重新拖入时立即复查，不沿用上一次失败后的退避时间。
+                    if (renderer.AcceptedDrop) retryFilterAt = DateTime.MinValue;
                     Render();
                     manager.RefreshState();
                 }

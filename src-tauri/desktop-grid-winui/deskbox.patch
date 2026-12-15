@@ -2602,7 +2602,7 @@ index 0000000..9947538
 +#endif
 diff --git a/src/DeskBox/Services/ReferenceGridRenderer.cs b/src/DeskBox/Services/ReferenceGridRenderer.cs
 new file mode 100644
-index 0000000..74cc337
+index 0000000..2782f98
 --- /dev/null
 +++ b/src/DeskBox/Services/ReferenceGridRenderer.cs
 @@ -0,0 +1,237 @@
@@ -2645,7 +2645,7 @@ index 0000000..74cc337
 +        DisplayInfo[]? Displays, string? CapsuleBar, int CapsuleSpacing, bool CoordinatedMove, StackRule[]? StackRules,
 +        bool SettingsOnly, bool Isolated, bool AutoSort, bool IncludePublic, bool SearchIndexed, string? EverythingCli,
 +        long SettingsFocus, string? SettingsPage, Dictionary<string, string>? Preferences, Preference[]? PreferenceRows, string? NewWidgetMonitor,
-+        string[]? CapsuleOrder = null, bool DesktopDropPending = false);
++        string[]? CapsuleOrder = null, bool DesktopDropPending = false, string? DesktopFilterError = null);
 +
 +    private readonly string _directory;
 +    private readonly SemaphoreSlim _submissions = new(1);
@@ -2960,10 +2960,10 @@ index 0000000..9f10f23
 +#endif
 diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..746ba30
+index 0000000..136ac2b
 --- /dev/null
 +++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,416 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Models;
 +using DeskBox.Services;
@@ -3136,12 +3136,22 @@ index 0000000..746ba30
 +
 +    private async Task NotifyPendingDropAsync(string[] paths)
 +    {
-+        // 正常交接不提示。只有同一批路径已保存、但 Windows 仍未让出图标时才提醒。
++        // 只跟踪这次放下的项目。确认成功、移出或另一次操作后不再补发旧提示。
 +        await Task.Delay(2000);
-+        if (_isDisposed || ReferenceGridPreview.Current?.Renderer?.State is not
-+            { Visible: true, Closing: false, DesktopDropPending: true } state ||
-+            !state.Accepted.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return;
-+        ShowFeedback(new WidgetFeedbackRequest("已保存到格子，正在等待 Windows 更新桌面。", WidgetFeedbackSeverity.Info));
++        for (int i = 0; i <= 24; i++)
++        {
++            if (_isDisposed || ReferenceGridPreview.Current?.Renderer?.State is not
++                { Visible: true, Closing: false, DesktopDropPending: true } state ||
++                !state.Accepted.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return;
++            if (state.DesktopFilterError is { Length: > 0 } reason)
++            {
++                ShowFeedback(new WidgetFeedbackRequest(reason + "图标仍在桌面，将自动重试。", WidgetFeedbackSeverity.Warning));
++                return;
++            }
++            if (i == 0)
++                ShowFeedback(new WidgetFeedbackRequest("正在更新桌面，完成后图标会显示在格子里。", WidgetFeedbackSeverity.Info));
++            await Task.Delay(500);
++        }
 +    }
 +
 +    private static DataPackageOperation ReferenceEffect(DataPackageOperation allowed) =>

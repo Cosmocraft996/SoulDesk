@@ -65,6 +65,7 @@ namespace SoulDesk.DesktopGrid
         public string LastAction;
         public string[] Accepted = new string[0];
         public bool DesktopDropPending;
+        public string DesktopFilterError;
         public string Error;
     }
 
@@ -173,6 +174,7 @@ namespace SoulDesk.DesktopGrid
         }
 
         internal bool Exited { get { return renderer != null && renderer.HasExited; } }
+        internal bool AcceptedDrop { get { return state.LastAction == "group" && state.Accepted.Length > 0; } }
         internal string Error
         {
             get
@@ -283,15 +285,16 @@ namespace SoulDesk.DesktopGrid
         }
 
         // Windows 的筛选确认只改变可见成员，不改变文件许可，也不作废正在途中的拖放。
-        internal void PublishDesktopVisibility(HashSet<string> confirmed)
+        internal void PublishDesktopVisibility(HashSet<string> confirmed, string filterError = null)
         {
             state.Boxes = layoutBoxes;
             state.DesktopDropPending = false;
+            state.DesktopFilterError = filterError;
             if (desktopReferences != null && desktopReferences.Count > 0)
             {
                 var pending = new HashSet<string>(desktopReferences, StringComparer.OrdinalIgnoreCase);
                 if (confirmed != null) pending.ExceptWith(confirmed);
-                state.DesktopDropPending = state.LastAction == "group" && pending.Overlaps(state.Accepted);
+                state.DesktopDropPending = AcceptedDrop && pending.Overlaps(state.Accepted);
                 if (pending.Count != 0)
                     state.Boxes = layoutBoxes.Select(box => box.WithoutPending(pending)).ToArray();
             }
