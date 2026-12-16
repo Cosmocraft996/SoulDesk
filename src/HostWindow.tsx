@@ -10,7 +10,7 @@ import type { UpdateState } from './UpdateSettings';
 import { useHostSnapshot } from './HostSnapshot';
 
 export interface Package { id: string; name: string; version: string; digest?: string; capabilities?: string[]; defaultSize: { width: number; height: number }; minSize: { width: number; height: number } }
-interface Instance { id: string; packageId: string; location: 'desktop' | 'panel'; visible: boolean; pinned: boolean; width: number | null; height: number | null }
+interface Instance { id: string; packageId: string; location: 'desktop' | 'panel'; visible: boolean; pinned: boolean; opacity: number; width: number | null; height: number | null }
 export const appThemes = [
   { id: 'ink', name: '浮格蓝', tone: '深色' },
   { id: 'ice-light', name: '浮格蓝', tone: '浅色' },
@@ -66,6 +66,49 @@ export function useHostWindow(mode: 'management' | 'display') {
     }
   };
   return { data, refresh, message, setMessage, busy, run };
+}
+
+export function WidgetOpacity({ instance, opacity = 100, run, onPreview }: {
+  instance: string; opacity?: number; run: RunAction; onPreview?: (opacity?: number) => void;
+}) {
+  const slider = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState<number>();
+  const queued = useRef<number | undefined>(undefined);
+  const saving = useRef(false);
+  useEffect(() => () => onPreview?.(undefined), [onPreview]);
+  useEffect(() => {
+    const input = slider.current!;
+    // 拖动时只预览，原生 change 在松手或键盘调节时提交。连续操作只排队保留最新值。
+    const commit = async () => {
+      queued.current = 100 - input.valueAsNumber;
+      if (saving.current) return;
+      saving.current = true;
+      let last: number;
+      do {
+        last = queued.current;
+        queued.current = undefined;
+        await run(() => invoke('window_action', { action: 'set-widget-opacity', instance, opacity: last }));
+      } while (queued.current !== undefined);
+      saving.current = false;
+      // 保存返回时用户可能已经开始下一次拖动，或收起后重新打开了菜单。
+      if (slider.current !== input || 100 - input.valueAsNumber !== last) return;
+      setDraft(undefined);
+      onPreview?.(undefined);
+    };
+    input.addEventListener('change', commit);
+    return () => input.removeEventListener('change', commit);
+  }, [instance, run, onPreview]);
+  const percent = draft ?? 100 - opacity;
+  return <label className="widget-opacity">透明度<output>{percent}%</output>
+    <input ref={slider} type="range" aria-label="组件透明度" aria-valuetext={`${percent}%`} min="0" max="100" value={percent}
+      onPointerCancel={() => { setDraft(undefined); onPreview?.(undefined); }}
+      onChange={event => {
+        const value = event.currentTarget.valueAsNumber;
+        const reset = !saving.current && value === 100 - opacity;
+        setDraft(reset ? undefined : value);
+        onPreview?.(reset ? undefined : 100 - value);
+      }} />
+  </label>;
 }
 
 export function useAppTheme(data?: Snapshot) {

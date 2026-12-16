@@ -60,11 +60,30 @@ index 3e8d1af..95944a5 100644
          if (Win32Helper.GetCursorPos(out Win32Helper.POINT contextPoint))
          {
              _lastItemContextScreenPoint = (contextPoint.X, contextPoint.Y);
-@@ -1492,8 +1508,12 @@ public sealed partial class FileSurfaceContent :
+@@ -1492,8 +1508,31 @@ public sealed partial class FileSurfaceContent :
          // Copy so IM-style receivers can never resolve the drop to Move
          // and delete the original (feedback 500); Windows 11 keeps Copy|Move
          // plus the preference below.
 +#if SOULDESK_GRID_PREVIEW
++        if (ReferenceGridPreview.Current?.Renderer is { State.DesktopLayer: not null } renderer &&
++            ViewModel.MappedFolderPath is null &&
++            renderer.State.Boxes.SelectMany(b => b.Box.Tabs).Any(t => t.Id == WidgetId && !t.Search && t.Folder is null))
++        {
++            string tab = WidgetId;
++            string[] paths = _activeDragSourcePaths;
++            try
++            {
++                _referenceDesktopDrop?.Dispose();
++                _referenceDesktopDrop = new ReferenceDesktopDrop(renderer.DesktopOwner, paths, () =>
++                    DispatcherQueue.TryEnqueue(() => _ = ReleaseDesktopAsync(renderer, tab, paths)));
++            }
++            catch (Exception error)
++            {
++                CancelDrag("desktop-unavailable");
++                ReferenceFailure(error);
++                return;
++            }
++        }
 +        e.AllowedOperations = DataPackageOperation.Link | DataPackageOperation.Copy;
 +#else
          e.AllowedOperations = FileItemDragPackage.ResolveDragOutAllowedOperations(
@@ -73,7 +92,7 @@ index 3e8d1af..95944a5 100644
          _activeDragAllowedOperations = e.AllowedOperations;
          // TryPrepare always writes None; the user's drag-out setting is the
          // actual preferred effect. It only reaches Windows 11 targets; on
-@@ -1501,6 +1521,9 @@ public sealed partial class FileSurfaceContent :
+@@ -1501,6 +1540,9 @@ public sealed partial class FileSurfaceContent :
          e.Data.RequestedOperation =
              FileItemDragPackage.ResolveDragOutPreferredOperation(
                  _settingsService.Settings.FileWidget.ManagedDragOutAction);
@@ -83,7 +102,19 @@ index 3e8d1af..95944a5 100644
          _sourceDragSession.Begin(_activeDragSessionId);
          MaybeShowDragOutModifierTip(e.AllowedOperations);
          // The OLE IDataObject cannot expose the in-app token to our own
-@@ -1606,6 +1629,9 @@
+@@ -1579,6 +1621,11 @@
+         bool handledAsStackMembership =
+             _activeDragHandledAsStackMembership;
++#if SOULDESK_GRID_PREVIEW
++        bool releasedToDesktop = _referenceDesktopDrop?.Dropped == true;
++        _referenceDesktopDrop?.Dispose();
++        _referenceDesktopDrop = null;
++#endif
+         // Captured before the resets below: the drag-out result hint runs
+         // after the session fields are cleared and still needs the set this
+         // gesture advertised to decide whether modifiers could flip it.
+         DataPackageOperation allowedOperations = _activeDragAllowedOperations;
+@@ -1606,6 +1653,9 @@
          // is resolved here instead: the shortcut owns the gesture, the files
          // stay in the grid, and no reorder commits.
          bool launchedFromCompletedDrag =
@@ -93,7 +124,17 @@ index 3e8d1af..95944a5 100644
              !_isDisposed &&
              ShouldLaunchFromCompletedInternalDrag(dropResult, fromStackPopover) &&
              !WasLaunchConsumedRecently() &&
-@@ -1635,6 +1661,9 @@
+@@ -1620,6 +1670,9 @@
+             if (launchedFromCompletedDrag || _isDisposed)
+             {
+                 return;
+             }
++#if SOULDESK_GRID_PREVIEW
++            if (releasedToDesktop) return;
++#endif
+
+             bool allowReleaseRecovery = ShouldRecoverUnhandledSourceDrop(
+@@ -1635,6 +1688,9 @@
                  handledAsStackMembership = true;
              }
 
@@ -103,7 +144,7 @@ index 3e8d1af..95944a5 100644
              ExternalDragObservation observation = ResolveExternalDragObservation(
                  dropResult,
                  hasStorageItems,
-@@ -1947,6 +1976,9 @@
+@@ -1947,6 +2003,9 @@
 
      private async Task RenameItemAsync(WidgetItem item)
      {
@@ -113,7 +154,7 @@ index 3e8d1af..95944a5 100644
          if (TryBlockTransferMutation([item]))
          {
              return;
-@@ -2555,6 +2587,14 @@ public sealed partial class FileSurfaceContent :
+@@ -2555,6 +2614,14 @@ public sealed partial class FileSurfaceContent :
  
      private void Root_DragOver(object sender, DragEventArgs e)
      {
@@ -128,7 +169,7 @@ index 3e8d1af..95944a5 100644
          ApplySurfaceDragOverFeedback(
              e,
              allowInternalReorderPreview: true);
-@@ -2562,6 +2602,14 @@ public sealed partial class FileSurfaceContent :
+@@ -2562,6 +2629,14 @@ public sealed partial class FileSurfaceContent :
  
      internal void ApplyHostEdgeDragOverFeedback(DragEventArgs e)
      {
@@ -143,7 +184,7 @@ index 3e8d1af..95944a5 100644
          ApplySurfaceDragOverFeedback(
              e,
              allowInternalReorderPreview: false);
-@@ -3048,6 +3096,13 @@ public sealed partial class FileSurfaceContent :
+@@ -3048,6 +3123,13 @@ public sealed partial class FileSurfaceContent :
      private async void Root_Drop(object sender, DragEventArgs e)
      {
          e.Handled = true;
@@ -157,7 +198,7 @@ index 3e8d1af..95944a5 100644
          // Rebuilding an item projection can reenter WinUI. Revoke DragOver's
          // provisional Move before any projection or target state can change.
          e.AcceptedOperation = DataPackageOperation.None;
-@@ -5206,6 +5261,13 @@
+@@ -5206,6 +5288,13 @@
              return;
          }
 
@@ -171,7 +212,7 @@ index 3e8d1af..95944a5 100644
          ApplySurfaceReorder(position);
          if (string.IsNullOrWhiteSpace(_surfaceReorderStackKey))
          {
-@@ -5269,6 +5331,15 @@
+@@ -5269,6 +5358,15 @@
          CoreVirtualKeyStates menuState =
              InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu);
          bool alt = menuState.HasFlag(CoreVirtualKeyStates.Down);
@@ -187,7 +228,7 @@ index 3e8d1af..95944a5 100644
          if (alt && e.Key == VirtualKey.Up && ViewModel.CanNavigateUp)
          {
              e.Handled = true;
-@@ -5755,6 +5826,9 @@
+@@ -5755,6 +5853,9 @@
 
      private async Task CopySelectionToClipboardAsync(bool cut)
      {
@@ -197,7 +238,7 @@ index 3e8d1af..95944a5 100644
          if (TryBlockTransferClipboard(GetSelectedItems(), cut))
          {
              return;
-@@ -5814,6 +5888,13 @@
+@@ -5814,6 +5915,13 @@
 
      private async Task PasteFromClipboardAsync()
      {
@@ -211,7 +252,7 @@ index 3e8d1af..95944a5 100644
          if (_isDisposed ||
              _isImportBusy ||
              TryBlockTransferMutation(ViewModel.CurrentFolderPath))
-@@ -6019,6 +6100,13 @@
+@@ -6019,6 +6127,13 @@
          IReadOnlyList<WidgetItem> items,
          bool permanently = false)
      {
@@ -225,6 +266,17 @@ index 3e8d1af..95944a5 100644
          if (items.Count == 0 || TryBlockTransferMutation(items))
          {
              return;
+@@ -6276,6 +6391,10 @@
+         _isDisposed = true;
++#if SOULDESK_GRID_PREVIEW
++        _referenceDesktopDrop?.Dispose();
++        _referenceDesktopDrop = null;
++#endif
+         _isReadyForReuse = false;
+         ClearOpenItemStateForDispose();
+         _lifetimeCancellation.Cancel();
+         CancelAndResetTrackedImport();
+         _lifetimeCancellation.Dispose();
 diff --git a/src/DeskBox/Controls/WidgetShell.xaml.cs b/src/DeskBox/Controls/WidgetShell.xaml.cs
 --- a/src/DeskBox/Controls/WidgetShell.xaml.cs
 +++ b/src/DeskBox/Controls/WidgetShell.xaml.cs
@@ -443,13 +495,15 @@ diff --git a/src/DeskBox/Services/WidgetGroupMenuBuilder.cs b/src/DeskBox/Servic
 diff --git a/src/DeskBox/Helpers/NativeDropTarget.cs b/src/DeskBox/Helpers/NativeDropTarget.cs
 --- a/src/DeskBox/Helpers/NativeDropTarget.cs
 +++ b/src/DeskBox/Helpers/NativeDropTarget.cs
-@@ -1434,6 +1434,25 @@
+@@ -1434,6 +1434,28 @@
          return TryQueryFormat(pDataObj, s_fileGroupDescriptorFormat, TYMED_HGLOBAL, -1);
      }
 
 +#if SOULDESK_GRID_PREVIEW
 +    // 仅在放下时取 Windows 的原始文件列表。不要把 .lnk 转成目标程序，也不接管拖放源。
-+    internal static IReadOnlyList<string> ReadReferenceFiles(Windows.ApplicationModel.DataTransfer.DataPackageView data)
++    internal static IReadOnlyList<string> ReadReferenceFiles(nint data) => TryExtractHDropPathHints(data);
++    internal static IReadOnlyList<string> ReadReferenceFiles(Windows.ApplicationModel.DataTransfer.DataPackageView data,
++        Action<nint>? inspect = null)
 +    {
 +        nint view = WinRT.MarshalInspectable<Windows.ApplicationModel.DataTransfer.DataPackageView>.FromManaged(data);
 +        nint source = 0;
@@ -457,6 +511,7 @@ diff --git a/src/DeskBox/Helpers/NativeDropTarget.cs b/src/DeskBox/Helpers/Nativ
 +        {
 +            var iid = typeof(System.Runtime.InteropServices.ComTypes.IDataObject).GUID;
 +            if (view == 0 || Marshal.QueryInterface(view, in iid, out source) < 0) return [];
++            inspect?.Invoke(source);
 +            return TryExtractHDropPathHints(source);
 +        }
 +        finally
@@ -1700,7 +1755,7 @@ index 0000000..e88c75a
 +                foreach (var entry in _referenceWindows.Where(entry => entry.Window.Config.Name is "图标拖排" or "列表拖排"))
 +                    await ((FileWidgetContentAdapter)entry.Content).RequireSurface().VerifyReferenceReorderAsync();
 +                foreach (var entry in _referenceWindows.Where(entry => entry.Window.Config.Name == "拖入样本"))
-+                    await ((FileWidgetContentAdapter)entry.Content).RequireSurface().VerifyReferenceDropAsync(preview);
++                    await ((FileWidgetContentAdapter)entry.Content).RequireSurface().VerifyReferenceDropAsync(preview, entry.Window.WindowHandle);
 +                if (isolated.Refresh())
 +                    await SetReferenceWindowsAsync(ReferenceDefinitions(isolated.State));
 +            }
@@ -2605,7 +2660,7 @@ new file mode 100644
 index 0000000..2782f98
 --- /dev/null
 +++ b/src/DeskBox/Services/ReferenceGridRenderer.cs
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,259 @@
 +#if SOULDESK_GRID_PREVIEW
 +using System.Diagnostics;
 +using System.Globalization;
@@ -2660,6 +2715,7 @@ index 0000000..2782f98
 +    {
 +        _directory = directory;
 +        _state = Read();
++        _lastStateRead = Environment.TickCount64;
 +        if (_state.Version != 1 || Path.GetFileName(directory) != "deskbox-renderer-" + _state.Session ||
 +            !Guid.TryParseExact(_state.Session, "N", out _) || desktop != (_state.DesktopLayer is not null) ||
 +            _state.SettingsOnly != settingsOnly)
@@ -2719,7 +2775,13 @@ index 0000000..2782f98
 +        var stamp = File.GetLastWriteTimeUtc(Path.Combine(_directory, "state.json"));
 +        long now = Environment.TickCount64;
 +        if (polling && stamp == _lastStateWrite && now - _lastStateRead < 1000) return false;
-+        Snapshot next = Read();
++        Snapshot next;
++        try { next = Read(); }
++        catch (IOException error) when (polling && Temporary(error) && now - _lastStateRead < 3500)
++        {
++            // 正在替换的快照留到下一次轮询，期间保持窗口和心跳。持续缺失仍按失效会话处理。
++            return false;
++        }
 +        if (next.Session != _state.Session || next.OwnerStarted != _state.OwnerStarted ||
 +            next.OwnerPid != _state.OwnerPid || next.Version != _state.Version || next.Revision < _state.Revision ||
 +            next.DesktopLayer != _state.DesktopLayer || next.DesktopStarted != _state.DesktopStarted ||
@@ -2745,10 +2807,25 @@ index 0000000..2782f98
 +        File.Move(staged, Path.Combine(_directory, "pulse.json"), overwrite: true);
 +    }
 +
++    private static bool Temporary(IOException error) => (error.HResult & 0xffff) is 2 or 32 or 33;
++
++    private FileStream OpenState()
++    {
++        string path = Path.Combine(_directory, "state.json");
++        for (int attempt = 0; ; attempt++)
++        {
++            try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
++            catch (IOException error) when (attempt < 3 && Temporary(error))
++            {
++                // 只重开读取句柄，不重发拖放或布局变更请求。
++                Thread.Sleep(5 << attempt);
++            }
++        }
++    }
++
 +    private Snapshot Read()
 +    {
-+        using var input = new FileStream(Path.Combine(_directory, "state.json"),
-+            FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
++        using var input = OpenState();
 +        if (input.Length > 4 * 1024 * 1024)
 +            throw new InvalidDataException("SoulDesk 格子布局超过 4 MiB。");
 +        return JsonSerializer.Deserialize<Snapshot>(input)
@@ -2963,7 +3040,7 @@ new file mode 100644
 index 0000000..136ac2b
 --- /dev/null
 +++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,545 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Models;
 +using DeskBox.Services;
@@ -2973,11 +3050,26 @@ index 0000000..136ac2b
 +using Microsoft.UI.Xaml.Controls;
 +using Windows.ApplicationModel.DataTransfer;
 +using System.Runtime.CompilerServices;
++using System.Runtime.InteropServices;
++using DeskBox.Platform;
 +
 +namespace DeskBox.Controls.WidgetContents;
 +
 +public sealed partial class FileSurfaceContent
 +{
++    private ReferenceDesktopDrop? _referenceDesktopDrop;
++
++    private async Task ReleaseDesktopAsync(ReferenceGridRenderer renderer, string tab, string[] paths)
++    {
++        try
++        {
++            var saved = await renderer.SubmitAsync("release", tab, paths, null, CancellationToken.None);
++            if (!saved.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase))
++                throw new InvalidOperationException("格子未确认移出，请核对原格子。");
++        }
++        catch (Exception error) { ReferenceFailure(error); }
++    }
++
 +    private const string ReferencePathPrefix = "SoulDesk.DesktopGrid.Path/1|";
 +    private static readonly ConditionalWeakTable<DragEventArgs, object> s_referenceDropEvents = new();
 +
@@ -3357,7 +3449,7 @@ index 0000000..136ac2b
 +    }
 +
 +    // 隔离验收使用 Windows 拖放数据包，覆盖空格子接收同名文档和快捷方式。
-+    internal async Task VerifyReferenceDropAsync(ReferenceGridPreview workspace)
++    internal async Task VerifyReferenceDropAsync(ReferenceGridPreview workspace, nint window)
 +    {
 +        var document = Path.Combine(workspace.FixtureRoot, "拖入样本.txt");
 +        var shortcut = Path.Combine(workspace.FixtureRoot, "拖入样本.lnk");
@@ -3377,7 +3469,121 @@ index 0000000..136ac2b
 +            !paths.SequenceEqual(new[] { document, shortcut }, StringComparer.OrdinalIgnoreCase) ||
 +            (await ViewModel.ImportPathsAsync(paths)).Count != 2)
 +            throw new InvalidOperationException("未能按原路径拖入同名文档与快捷方式。");
++
++        int commits = 0;
++        using (var target = new ReferenceDesktopDrop(window, paths, () => ++commits == 1))
++        {
++            NativeDropTarget.ReadReferenceFiles(view, source =>
++            {
++                uint effect = 5;
++                target.DragEnter(source, 0, default, ref effect);
++                target.DragLeave();
++                if (commits != 0 || effect != 4) throw new InvalidOperationException("取消拖动误移出。");
++                effect = 1;
++                target.Drop(source, 0, default, ref effect);
++                if (commits != 0 || effect != 0) throw new InvalidOperationException("桌面接收了复制请求。");
++                effect = 5;
++                target.Drop(source, 0, default, ref effect);
++                if (commits != 1 || !target.Dropped || effect != 4)
++                    throw new InvalidOperationException("桌面未接收原始文件引用。");
++            });
++        }
++        var renderer = workspace.Renderer!;
++        await ReleaseDesktopAsync(renderer, WidgetId, paths);
++        renderer.Refresh();
++        if (renderer.State.Boxes.SelectMany(b => b.Box.Tabs).Single(t => t.Id == WidgetId).Items.Length != 0 ||
++            !paths.All(File.Exists) || (await renderer.SubmitAsync("group", WidgetId, paths, null, CancellationToken.None)).Count != 2)
++            throw new InvalidOperationException("多选移出或再次入格失败。");
 +    }
++}
++// 只在普通格子文件拖动期间接收桌面落点。窗口是桌面层的子窗口，不覆盖格子和其他应用。
++[System.Runtime.InteropServices.Marshalling.GeneratedComClass]
++internal sealed partial class ReferenceDesktopDrop : INativeDropTarget, IDisposable
++{
++    private const uint Link = 4;
++    private readonly string[] _paths;
++    private readonly Func<bool> _commit;
++    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _expiry;
++    private nint _window;
++    private bool _registered;
++    private bool _released;
++    internal bool Dropped { get; private set; }
++
++    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
++    private static extern nint CreateWindowExW(uint ex, string name, string title, uint style,
++        int x, int y, int width, int height, nint parent, nint menu, nint instance, nint data);
++    [DllImport("user32.dll")] private static extern bool DestroyWindow(nint hwnd);
++    [DllImport("user32.dll")] private static extern bool GetClientRect(nint hwnd, out Win32Helper.RECT rect);
++
++    internal ReferenceDesktopDrop(nint desktop, string[] paths, Func<bool> commit)
++    {
++        _paths = paths;
++        _commit = commit;
++        _expiry = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
++        if (desktop == 0 || !GetClientRect(desktop, out var area) || area.Right <= 0 || area.Bottom <= 0)
++            throw new InvalidOperationException("桌面已变化，无法开始拖动。");
++        Marshal.ThrowExceptionForHR(OleDropTargetNativeMethods.OleInitialize(0));
++        try
++        {
++            // WS_EX_LAYERED | WS_EX_NOACTIVATE，WS_CHILD | SS_NOTIFY。透明度为零会穿透至 Explorer。
++            _window = CreateWindowExW(0x08080000, "STATIC", "", 0x40000100, 0, 0,
++                area.Right, area.Bottom, desktop, 0, 0, 0);
++            if (_window == 0 || !Win32Helper.SetLayeredWindowAttributes(_window, 0, 1, 2))
++                throw new InvalidOperationException("无法准备桌面移出操作。");
++            NativeDropTargetComInterop.Register(_window, this);
++            _registered = true;
++            if (!Win32Helper.SetWindowPos(_window, 0, 0, 0, 0, 0, 0x0053)) // 显示置前，不激活
++                throw new InvalidOperationException("无法显示桌面移出区域。");
++            // 即使源控件被重建而未收到 DropCompleted，也不可继续挡住桌面。
++            _expiry.Interval = TimeSpan.FromMilliseconds(450);
++            _expiry.Tick += (_, _) =>
++            {
++                if (Win32Helper.IsAnyMouseButtonDown()) _released = false;
++                else if (_released) Dispose();
++                else _released = true;
++            };
++            _expiry.Start();
++        }
++        catch { Dispose(); throw; }
++    }
++
++    public int DragEnter(nint data, uint keys, NativeDropTarget.POINT point, ref uint effect) =>
++        DragOver(keys, point, ref effect);
++    public int DragOver(uint keys, NativeDropTarget.POINT point, ref uint effect)
++    {
++        effect &= Link;
++        return 0;
++    }
++    public int DragLeave() => 0;
++    public int Drop(nint data, uint keys, NativeDropTarget.POINT point, ref uint effect)
++    {
++        bool link = (effect & Link) != 0;
++        effect = 0;
++        try
++        {
++            if (_registered && !Dropped && link &&
++                NativeDropTarget.ReadReferenceFiles(data).SequenceEqual(_paths, StringComparer.OrdinalIgnoreCase) &&
++                _commit())
++            {
++                Dropped = true;
++                effect = Link;
++            }
++        }
++        catch (Exception error) { App.Log($"桌面移出未完成 {error.GetType().Name}"); }
++        return 0;
++    }
++
++    public void Dispose()
++    {
++        if (_disposed) return;
++        _disposed = true;
++        _expiry.Stop();
++        if (_registered) Ole32NativeMethods.RevokeDragDrop(_window);
++        _registered = false;
++        if (_window != 0) DestroyWindow(_window);
++        OleDropTargetNativeMethods.OleUninitialize();
++    }
++    private bool _disposed;
 +}
 +#endif
 diff --git a/src/DeskBox/Views/ContentWidgetWindow.ReferenceGrid.cs b/src/DeskBox/Views/ContentWidgetWindow.ReferenceGrid.cs

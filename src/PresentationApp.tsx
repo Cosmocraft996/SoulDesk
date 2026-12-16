@@ -66,7 +66,8 @@ function DesktopWindow({ instance }: { instance: string }) {
   const { requestRemove, removeDialog } = useInstanceRemoval(host);
   useAppTheme(data);
   return <main className="desktop-shell" data-widget-backdrop={data?.widgetBackdrop || undefined}>
-    <WidgetSurface instance={instance} items={surfaceActions(instance, data, busy, run, requestRemove)}
+    <WidgetSurface instance={instance} opacity={data?.instances.find(item => item.id === instance)?.opacity}
+      run={run} items={surfaceActions(instance, data, busy, run, requestRemove)}
       notice={message && <p className="notice" role="status">{message}</p>} onError={setMessage}
       onDrag={e => { if (e.button === 0) void invoke('surface_pointer', { resize: false }).catch(error => setMessage(String(error))); }}
       onResize={e => { if (e.button === 0) void invoke('surface_pointer', { resize: true }).catch(error => setMessage(String(error))); }}>
@@ -148,7 +149,7 @@ function PanelWindow({ viewId }: { viewId: string | null }) {
     {menu && <aside className="panel-settings-popover">{panelControls}<button className="icon-button" title="关闭设置" aria-label="关闭设置" onClick={() => setMenu(false)}><Icon name="close" /></button></aside>}
     {message && <div className="panel-notice"><p className="notice" role="status">{message}</p></div>}
     <section id="panel-group-content" className="panel-group-content" role="tabpanel" aria-label={groupName(groups.active)}>
-      {!data ? <div className="empty panel-empty" role="status">正在加载面板…</div> : panelInstances.length ? <PanelCanvas key={`${panelCycle}:${groups.active ?? ''}`} group={groups.active} instances={panelInstances} packages={data.packages} saved={data.panelLayouts} version={id => widgetVersion(data, id)} items={controls} onError={setMessage} position={data.panelScroll} onScrollPosition={savePanelScroll} enabled={!viewId || data.panelOpen} target={data.panelTarget} onGroupDropChange={setDropGroup} onMoveToGroup={dropIntoGroup} /> : <div className="empty panel-empty"><button className="icon-button" title="添加组件" aria-label="添加组件" onClick={() => void run(() => action('show'))}><Icon name="plus" width="28" height="28" /></button><p>{groups.active ? '这个分组还没有可见组件' : '从组件库添加到面板'}<br />可用组件工具栏的“移动到分组”按钮调整归属</p></div>}
+      {!data ? <div className="empty panel-empty" role="status">正在加载面板…</div> : panelInstances.length ? <PanelCanvas key={`${panelCycle}:${groups.active ?? ''}`} group={groups.active} instances={panelInstances} packages={data.packages} saved={data.panelLayouts} version={id => widgetVersion(data, id)} items={controls} run={run} onError={setMessage} position={data.panelScroll} onScrollPosition={savePanelScroll} enabled={!viewId || data.panelOpen} target={data.panelTarget} onGroupDropChange={setDropGroup} onMoveToGroup={dropIntoGroup} /> : <div className="empty panel-empty"><button className="icon-button" title="添加组件" aria-label="添加组件" onClick={() => void run(() => action('show'))}><Icon name="plus" width="28" height="28" /></button><p>{groups.active ? '这个分组还没有可见组件' : '从组件库添加到面板'}<br />可用组件工具栏的“移动到分组”按钮调整归属</p></div>}
     </section>
   </main>;
 }

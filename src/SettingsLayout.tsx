@@ -88,7 +88,7 @@ const destinations: Destination[] = [
   { tab: 'notifications', label: '灵动通知', id: 'notification-island', terms: '透明度 音量 显隐 静音 条数 模拟来电 测试' },
   { tab: 'notifications', label: '行情铃声', id: 'notification-sounds', terms: '上涨 下跌 试听 声音' },
   { tab: 'notifications', label: '灵动通知历史', id: 'notification-history', terms: '清空 保留天数 排队' },
-  { tab: 'instances', label: '已添加的组件', terms: '实例 显示 隐藏 桌面 侧栏' },
+  { tab: 'instances', label: '已添加的组件', terms: '实例 显示 隐藏 桌面 侧栏 组件透明度' },
   { tab: 'library', label: '组件库', terms: '安装 导入 ZIP 本地 组件包' },
   { tab: 'gallery', label: '官方广场', terms: '安装 下载 目录' },
   { tab: 'data', label: '公开行情网络', id: 'market-network', terms: '代理 系统 直连 HTTP SOCKS5 重连 监控缺口' },

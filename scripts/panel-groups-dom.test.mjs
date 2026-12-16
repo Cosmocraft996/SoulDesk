@@ -277,6 +277,12 @@ async function fixture({ legacy = false, active = null, locked = false, query = 
         state.appTheme = args.theme;
         return;
       }
+      if (command === 'window_action' && args.action === 'set-widget-opacity') {
+        if (f.gate) await f.gate;
+        if (f.fail) throw Error('测试透明度保存失败');
+        state.instances.find(item => item.id === args.instance).opacity = args.opacity;
+        return;
+      }
       if (command === 'window_action' && ['enable-widget-backdrop', 'disable-widget-backdrop'].includes(args.action)) {
         if (f.fail) throw Error('测试衬底保存失败');
         state.widgetBackdrop = args.action === 'enable-widget-backdrop';
@@ -1483,6 +1489,63 @@ test('桌面和面板已展示的组件随全局偏好刷新，无需重建组�
   }
 });
 
+test('桌面和侧栏按实例预览透明度，松手保存，失败恢复原值且不重建组件', async () => {
+  for (const [query, id] of [['?instance=desktop', 'desktop'], ['?panel=1', 'b']]) {
+    const f = await fixture({ query });
+    try {
+      const surface = document.querySelector('.widget-surface');
+      const opacity = () => surface.style.getPropertyValue('--widget-opacity');
+      const saved = f.state.instances.find(item => item.id === id);
+      const frame = surface.querySelector('[data-instance]');
+      assert.equal(opacity(), '1');
+      await click(surface.querySelector('[aria-label="更多功能"]'));
+      const slider = button('组件透明度');
+      const commit = () => act(async () => slider.dispatchEvent(new Event('change', { bubbles: true })));
+      assert.equal(slider.value, '0');
+      await input(slider, '30');
+      await input(slider, '58');
+      assert.equal(opacity(), '0.42');
+      assert.equal(surface.querySelector('output').textContent, '58%');
+      assert.equal(saved.opacity, undefined);
+      await commit();
+      assert.equal(saved.opacity, 42);
+      assert.equal(opacity(), '0.42');
+      assert.ok(f.state.instances.filter(item => item !== saved).every(item => item.opacity === undefined));
+      f.fail = true;
+      await input(slider, '100');
+      assert.equal(opacity(), '0');
+      await commit();
+      assert.equal(opacity(), '0.42');
+      assert.equal(slider.value, '58');
+      assert.match(document.querySelector('.notice').textContent, /测试透明度保存失败/);
+      assert.equal(surface.querySelector('[data-instance]'), frame);
+    } finally { await f.close(); }
+  }
+});
+
+test('已添加列表可找回完全透明的实例，连续调节按最后一次保存', async () => {
+  const f = await fixture({ query: '?tab=instances' });
+  try {
+    const item = f.state.instances.find(item => item.id === 'desktop');
+    item.opacity = 0;
+    await act(async () => { for (const callback of f.listeners.get('host:changed')) callback(); });
+    const row = [...document.querySelectorAll('.instance-row')].find(node => node.textContent.includes('实例 desktop'));
+    await click(row.querySelector('summary'));
+    const slider = row.querySelector('[aria-label="组件透明度"]');
+    assert.equal(slider.value, '100');
+    const gate = Promise.withResolvers();
+    f.gate = gate.promise;
+    for (const value of ['80', '25', '0']) {
+      await input(slider, value);
+      await act(async () => slider.dispatchEvent(new Event('change', { bubbles: true })));
+    }
+    await act(async () => gate.resolve());
+    assert.equal(item.opacity, 100);
+    assert.equal(slider.value, '0');
+    assert.deepEqual(f.calls.filter(([, args]) => args?.action === 'set-widget-opacity').map(([, args]) => args.opacity), [20, 100]);
+  } finally { await f.close(); }
+});
+
 test('桌面外壳接收边线事件，清空及切换实例时移除高亮和旧监听', async () => {
   const f = { listeners: new Map(), errors: [], invoke: async () => {} };
   globalThis.panelFixture = f;
@@ -1511,7 +1574,7 @@ test('组件工具栏直接提供分组和删除，窄卡片的更多菜单按 E
     const actions = [...surface.querySelectorAll('.surface-toolbar button')];
     assert.deepEqual(actions.map(node => node.ariaLabel), ['放回桌面', '隐藏组件', '移动到分组', '删除实例', '更多功能']);
     assert.ok(actions.slice(-3, -1).every(node => !node.hasAttribute('data-overflow')));
-    assert.ok(more.hasAttribute('data-compact-only'));
+    assert.equal(more.hasAttribute('data-compact-only'), false);
     await click(more);
     const menu = surface.querySelector('.surface-menu');
     assert.equal(more.getAttribute('aria-expanded'), 'true');

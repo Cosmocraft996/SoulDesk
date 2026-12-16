@@ -32,6 +32,7 @@ internal static partial class GridAcceptance
                 VerifyModel(Path.GetFullPath(args[1]));
                 VerifyRendererModel(Path.Combine(Path.GetFullPath(args[1]), "renderer"));
                 VerifyDropHandoff(Path.Combine(Path.GetFullPath(args[1]), "drop-handoff"));
+                VerifyWallpaperMonitors();
                 VerifyShellIdentity(Path.Combine(Path.GetFullPath(args[1]), "shell-identity"));
                 VerifyOrganization(Path.Combine(Path.GetFullPath(args[1]), "organization"));
                 VerifyHostedActions(Path.Combine(Path.GetFullPath(args[1]), "hosted"));
@@ -2951,13 +2952,20 @@ internal static partial class GridAcceptance
         Require(list != IntPtr.Zero, "缺少隔离文件列表");
         using (var bitmap = new Bitmap(880, 600))
         {
-            using (var graphics = Graphics.FromImage(bitmap))
+            // Shell 刷新期间可能暂停绘制。仅在两个采样点都保留测试底色时等待。
+            Wait(() =>
             {
-                graphics.Clear(Color.Magenta);
-                var dc = graphics.GetHdc();
-                try { SendListMessage(list, 0x0318, dc, new IntPtr(0xC)); }
-                finally { graphics.ReleaseHdc(dc); }
-            }
+                Application.DoEvents();
+                using (var graphics = Graphics.FromImage(bitmap))
+                {
+                    graphics.Clear(Color.Magenta);
+                    var dc = graphics.GetHdc();
+                    try { SendListMessage(list, 0x0318, dc, new IntPtr(0xC)); }
+                    finally { graphics.ReleaseHdc(dc); }
+                }
+                return bitmap.GetPixel(650, 420).ToArgb() != Color.Magenta.ToArgb() ||
+                    bitmap.GetPixel(800, 120).ToArgb() != Color.Magenta.ToArgb();
+            }, 7000, "系统列表未恢复绘制");
             int expected = surface.BackColor.ToArgb();
             Require(bitmap.GetPixel(650, 420).ToArgb() == expected && bitmap.GetPixel(800, 120).ToArgb() == Color.SeaGreen.ToArgb(),
                 "系统列表用自己的底色覆盖了桌面背景");
@@ -2973,6 +2981,42 @@ internal static partial class GridAcceptance
                 Require(drawn, "格外图标没有画在桌面背景上");
             }
         }
+    }
+
+    private sealed class WallpaperMonitors : DesktopWallpaper.IDesktopWallpaper
+    {
+        internal string[] Devices;
+        public void GetMonitorDevicePathCount(out uint count) { count = (uint)Devices.Length; }
+        public void GetMonitorDevicePathAt(uint index, out string id) { id = Devices[index]; }
+        public int GetMonitorRECT(string id, out DesktopWallpaper.MonitorArea area)
+        {
+            // 失败时故意返回看似有效的副屏坐标，检查调用方是否先判断 HRESULT。
+            area = id == "main" ? new DesktopWallpaper.MonitorArea { Right = 2560, Bottom = 1600 } :
+                new DesktopWallpaper.MonitorArea { Left = -1920, Bottom = 1080 };
+            if (id == "detached") return 1;
+            if (id == "failed") return unchecked((int)0x80004005);
+            return 0;
+        }
+        public void SetWallpaper() { throw new NotSupportedException(); }
+        public void GetWallpaper(string id, out string path) { throw new NotSupportedException(); }
+        public void SetBackgroundColor() { throw new NotSupportedException(); }
+        public void GetBackgroundColor(out int color) { throw new NotSupportedException(); }
+        public void SetPosition() { throw new NotSupportedException(); }
+        public void GetPosition(out DesktopWallpaper.Position position) { throw new NotSupportedException(); }
+    }
+
+    private static void VerifyWallpaperMonitors()
+    {
+        var screens = new[] { new Rectangle(0, 0, 2560, 1600), new Rectangle(-1920, 0, 1920, 1080) };
+        var desktop = new WallpaperMonitors { Devices = new[] { "failed", "main", "detached", "left" } };
+        var active = DesktopWallpaper.ActiveMonitors(desktop, screens);
+        Require(active.Count == 2 && active[screens[0]] == "main" && active[screens[1]] == "left",
+            "多余的壁纸记录阻断或替换了在用屏幕");
+        desktop.Devices = new[] { "main", "failed", "main" };
+        bool refused = false;
+        try { DesktopWallpaper.ActiveMonitors(desktop, screens); }
+        catch (InvalidOperationException) { refused = true; }
+        Require(refused, "在用屏幕缺失时仍允许切换桌面背景");
     }
 
     private static void VerifyNativeFolder(string root)
@@ -3132,6 +3176,36 @@ internal static partial class GridAcceptance
             ready(0);
             VerifyFolderBackground(surface);
         }
+        using (var dual = new DesktopFolderView())
+        {
+            // 主屏位于右下方，副屏在左侧且更高。工作区排除任务栏，窗口仍覆盖整个虚拟桌面。
+            dual.PrepareFixture(root, exclude(shortcut));
+            dual.ConfigureWorkAreas(new Rectangle(-440, -60, 880, 600), new[] {
+                new Rectangle(0, 0, 440, 500), new Rectangle(-440, -60, 440, 560)
+            });
+            var primary = new Rectangle(440, 60, 440, 500);
+            Action checkPrimary = () => Wait(() =>
+            {
+                Application.DoEvents();
+                if (!dual.Ready()) return false;
+                var layout = ShellIcons.Layout.Capture(dual.Items);
+                return (layout.Flags & 1) != 0 && layout.Positions.Count == 3 &&
+                    layout.Positions.Values.All(point => primary.Contains(point));
+            }, 7800, "自动排列的格外图标未从主屏工作区开始");
+            checkPrimary();
+            dual.ChangeFilter(exclude(document));
+            checkPrimary();
+            dual.Items.SetCurrentFolderFlags(5, 0);
+            var manual = ShellIcons.Layout.Capture(dual.Items);
+            manual.Positions[other] = new Point(120, 180);
+            manual.Apply(dual.Items);
+            Wait(() =>
+            {
+                Application.DoEvents();
+                var positions = ShellIcons.Layout.Capture(dual.Items).Positions;
+                return positions[other] == manual.Positions[other] && primary.Contains(positions[shortcut]);
+            }, 3000, "手动排列时未保留分屏位置");
+        }
         Require(initial == Fingerprint(document, other, shortcut), "系统筛选改变了原始文件或属性");
     }
 
@@ -3231,7 +3305,8 @@ internal static partial class GridAcceptance
                 var dropped = windows.Single(entry => (string)entry["name"] == "拖入样本");
                 var entriesAfterDrop = ((System.Collections.IEnumerable)dropped["entries"]).Cast<string>();
                 var savedDrop = new GridStore(root).State.Tabs().Single(item => item.Name == "拖入样本");
-                Require(entriesAfterDrop.SequenceEqual(new[] { dropFile, dropLink }) &&
+                Require(Directory.GetFiles(Path.GetDirectoryName(dropFile), "拖入样本*").Length == 2 &&
+                    entriesAfterDrop.SequenceEqual(new[] { dropFile, dropLink }) &&
                     savedDrop.Items.SequenceEqual(entriesAfterDrop) && Fingerprint(dropFile, dropLink) == dropOriginals,
                     "WinUI 拖入同名样本后显示、引用和原件不一致");
                 foreach (string mode in new[] { "图标拖排", "列表拖排" })
@@ -3246,6 +3321,9 @@ internal static partial class GridAcceptance
                 VerifyWinUISettings(app, root);
                 int owner;
                 var window = FindPreviewForm("隔离窗口 · 桌面格子", out owner);
+                // 仅占用隔离会话的快照，跨过一次强制读取周期。随后必须仍能在原窗口切换显隐。
+                using (File.Open(Path.Combine(session, "state.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+                    Thread.Sleep(1500);
                 var beforeHide = Fingerprint(Path.Combine(root, "layout.json"));
                 foreach (var hide in new[] { true, false })
                 {

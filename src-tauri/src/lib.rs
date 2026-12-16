@@ -1122,6 +1122,7 @@ async fn window_action(
     action: String,
     instance: Option<String>,
     theme: Option<AppTheme>,
+    opacity: Option<u8>,
 ) -> AppResult<()> {
     let label = window.label();
     let allowed = if matches!(action.as_str(), "lock-panel" | "unlock-panel") {
@@ -1152,13 +1153,23 @@ async fn window_action(
             "remove",
             "detail",
             "resize-panel",
+            "set-widget-opacity",
         ]
         .contains(&action.as_str())
             && instance.as_ref().is_none_or(|id| {
                 windows::instance(&app, id).is_ok_and(|i| i["location"] == "panel")
             })
     } else if let Some(id) = label.strip_prefix("float-") {
-        ["show", "pin", "hide", "remove", "embed", "detail"].contains(&action.as_str())
+        [
+            "show",
+            "pin",
+            "hide",
+            "remove",
+            "embed",
+            "detail",
+            "set-widget-opacity",
+        ]
+        .contains(&action.as_str())
             && instance.as_deref().is_none_or(|given| given == id)
     } else {
         false
@@ -1207,6 +1218,13 @@ async fn window_action(
                         } else {
                             "false"
                         },
+                    )?;
+                    windows::changed(app)
+                }
+                "set-widget-opacity" => {
+                    app.state::<Core>().store.save_widget_opacity(
+                        id()?,
+                        opacity.ok_or("INVALID_ARGUMENT: 缺少组件不透明度")?,
                     )?;
                     windows::changed(app)
                 }

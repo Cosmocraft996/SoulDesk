@@ -61,6 +61,12 @@ fn set_presentation(
     Ok(())
 }
 
+fn widget_opacity(raw: Option<String>) -> u8 {
+    raw.and_then(|value| value.parse::<u8>().ok())
+        .filter(|&percent| percent <= 100)
+        .unwrap_or(100)
+}
+
 fn parse_panel_layout(raw: &str) -> AppResult<Layout> {
     let layout: Layout = serde_json::from_str(raw).map_err(err)?;
     layout.validate(1.0, 1.0)?;
@@ -419,11 +425,23 @@ impl Store {
                 Ok(package)
             })
             .collect::<AppResult<Vec<_>>>()?;
-        let mut instances = db
-            .prepare("SELECT id,package_id,settings,floating,width,height,location,visible,pinned FROM widget_instances ORDER BY position,rowid")
-            .map_err(err)?;
-        let instances = instances.query_map([], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,r.get::<_, bool>(3)?,r.get::<_,Option<u32>>(4)?,r.get::<_,Option<u32>>(5)?,r.get::<_,String>(6)?,r.get::<_,bool>(7)?,r.get::<_,bool>(8)?))).map_err(err)?
-            .map(|r| { let (id,package_id,settings,floating,width,height,location,visible,pinned)=r.map_err(err)?; Ok(json!({"id":id,"packageId":package_id,"settings":serde_json::from_str::<Value>(&settings).map_err(err)?,"floating":floating,"width":width,"height":height,"location":location,"visible":visible,"pinned":pinned})) }).collect::<AppResult<Vec<_>>>()?;
+        let mut query = db.prepare(
+            "SELECT i.id,i.package_id,i.settings,i.floating,i.width,i.height,i.location,i.visible,i.pinned,o.value
+             FROM widget_instances i LEFT JOIN app_settings o ON o.key='widget_opacity:'||i.id
+             ORDER BY i.position,i.rowid",
+        ).map_err(err)?;
+        let mut rows = query.query([]).map_err(err)?;
+        let mut instances = Vec::new();
+        while let Some(row) = rows.next().map_err(err)? {
+            let settings: String = row.get(2).map_err(err)?;
+            instances.push(json!({
+                "id":row.get::<_,String>(0).map_err(err)?,"packageId":row.get::<_,String>(1).map_err(err)?,
+                "settings":serde_json::from_str::<Value>(&settings).map_err(err)?,"floating":row.get::<_,bool>(3).map_err(err)?,
+                "width":row.get::<_,Option<u32>>(4).map_err(err)?,"height":row.get::<_,Option<u32>>(5).map_err(err)?,
+                "location":row.get::<_,String>(6).map_err(err)?,"visible":row.get::<_,bool>(7).map_err(err)?,
+                "pinned":row.get::<_,bool>(8).map_err(err)?,"opacity":widget_opacity(row.get(9).map_err(err)?),
+            }));
+        }
         let mut events = db.prepare("SELECT id,created,completed,notification,sound,view_count FROM test_events ORDER BY created DESC LIMIT 30").map_err(err)?;
         let events = events.query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"created":r.get::<_,u64>(1)?,"completed":r.get::<_,Option<u64>>(2)?,"notification":r.get::<_,String>(3)?,"sound":r.get::<_,String>(4)?,"viewCount":r.get::<_,Option<u64>>(5)?}))).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
         Ok(
@@ -459,9 +477,10 @@ impl Store {
         let mut packages = serde_json::Map::new();
         let mut layouts = serde_json::Map::new();
         let mut query = db.prepare(
-            "SELECT i.id,i.package_id,i.width,i.height,i.location,i.visible,i.pinned,p.manifest,p.digest,s.value
+            "SELECT i.id,i.package_id,i.width,i.height,i.location,i.visible,i.pinned,p.manifest,p.digest,s.value,o.value
              FROM widget_instances i JOIN widget_packages p ON p.id=i.package_id
              LEFT JOIN app_settings s ON ?1 IS NULL AND s.key='panel_layout:'||i.id
+             LEFT JOIN app_settings o ON o.key='widget_opacity:'||i.id
              WHERE i.id=?1 OR (?1 IS NULL AND i.location='panel')
              ORDER BY i.position,i.rowid",
         ).map_err(err)?;
@@ -488,6 +507,7 @@ impl Store {
                 "id":id,"packageId":package_id,"width":row.get::<_,Option<u32>>(2).map_err(err)?,
                 "height":row.get::<_,Option<u32>>(3).map_err(err)?,"location":row.get::<_,String>(4).map_err(err)?,
                 "visible":row.get::<_,bool>(5).map_err(err)?,"pinned":row.get::<_,bool>(6).map_err(err)?,
+                "opacity":widget_opacity(row.get(10).map_err(err)?),
             }));
         }
         let groups = if instance.is_none() {
@@ -570,6 +590,27 @@ impl Store {
             .map_err(err)?;
         }
         tx.commit().map_err(err)
+    }
+
+    pub(crate) fn save_widget_opacity(&self, id: &str, opacity: u8) -> AppResult<()> {
+        if opacity > 100 {
+            return Err("INVALID_ARGUMENT: 组件不透明度应在 0 到 100 之间".into());
+        }
+        let changed = self
+            .db
+            .lock()
+            .map_err(err)?
+            .execute(
+                "INSERT INTO app_settings(key,value)
+                 SELECT 'widget_opacity:'||id,?2 FROM widget_instances WHERE id=?1
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![id, opacity],
+            )
+            .map_err(err)?;
+        if changed == 0 {
+            return Err("实例不存在".into());
+        }
+        Ok(())
     }
 
     pub fn save_preference(&self, key: &str, value: &str) -> AppResult<()> {
@@ -840,6 +881,53 @@ mod tests {
         store.save_preference(AppTheme::KEY, "unknown").unwrap();
         assert_eq!(AppTheme::stored(&store).id(), "ink");
         assert!(serde_json::from_value::<AppTheme>(json!("unknown")).is_err());
+    }
+
+    #[test]
+    fn widget_opacity_is_per_instance_and_survives_moves_and_restart() {
+        use crate::widgets;
+
+        let root = std::env::temp_dir().join(format!("souldesk-opacity-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).unwrap();
+        let package = "local.fixture.surface";
+        let bytes = crate::presets::find(package)
+            .unwrap()
+            .unwrap()
+            .archive()
+            .unwrap();
+        widgets::activate(&store, &widgets::stage_bytes(&store, bytes).unwrap()).unwrap();
+        let id = widgets::create_instance(&store, package).unwrap();
+        let peer = widgets::create_instance(&store, package).unwrap();
+        let opacity = |store: &Store, id: &str| {
+            store.presentation_snapshot(Some(id)).unwrap()["instances"][0]["opacity"].clone()
+        };
+        assert_eq!(opacity(&store, &id), 100);
+        store.save_widget_opacity(&id, 63).unwrap();
+        assert!(store.save_widget_opacity(&id, 101).is_err());
+        assert_eq!(opacity(&store, &id), 63);
+        assert_eq!(opacity(&store, &peer), 100);
+        store.save_widget_opacity(&peer, 0).unwrap();
+        store.presentation(&id, "panel", true, false).unwrap();
+        drop(store);
+
+        let store = Store::open(root).unwrap();
+        assert_eq!(
+            store.presentation_snapshot(None).unwrap()["instances"][0]["opacity"],
+            63
+        );
+        let all = store.snapshot().unwrap();
+        assert_eq!(all["instances"][0]["opacity"], 63);
+        assert_eq!(all["instances"][1]["opacity"], 0);
+        store.presentation(&id, "desktop", true, false).unwrap();
+        assert_eq!(opacity(&store, &id), 63);
+        let key = format!("widget_opacity:{id}");
+        store.save_preference(&key, "101").unwrap();
+        assert_eq!(opacity(&store, &id), 100);
+        store.save_widget_opacity(&id, 100).unwrap();
+        widgets::remove_instance(&store, &widgets::Sessions::default(), &id).unwrap();
+        assert!(store.save_widget_opacity(&id, 20).is_err());
+        assert_eq!(store.preference(&key), None);
+        assert_eq!(opacity(&store, &peer), 0);
     }
 
     fn panel_test_area() -> PlacementArea {

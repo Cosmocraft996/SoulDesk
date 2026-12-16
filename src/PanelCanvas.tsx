@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from './host';
 import { panelGroupDropAt, scrollGroupTabs } from './PanelGroups';
 import { WidgetFrame } from './WidgetFrame';
+import type { RunAction } from './HostWindow';
 import { WidgetSurface, type SurfaceAction } from './WidgetSurface';
 import { changeLayout, initialLayouts, initialPanelCards, panelLoadMargin, panelPadding, type PanelLayout, type PanelWidget, type PanelPackage, type SnapEdge, type SnapMatch } from './panel-layout';
 
@@ -27,9 +28,10 @@ function stopGroupScroll(drag: PanelDrag) {
   drag.groupScrollFrame = undefined;
 }
 
-export function PanelCanvas({ group, instances, packages, saved, version, items, onError, position, onScrollPosition, enabled = true, target, onGroupDropChange, onMoveToGroup }: {
+export function PanelCanvas({ group, instances, packages, saved, version, items, run, onError, position, onScrollPosition, enabled = true, target, onGroupDropChange, onMoveToGroup }: {
   group: string | null;
-  instances: PanelWidget[]; packages: PanelPackage[]; saved: Record<string, PanelLayout>;
+  instances: (PanelWidget & { opacity: number })[]; packages: PanelPackage[]; saved: Record<string, PanelLayout>;
+  run: RunAction;
   version: (id: string) => string | undefined;
   items: (id: string) => SurfaceAction[];
   onError: (message: string) => void;
@@ -249,7 +251,7 @@ export function PanelCanvas({ group, instances, packages, saved, version, items,
   }} onPointerMove={move} onPointerUp={event => void finish(event)} onPointerCancel={event => void finish(event, true)} onLostPointerCapture={event => void finish(event, true)}>
     <div className="panel-canvas" style={{ height, width }}>
       {instances.map(instance => { const g = layouts[instance.id]; return g && <article className="panel-widget" key={instance.id} data-panel-instance={instance.id} onPointerDownCapture={() => setFront(instance.id)} style={{ left: g.x, top: g.y, width: g.width, height: g.height, zIndex: front === instance.id ? 2 : 1 }}>
-        <WidgetSurface instance={instance.id} inPanel snapEdges={snapEdges[instance.id]} items={items(instance.id)} onError={onError} onDrag={event => void begin(event, instance.id, false)} onResize={event => void begin(event, instance.id, true)}>
+        <WidgetSurface instance={instance.id} opacity={instance.opacity} run={run} inPanel snapEdges={snapEdges[instance.id]} items={items(instance.id)} onError={onError} onDrag={event => void begin(event, instance.id, false)} onResize={event => void begin(event, instance.id, true)}>
           {enabled && (loaded.has(instance.id) || target === instance.id) ? <WidgetFrame key={version(instance.id)} instance={instance.id} /> : <div className="frame-wrap"><div className="frame-message">等待加载…</div></div>}
         </WidgetSurface>
       </article>; })}

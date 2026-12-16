@@ -9,7 +9,7 @@ import type { CatalogResponse } from './OfficialGallery';
 import { WidgetBrowser, widgetCategory } from './WidgetBrowser';
 import { heldShortcutModifiers, shortcutMainKey } from './shortcut-keys.ts';
 import { Icon } from './Icon';
-import { action, appThemes, useAppTheme, useHostWindow, useInstanceRemoval, usePanelPreferences, type Package } from './HostWindow';
+import { action, appThemes, useAppTheme, useHostWindow, useInstanceRemoval, usePanelPreferences, WidgetOpacity, type Package } from './HostWindow';
 import { DesktopSettingsLink, isGridTab, SettingsGroup, SettingsLayout, SettingsRow, SettingsSwitch, settingsTab, type SettingsTab } from './SettingsLayout';
 
 const OfficialGallery = lazy(() => import('./OfficialGallery').then(module => ({ default: module.OfficialGallery })));
@@ -243,7 +243,8 @@ export function App() {
                 onClick={() => void run(() => action('detail', id))}>自选与警报</button>}
             </div>
             <details>
-              <summary>尺寸、排序与删除</summary>
+              <summary>透明度、尺寸、排序与删除</summary>
+              <WidgetOpacity instance={id} opacity={instance.opacity} run={run} />
               <form className="size-form" key={`${id}-${instance.location}-${layout?.width}-${layout?.height}-${instance.width}-${instance.height}`} onSubmit={event => {
                 event.preventDefault();
                 const form = new FormData(event.currentTarget);

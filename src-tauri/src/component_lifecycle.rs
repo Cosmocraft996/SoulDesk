@@ -100,14 +100,9 @@ pub(crate) fn remove_persisted(
 ) -> AppResult<()> {
     transaction
         .execute(
-            "DELETE FROM app_settings WHERE key=?1",
-            [format!("media_directory:{instance}")],
-        )
-        .map_err(err)?;
-    transaction
-        .execute(
-            "DELETE FROM app_settings WHERE key=?1",
-            [format!("file_launcher:{instance}")],
+            "DELETE FROM app_settings WHERE key IN
+             ('media_directory:'||?1, 'file_launcher:'||?1, 'widget_opacity:'||?1)",
+            [instance],
         )
         .map_err(err)?;
     crate::water::remove_data(&transaction, instance)?;

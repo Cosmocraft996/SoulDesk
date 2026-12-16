@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Windows.Forms;
 
 namespace SoulDesk.DesktopGrid
 {
@@ -13,20 +16,41 @@ namespace SoulDesk.DesktopGrid
         internal enum Position { Center, Tile, Stretch, Fit, Fill, Span }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct MonitorArea { internal int Left, Top, Right, Bottom; }
+        internal struct MonitorArea { internal int Left, Top, Right, Bottom; }
 
         [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        private interface IDesktopWallpaper
+        internal interface IDesktopWallpaper
         {
             void SetWallpaper();
             void GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string id, [MarshalAs(UnmanagedType.LPWStr)] out string path);
             void GetMonitorDevicePathAt(uint index, [MarshalAs(UnmanagedType.LPWStr)] out string id);
             void GetMonitorDevicePathCount(out uint count);
-            void GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string id, out MonitorArea area);
+            [PreserveSig] int GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string id, out MonitorArea area);
             void SetBackgroundColor();
             void GetBackgroundColor(out int color);
             void SetPosition();
             void GetPosition(out Position position);
+        }
+
+        internal static Dictionary<Rectangle, string> ActiveMonitors(IDesktopWallpaper desktop, IEnumerable<Rectangle> screens)
+        {
+            // 壁纸记录可能包含已断开的屏幕。只接受 S_OK，且必须匹配全部在用屏幕才能交接。
+            var missing = new HashSet<Rectangle>(screens);
+            var monitors = new Dictionary<Rectangle, string>();
+            uint count;
+            desktop.GetMonitorDevicePathCount(out count);
+            for (uint i = 0; i < count && missing.Count != 0; i++)
+            {
+                string id;
+                MonitorArea rect;
+                desktop.GetMonitorDevicePathAt(i, out id);
+                if (desktop.GetMonitorRECT(id, out rect) != 0) continue;
+                var area = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+                if (missing.Remove(area)) monitors.Add(area, id);
+            }
+            if (monitors.Count == 0 || missing.Count != 0)
+                throw new InvalidOperationException("未找到桌面所在的显示器。");
+            return monitors;
         }
 
         internal static Bitmap Load(Rectangle bounds)
@@ -36,27 +60,20 @@ namespace SoulDesk.DesktopGrid
             Bitmap result = null;
             try
             {
-                uint count;
                 int color;
                 Position position;
-                desktop.GetMonitorDevicePathCount(out count);
+                var monitors = ActiveMonitors(desktop, Screen.AllScreens.Select(screen => screen.Bounds).Where(bounds.IntersectsWith));
                 desktop.GetBackgroundColor(out color);
                 desktop.GetPosition(out position);
                 result = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppPArgb);
                 using (var canvas = Graphics.FromImage(result))
                 {
                     canvas.Clear(ColorTranslator.FromWin32(color));
-                    bool found = false;
-                    for (uint i = 0; i < count; i++)
+                    foreach (var monitor in monitors)
                     {
-                        string id, path;
-                        MonitorArea rect;
-                        desktop.GetMonitorDevicePathAt(i, out id);
-                        desktop.GetMonitorRECT(id, out rect);
-                        var area = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
-                        if (!area.IntersectsWith(bounds)) continue;
-                        found = true;
-                        desktop.GetWallpaper(id, out path);
+                        string path;
+                        var area = monitor.Key;
+                        desktop.GetWallpaper(monitor.Value, out path);
                         if (string.IsNullOrEmpty(path)) continue; // 纯色桌面
                         if (!References.IsLocalPath(path)) throw new InvalidOperationException("无法读取本机壁纸。");
                         area.Offset(-bounds.X, -bounds.Y);
@@ -66,7 +83,6 @@ namespace SoulDesk.DesktopGrid
                             Draw(canvas, area, image, position);
                         if (position == Position.Span) break;
                     }
-                    if (!found) throw new InvalidOperationException("未找到桌面所在的显示器。");
                 }
                 return result;
             }

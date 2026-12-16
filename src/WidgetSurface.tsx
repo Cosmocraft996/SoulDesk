@@ -1,17 +1,19 @@
-import { useEffect, useRef, useState, type PointerEventHandler, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type PointerEventHandler, type ReactNode } from 'react';
+import { WidgetOpacity, type RunAction } from './HostWindow';
 import { Icon, type IconName } from './Icon';
 import { listen } from '@tauri-apps/api/event';
 import type { SnapEdge } from './panel-layout';
 
 export interface SurfaceAction { label: string; icon: IconName; action: () => void; disabled?: boolean; placement?: 'always' | 'more' }
 const edges: SnapEdge[] = ['left', 'right', 'top', 'bottom'];
-export function WidgetSurface({ instance, inPanel = false, snapEdges, items, onDrag, onResize, children, notice, onError }: {
-  instance: string; inPanel?: boolean; items: SurfaceAction[];
+export function WidgetSurface({ instance, opacity = 100, run, inPanel = false, snapEdges, items, onDrag, onResize, children, notice, onError }: {
+  instance: string; opacity?: number; run: RunAction; inPanel?: boolean; items: SurfaceAction[];
   snapEdges?: SnapEdge[];
   onDrag: PointerEventHandler<HTMLButtonElement>; onResize: PointerEventHandler<HTMLButtonElement>;
   children: ReactNode; notice?: ReactNode; onError: (message: string) => void;
 }) {
   const [menu, setMenu] = useState(false);
+  const [preview, setPreview] = useState<number>();
   const menuButton = useRef<HTMLButtonElement>(null);
   const [desktopEdges, setDesktopEdges] = useState<SnapEdge[]>([]);
   useEffect(() => {
@@ -28,8 +30,8 @@ export function WidgetSurface({ instance, inPanel = false, snapEdges, items, onD
   const quickActions = items.filter(item => item.placement !== 'more');
   const compactActions = quickActions.filter(item => item.placement !== 'always');
   const moreActions = items.filter(item => item.placement === 'more');
-  const compactOnly = moreActions.length === 0 || undefined;
-  return <section className={`widget-surface${menu ? ' menu-open' : ''}`} onPointerLeave={event => {
+  return <section className={`widget-surface${menu ? ' menu-open' : ''}`}
+    style={{ '--widget-opacity': (preview ?? opacity) / 100 } as CSSProperties} onPointerLeave={event => {
     if (!menu || event.pointerType === 'touch') return;
     setMenu(false);
     const focused = event.currentTarget.ownerDocument.activeElement;
@@ -46,13 +48,17 @@ export function WidgetSurface({ instance, inPanel = false, snapEdges, items, onD
       <button className="drag-handle icon-button" title="拖动组件" aria-label="拖动组件" onPointerDown={onDrag}><Icon name="grip" /></button>
       <div className="surface-toolbar">
         <div className="surface-quick-actions">{quickActions.map(button)}</div>
-        <button ref={menuButton} className="icon-button surface-more" data-compact-only={compactOnly} title="更多功能" aria-label="更多功能" aria-expanded={menu} onClick={() => setMenu(!menu)}><Icon name="more" /></button>
+        <button ref={menuButton} className="icon-button surface-more" title="更多功能" aria-label="更多功能" aria-expanded={menu} onClick={() => setMenu(!menu)}><Icon name="more" /></button>
       </div>
     </div>
-    {menu && <div className="surface-menu" data-compact-only={compactOnly}><div className="surface-actions">
-      <div className="surface-compact-actions">{compactActions.map(button)}</div>
-      {moreActions.map(button)}
-    </div>{notice}</div>}
+    {menu && <div className="surface-menu">
+      <WidgetOpacity instance={instance} opacity={opacity} run={run} onPreview={setPreview} />
+      <div className="surface-actions">
+        <div className="surface-compact-actions">{compactActions.map(button)}</div>
+        {moreActions.map(button)}
+      </div>
+      {notice}
+    </div>}
     {children}
     <button className="resize-handle icon-button" title="调整组件尺寸" aria-label="调整组件尺寸" onPointerDown={event => { setMenu(false); onResize(event); }}><Icon name="resize" /></button>
     {!menu && notice}

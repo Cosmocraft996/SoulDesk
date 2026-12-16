@@ -77,6 +77,7 @@ namespace SoulDesk.DesktopGrid
         private IExplorerBrowser browser;
         private bool initialized, listening, refreshPending, retriedStaleView;
         private IntPtr list, shellWindow;
+        private WindowArea[] workAreas;
         private FolderBackground background;
         private Bitmap wallpaper;
         private ShellIcons.Layout original, baseline, pending;
@@ -95,6 +96,8 @@ namespace SoulDesk.DesktopGrid
         private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
         [StructLayout(LayoutKind.Sequential)]
         private struct WindowArea { internal int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+        private static extern IntPtr SendWorkAreas(IntPtr window, uint message, IntPtr count, [In] WindowArea[] areas);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out WindowArea area);
         [DllImport("user32.dll")] private static extern bool IsChild(IntPtr window, IntPtr child);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool SetProp(IntPtr window, string name, IntPtr value);
@@ -115,7 +118,7 @@ namespace SoulDesk.DesktopGrid
             private bool painted;
             internal FolderBackground(DesktopFolderView surface) { this.surface = surface; }
 
-            internal void Verify(IntPtr list)
+            internal bool TryVerify(IntPtr list)
             {
                 // 在隐藏原图标前验证真实列表的绘制路径，不读取桌面像素。
                 using (var sample = new Bitmap(1, 1))
@@ -125,10 +128,10 @@ namespace SoulDesk.DesktopGrid
                     painted = false;
                     try { SendMessage(list, PrintClient, dc, new IntPtr(0xC)); }
                     finally { graphics.ReleaseHdc(dc); }
-                    if (!painted)
-                        throw new InvalidOperationException("Windows 文件列表未能绘制桌面背景。");
+                    if (!painted) return false;
                 }
                 InvalidateRect(list, IntPtr.Zero, true);
+                return true;
             }
 
             protected override void WndProc(ref Message message)
@@ -151,10 +154,25 @@ namespace SoulDesk.DesktopGrid
             return Native.GetWindowThreadProcessId(window, out pid) == GetCurrentThreadId() && pid == GetCurrentProcessId();
         }
 
-        private void PrepareBackground()
+        // Windows 自动排列从第一个工作区开始。副屏在左侧或上方时，主屏原点不在列表左上角。
+        internal void ConfigureWorkAreas(Rectangle desktop, IEnumerable<Rectangle> primaryFirst)
         {
-            if (GetParent(list) != shellWindow || !OnCurrentThread(shellWindow) || !OnCurrentThread(list))
+            workAreas = primaryFirst.Select(area => Rectangle.Intersect(desktop, area))
+                .Where(area => area.Width > 0 && area.Height > 0)
+                .Take(16) // LV_MAX_WORKAREAS
+                .Select(area => new WindowArea {
+                    Left = area.Left - desktop.Left, Top = area.Top - desktop.Top,
+                    Right = area.Right - desktop.Left, Bottom = area.Bottom - desktop.Top
+                }).ToArray();
+        }
+
+        private void PrepareList(IntPtr current)
+        {
+            if (GetParent(current) != shellWindow || !OnCurrentThread(shellWindow) || !OnCurrentThread(current))
                 throw new InvalidOperationException("无法核对桌面文件视图的归属。");
+            if (current != list && workAreas != null && workAreas.Length > 1)
+                SendWorkAreas(current, 0x1000 + 65, new IntPtr(workAreas.Length), workAreas); // LVM_SETWORKAREAS
+            list = current;
             if (background == null) background = new FolderBackground(this);
             if (background.Handle != shellWindow)
             {
@@ -259,6 +277,8 @@ namespace SoulDesk.DesktopGrid
             if (parent == IntPtr.Zero || !ShellDesktop.Matches(desktop))
                 throw new InvalidOperationException("Windows 桌面窗口已经变化。");
             Prepare(parent, Rectangle.FromLTRB(area.Left, area.Top, area.Right, area.Bottom));
+            ConfigureWorkAreas(ScreenBounds, Screen.AllScreens.OrderByDescending(screen => screen.Primary)
+                .Select(screen => screen.WorkingArea));
             RefreshWallpaper();
             Initialize(null, excluded);
         }
@@ -433,11 +453,16 @@ namespace SoulDesk.DesktopGrid
                     }
                     return false;
                 }
-                list = Native.FindWindowEx(shellWindow, IntPtr.Zero, "SysListView32", null);
-                if (list == IntPtr.Zero) { waitingFor = "未找到 Windows 文件列表"; return false; }
-                PrepareBackground();
+                var current = Native.FindWindowEx(shellWindow, IntPtr.Zero, "SysListView32", null);
+                if (current == IntPtr.Zero) { waitingFor = "未找到 Windows 文件列表"; return false; }
+                PrepareList(current);
                 ApplyPendingLayout();
-                background.Verify(list);
+                // 刷新后可能先返回完整名单，再恢复绘制。沿用本轮加载期限，等待下一次核对。
+                if (!background.TryVerify(list))
+                {
+                    waitingFor = "Windows 文件列表未能绘制桌面背景";
+                    return false;
+                }
                 var placed = TryCaptureLayout(Items);
                 var verified = placed == null ? TryReadMembers() :
                     new HashSet<string>(placed.Positions.Keys, StringComparer.OrdinalIgnoreCase);

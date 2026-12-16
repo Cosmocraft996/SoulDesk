@@ -11,6 +11,7 @@
   border-radius: 12px;
   container-type: inline-size;
 }
+.widget-surface > .frame-wrap { opacity: var(--widget-opacity, 1); }
 [data-widget-backdrop] .widget-surface > .frame-wrap:not([data-transparent-shape]) {
   background: rgb(54 62 66 / .84);
 }
@@ -49,22 +50,34 @@
 .surface-chrome .drag-handle { cursor: grab; touch-action: none; user-select: none; }
 .surface-chrome .drag-handle:hover, .resize-handle.icon-button:hover { background: #485451; }
 .surface-toolbar, .surface-quick-actions { display: flex; align-items: center; }
-.surface-compact-actions, .surface-more[data-compact-only], .surface-menu[data-compact-only] { display: none; }
+.surface-compact-actions { display: none; }
 .surface-menu {
   position: absolute;
   z-index: 10;
   top: 35px;
   left: var(--surface-toolbar-left);
-  width: max-content;
+  width: 184px;
   max-width: calc(100% - var(--surface-toolbar-left) - 5px);
   max-height: calc(100% - 40px);
   overflow: auto;
-  padding: 5px;
+  padding: 3px 6px;
   background: var(--surface-control-bg);
   border: 1px solid #ffffff30;
   border-radius: 8px;
   box-shadow: 0 4px 14px #10191845;
 }
+.widget-opacity {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--app-text, #edf1ef);
+}
+.widget-opacity output { font-variant-numeric: tabular-nums; }
+.surface-menu .widget-opacity { line-height: 13px; gap: 2px; }
+.widget-opacity input[type=range] { grid-column: 1 / -1; margin: 0; cursor: pointer; touch-action: none; }
+.instance-row .widget-opacity { width: min(100%, 240px); margin-top: 14px; }
 .surface-actions { display: flex; flex-wrap: wrap; gap: 2px; }
 .surface-actions .icon-button { width: 28px; height: 28px; }
 .resize-handle.icon-button {
@@ -83,8 +96,7 @@
 @container (width < 260px) {
   .surface-quick-actions [data-overflow] { display: none; }
   .surface-compact-actions { display: contents; }
-  .surface-more[data-compact-only] { display: inline-flex; }
-  .surface-menu[data-compact-only] { display: block; }
+  .surface-menu { left: 5px; max-width: calc(100% - 10px); }
 }
 .widget-surface>.notice{position:absolute;inset:auto 6px 8px;z-index:5;margin:0;font-size:11px}
 .panel-shell{position:relative}
