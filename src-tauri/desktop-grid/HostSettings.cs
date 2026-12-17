@@ -18,6 +18,12 @@ namespace SoulDesk.DesktopGrid
         public string Path, Name, Tab, Group;
     }
 
+    internal sealed class GridHostReply
+    {
+        public string Id, Error;
+        public object State;
+    }
+
     // 主设置窗口和格子菜单共用格子进程的布局存储，并在同一消息线程上提交修改。
     internal sealed class GridHostSettings
     {
@@ -25,6 +31,9 @@ namespace SoulDesk.DesktopGrid
         private readonly string root, requestPath, replyPath;
         private bool commandOpen;
         private GridHostRequest focus;
+        private byte[] pendingReply;
+        private Action afterReply;
+        private DateTime retryUntil;
 
         internal GridHostSettings(GridApplication app, string root, string directory)
         {
@@ -55,45 +64,66 @@ namespace SoulDesk.DesktopGrid
         internal void HandleRequest(GridManager manager)
         {
             if (!File.Exists(requestPath))
+            {
+                if (pendingReply != null && DateTime.UtcNow < retryUntil) SendReply();
+                else { pendingReply = null; afterReply = null; }
                 return;
+            }
             var request = LocalJson.TryRead<GridHostRequest>(requestPath, consume: true);
             Guid id;
             if (request == null || !Guid.TryParseExact(request.Id, "N", out id))
                 return;
 
+            // 宿主同一时间只等一个请求。后续请求到达后，过期操作不能再打开选择器。
+            afterReply = null;
+            retryUntil = DateTime.UtcNow.AddMilliseconds(request.Action == "status" ? 1500 : 7500);
+            var reply = new GridHostReply { Id = request.Id };
             try
             {
+                Action action = null;
                 if (request.Action == "resume") app.ResumeIfEnabled();
                 if (request.Action == "status" || request.Action == "resume")
+                    reply.State = new { app.Phase };
+                else
                 {
-                    LocalJson.Write(replyPath, new { request.Id, State = new { app.Phase } });
-                    return;
+                    action = Handle(request, manager);
+                    reply.State = Snapshot(request, TakeFocus(request));
                 }
-                var action = Handle(request, manager);
-                LocalJson.Write(replyPath, new { request.Id, State = Snapshot(request, TakeFocus(request)), Error = (string)null });
-                if (action != null)
-                {
-                    commandOpen = true;
-                    app.Post(() =>
-                    {
-                        try { action(); }
-                        catch (IOException error) { app.Report(error.Message); }
-                        catch (InvalidDataException error) { app.Report(error.Message); }
-                        catch (UnauthorizedAccessException error) { app.Report(error.Message); }
-                        catch (InvalidOperationException error) { app.Report(error.Message); }
-                        finally { commandOpen = false; }
-                    });
-                }
+                pendingReply = LocalJson.Encode(reply);
+                afterReply = action;
             }
             catch (IOException error) { ReplyError(request, error); }
             catch (InvalidDataException error) { ReplyError(request, error); }
             catch (UnauthorizedAccessException error) { ReplyError(request, error); }
             catch (InvalidOperationException error) { ReplyError(request, error); }
+            SendReply();
         }
 
         private void ReplyError(GridHostRequest request, Exception error)
         {
-            LocalJson.Write(replyPath, new { request.Id, Error = error.Message });
+            pendingReply = LocalJson.Encode(new GridHostReply { Id = request.Id, Error = error.Message });
+        }
+
+        private void SendReply()
+        {
+            // 保存成功后回复文件可能被短暂占用。只重发这份结果，绝不重复执行命令。
+            try { LocalJson.WriteBytes(replyPath, pendingReply); }
+            catch (IOException) { return; }
+            catch (UnauthorizedAccessException) { return; }
+            pendingReply = null;
+            var action = afterReply;
+            afterReply = null;
+            if (action == null) return;
+            commandOpen = true;
+            app.Post(() =>
+            {
+                try { action(); }
+                catch (IOException error) { app.Report(error.Message); }
+                catch (InvalidDataException error) { app.Report(error.Message); }
+                catch (UnauthorizedAccessException error) { app.Report(error.Message); }
+                catch (InvalidOperationException error) { app.Report(error.Message); }
+                finally { commandOpen = false; }
+            });
         }
 
         private object Snapshot(GridHostRequest request, GridHostRequest navigation)
@@ -176,8 +206,7 @@ namespace SoulDesk.DesktopGrid
             if (request.Key != "pick") throw new InvalidOperationException("不支持此文件操作。");
             var owners = app.Store.State.Tabs().SelectMany(item => item.Items.Select(path => new { path, item }))
                 .ToDictionary(pair => pair.path, pair => pair.item, StringComparer.OrdinalIgnoreCase);
-            return app.DesktopItems().Where(item => app.TestPath(item.Id) &&
-                (File.Exists(item.Id) || Directory.Exists(item.Id))).Select(item =>
+            return app.DesktopItems().Where(item => app.TestPath(item.Id) && References.Displayable(item.Id)).Select(item =>
                 {
                     GridTab owner;
                     owners.TryGetValue(item.Id, out owner);
@@ -517,6 +546,7 @@ namespace SoulDesk.DesktopGrid
             if (!tab.AcceptsReferences || paths == null || paths.Length == 0 || paths.Length > 4096 ||
                 paths.Any(path => !app.TestPath(path) || !File.Exists(path)))
                 throw new InvalidOperationException("文件或格子已变化，请重新选择本机文件。");
+            if (paths.Any(path => !References.Displayable(path))) throw new InvalidOperationException(References.Unavailable);
             var added = paths.Except(tab.Items, StringComparer.OrdinalIgnoreCase).ToArray();
             if (added.Length == 0) { app.Report("所选文件已在此格子中"); return; }
             app.Store.Change(state => state.Attach(tab.Id, added), true);

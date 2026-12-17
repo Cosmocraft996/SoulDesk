@@ -32,11 +32,13 @@ internal static partial class GridAcceptance
                 VerifyModel(Path.GetFullPath(args[1]));
                 VerifyRendererModel(Path.Combine(Path.GetFullPath(args[1]), "renderer"));
                 VerifyDropHandoff(Path.Combine(Path.GetFullPath(args[1]), "drop-handoff"));
+                VerifyLargeGrid(Path.Combine(Path.GetFullPath(args[1]), "large-grid"));
+                VerifyAutoSortRetry(Path.Combine(Path.GetFullPath(args[1]), "retry-sort"));
                 VerifyWallpaperMonitors();
                 VerifyShellIdentity(Path.Combine(Path.GetFullPath(args[1]), "shell-identity"));
                 VerifyOrganization(Path.Combine(Path.GetFullPath(args[1]), "organization"));
                 VerifyHostedActions(Path.Combine(Path.GetFullPath(args[1]), "hosted"));
-                Console.WriteLine("PASS grid model, hosted actions, categories, shortcuts, reference order, desktop drop handoff, file exclusions, timed backup, undo, placement, search, renderer ownership");
+                Console.WriteLine("PASS grid model, hosted actions, categories, shortcuts, reference order, desktop drop handoff, file exclusions, timed backup, undo, placement, search, renderer ownership, locked replies, large layout, auto-sort retry");
                 return 0;
             }
             if (args.Length == 2 && args[0] == "--native-folder")
@@ -972,7 +974,7 @@ internal static partial class GridAcceptance
     {
         if (lease == null || !lease.SystemView || !ShellDesktop.Matches(lease.Desktop)) return false;
         var layout = GridStore.ReadLayout(Path.Combine(root, "layout.json"));
-        bool needsFilter = DesktopFolderView.Exclusions(layout.Tabs(), ShellDesktop.Folders()).Count != 0;
+        bool needsFilter = DesktopFolderView.Exclusions(layout.Tabs(), ShellDesktop.Folders(), ShellDesktop.Files()).Count != 0;
         return DesktopFolderView.Active(lease) == needsFilter &&
             Native.IsWindowVisible(lease.Desktop.Hwnd) == !needsFilter;
     }
@@ -1191,7 +1193,8 @@ internal static partial class GridAcceptance
             !new GridOrganization(root).Read().Any(item => item.Source == moveFixture),
             "归类改变了原文件或产生搬移记录");
         string snapshot = Path.Combine(session, "state.json");
-        Wait(() => LocalJson.Read<GridRenderState>(snapshot).Files.Contains(moveFixture) && Native.IsWindowVisible(first),
+        Wait(() => LocalJson.Read<GridRenderState>(snapshot).Boxes.SelectMany(placement => placement.Box.Tabs)
+                .Any(t => t.Items.Contains(moveFixture)) && Native.IsWindowVisible(first),
             12000, "新增文件未在原窗口同步");
         ClickNamed(AutomationElement.FromHandle(manager), "查看历史");
         Trace("GRID_ADVANCED_ORGANIZATION_PASS");
@@ -1767,11 +1770,20 @@ internal static partial class GridAcceptance
             "新增文件未进入稳定性检查");
         File.AppendAllText(fresh.Id, "more");
         Require(files.Stable(start.AddSeconds(4), 4).Count == 0 && files.Stable(start.AddSeconds(6), 4).Count == 0 &&
-            files.Stable(start.AddSeconds(8), 4).Single().Id == fresh.Id && !files.Waiting,
-            "文件仍在写入时被提前整理或被重复整理");
+            files.Stable(start.AddSeconds(8), 4).Single().Id == fresh.Id && files.Waiting,
+            "文件仍在写入时被提前整理或尚未保存就离开队列");
+        files.Retry(new[] { fresh.Id }, start.AddSeconds(8));
+        Require(files.Stable(start.AddSeconds(9), 4).Count == 0 &&
+            files.Stable(start.AddSeconds(10), 4).Single().Id == fresh.Id, "保存失败后未延迟重试");
+        files.Retry(new[] { fresh.Id }, start.AddSeconds(10));
+        File.AppendAllText(fresh.Id, "changed");
+        Require(files.Stable(start.AddSeconds(13), 4).Count == 0 && files.Stable(start.AddSeconds(14), 4).Count == 0 &&
+            files.Stable(start.AddSeconds(18), 4).Single().Id == fresh.Id, "重试没有复查文件稳定性");
+        files.Complete(new[] { fresh.Id });
+        Require(!files.Waiting, "保存成功后仍重复整理");
         files.Reset(new[] { old }, true);
         files.Update(entries);
-        files.Assigned(new[] { fresh.Id });
+        files.Complete(new[] { fresh.Id });
         Require(!files.Waiting && !files.Update(entries), "已手动归类的项目仍在排队");
         files.Reset(new[] { old }, true);
         files.Update(entries);
@@ -2042,7 +2054,13 @@ internal static partial class GridAcceptance
                 try { Require(drop(0, read().Revision, new[] { link }), "短暂占用解除后首次入格失败"); }
                 finally { release.Join(); }
             }
-            publish(null);
+            using (File.Open(Path.Combine(session, "state.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                publish(null);
+                Require(!renderer.ApplyRequest(store) && !read().DesktopDropPending &&
+                    new GridStore(root).State.Tabs().First().Items.Single() == link, "界面文件占用时不应丢失已保存的拖放");
+            }
+            Require(!renderer.ApplyRequest(store), "重发状态时重复执行了拖放");
             var pending = read();
             Require(pending.DesktopDropPending && pending.Accepted.Single() == link &&
                 pending.Files.Contains(link) && pending.Boxes[0].Box.Current().Items.Count == 0 &&
@@ -2101,6 +2119,120 @@ internal static partial class GridAcceptance
             Require(read().Boxes.All(b => b.Box.Current().Items.Count == 0) && read().Files.Length == 4 &&
                 File.ReadAllText(notified) == "notification" &&
                 Fingerprint(link, doc, outside) == original && File.ReadAllText(fresh) == "fresh", "移出时原文件、属性或引用异常");
+            var hidden = Path.Combine(desktop, "隐藏.txt");
+            File.WriteAllText(hidden, "hidden");
+            File.SetAttributes(hidden, FileAttributes.Hidden);
+            publish(null);
+            using (File.Open(Path.Combine(session, "state.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+                Require(!drop(0, read().Revision, new[] { doc, hidden }), "隐藏文件与普通文件一起拖入时未整批拒绝");
+            Require(!renderer.ApplyRequest(store) && read().Error == References.Unavailable &&
+                !store.State.Tabs().Any(t => t.Items.Any()) && (File.GetAttributes(hidden) & FileAttributes.Hidden) != 0,
+                "文件被占用后丢失失败原因、部分添加或修改了原文件");
+            Require(drop(0, read().Revision, new[] { doc }), "拒绝隐藏文件后无法重新添加");
+            publish(null);
+            using (File.Open(Path.Combine(session, "state.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                renderer.PublishDesktopVisibility(null, "稍后重试");
+                renderer.PublishDesktopVisibility(new HashSet<string> { doc });
+            }
+            Require(!renderer.ApplyRequest(store) && !read().DesktopDropPending && read().DesktopFilterError == null &&
+                read().Boxes[0].Box.Current().Items.Single() == doc && store.Undo() && !store.State.Tabs().Any(t => t.Items.Any()),
+                "解锁后没有送达最新状态，或一次拖入生成多次撤销");
+        }
+    }
+
+    private static void VerifyLargeGrid(string root)
+    {
+        Directory.CreateDirectory(root);
+        var store = new GridStore(root);
+        var paths = Enumerable.Range(0, 3600).Select(i =>
+            @"C:\Grid\Desktop\" + new string('文', 203) + i.ToString("D4") + ".lnk").ToArray();
+        store.Change(state => state.Attach(state.Add("大布局", null).Active, paths));
+        using (var renderer = new GridRendererSession(root))
+        {
+            var ids = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+            var box = GridRenderBox.At(store.State.Boxes.Single(), new Rectangle(0, 0, 310, 250));
+            renderer.Publish(new[] { box }, paths, true, desktopItems: ids);
+            var file = Path.Combine(Directory.GetDirectories(root, "deskbox-renderer-*").Single(), "state.json");
+            Require(LocalJson.Read<GridRenderState>(file).Files.Length == paths.Length, "等待筛选时缺少许可路径");
+            renderer.PublishDesktopVisibility(ids);
+            var frame = LocalJson.Read<GridRenderState>(file);
+            Require(frame.Version == 2 && frame.Files.Length == 0 && frame.Boxes.Single().Box.Current().Items.SequenceEqual(paths) &&
+                new FileInfo(file).Length < 4 * 1024 * 1024, "完成筛选后路径重复或顺序改变");
+            frame.Accepted = paths;
+            var large = Path.Combine(root, "large-state.json");
+            LocalJson.Write(large, frame);
+            Require(new FileInfo(large).Length > 4 * 1024 * 1024 &&
+                LocalJson.Read<GridRenderState>(large).Accepted.SequenceEqual(paths), "大批量拖入确认未完整送达");
+            bool refused = false;
+            try { GridStore.ReadLayout(large); }
+            catch (InvalidDataException) { refused = true; }
+            Require(refused && new GridStore(root).State.Tabs().Single().Items.SequenceEqual(paths), "会话大小限制影响了布局读写");
+        }
+        using (var app = new GridApplication(root, true, null, hostRequests: root))
+        {
+            var host = new GridHostSettings(app, root, root);
+            var box = app.Store.State.Boxes.Single();
+            LocalJson.Write(Path.Combine(root, "request.json"), new GridHostRequest {
+                Id = GridState.NewId(), Action = "read", Key = "release", Box = box.Id, Tab = box.Active });
+            host.HandleRequest(null);
+            var reply = LocalJson.Read<GridHostReply>(Path.Combine(root, "reply.json"));
+            var choices = ((Dictionary<string, object>)reply.State)["Choices"] as System.Collections.IEnumerable;
+            Require(reply.Error == null && choices.Cast<Dictionary<string, object>>()
+                .Select(choice => (string)choice["Path"]).SequenceEqual(paths), "大布局的主设置移出列表缺少成员或顺序错误");
+            app.ExitThread();
+        }
+        // 只拼接桌面候选路径，不读写真实桌面文件，也不创建桌面窗口。
+        var desktop = ShellDesktop.Folders().FirstOrDefault();
+        if (desktop == null) return;
+        var outside = Path.Combine(desktop, GridState.NewId() + ".txt");
+        var item = Path.Combine(desktop, GridState.NewId() + ".lnk");
+        var display = GridState.Empty();
+        var group = display.Add("已归类", null);
+        display.Attach(group.Active, new[] { item });
+        var sessionRoot = Path.Combine(root, "desktop-payload");
+        using (var renderer = new GridRendererSession(sessionRoot, new WindowIdentity()))
+        {
+            var current = new HashSet<string>(new[] { item }, StringComparer.OrdinalIgnoreCase);
+            renderer.Publish(new[] { GridRenderBox.At(group, new Rectangle(0, 0, 310, 250)) },
+                new[] { item, outside }, true, desktopItems: current, confirmed: current);
+            var file = Path.Combine(Directory.GetDirectories(sessionRoot, "deskbox-renderer-*").Single(), "state.json");
+            var frame = LocalJson.Read<GridRenderState>(file);
+            Require(frame.Files.Length == 0 && frame.Boxes.Single().Box.Current().Items.Single() == item &&
+                !File.ReadAllText(file).Contains(Path.GetFileName(outside)), "快照重复写入格内成员或泄露格外桌面清单");
+            renderer.PublishDesktopFiles(new[] { outside }, current, current);
+            Require(!LocalJson.Read<GridRenderState>(file).Boxes.Single().Box.Current().Items.Any() &&
+                group.Current().Items.Single() == item, "不可用成员被错误发布或丢失原引用");
+        }
+    }
+
+    private static void VerifyAutoSortRetry(string root)
+    {
+        string path = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "fixtures")).FullName, "新文件.txt");
+        using (var app = new GridApplication(root, true, null, hostRequests: root))
+        {
+            app.Store.Change(state =>
+            {
+                state.AutoSort = true;
+                state.Add("原规则", null).Current().Rules = "*.txt";
+                var hidden = state.Add("隐藏目标", null);
+                hidden.Hidden = true;
+                hidden.Current().Rules = "*.txt";
+            });
+            var tracker = new DesktopFileTracker();
+            tracker.Reset(new DesktopItem[0], true);
+            File.WriteAllText(path, "sample");
+            var files = new List<DesktopItem> { DesktopItem.FromPath(path) };
+            var now = DateTime.UtcNow;
+            Require(tracker.Update(files) && !app.AutoSort(tracker, now), "新增项目没有等待稳定");
+            using (File.Open(Path.Combine(root, "layout.json"), FileMode.Open, FileAccess.Read, FileShare.Read))
+                Require(!app.AutoSort(tracker, now.AddSeconds(5)) && tracker.Retrying, "保存失败后丢失自动整理任务");
+            app.Store.Change(state => state.Boxes[0].Current().Rules = "*.csv");
+            Require(!tracker.Update(files) && !app.AutoSort(tracker, now.AddSeconds(6)) &&
+                app.AutoSort(tracker, now.AddSeconds(7)) && !tracker.Waiting &&
+                new GridStore(root).State.Boxes.Single(box => box.Hidden).Current().Items.Single() == path &&
+                File.ReadAllText(path) == "sample", "重试未重新匹配规则，或隐藏格子停止收纳");
+            app.ExitThread();
         }
     }
 
@@ -2621,7 +2753,14 @@ internal static partial class GridAcceptance
             Require(!app.Active && GridActivation.Saved(root), "运行中断覆盖了主动启用选择");
             send(pause, false);
             Require(!GridActivation.Saved(root), "运行中断后无法取消下次恢复");
-            send(new GridHostRequest { Action = "command", Key = "new", Value = "工作" }, false);
+            var create = new GridHostRequest { Id = GridState.NewId(), Action = "command", Key = "new", Value = "工作" };
+            LocalJson.Write(Path.Combine(root, "request.json"), create);
+            var replyPath = Path.Combine(root, "reply.json");
+            using (File.Open(replyPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                host.HandleRequest(null);
+            host.HandleRequest(null);
+            Require((string)LocalJson.Read<Dictionary<string, object>>(replyPath)["Id"] == create.Id &&
+                app.Store.State.Boxes.Count == 1, "主设置重发确认时重复创建格子或未收到回复");
             send(new GridHostRequest { Action = "command", Key = "new", Value = "资料" }, false);
             var first = app.Store.State.Boxes[0];
             var second = app.Store.State.Boxes[1];
@@ -2722,6 +2861,14 @@ internal static partial class GridAcceptance
             string extra = Path.Combine(fixtures, "子目录", "本机快捷方式.lnk");
             Directory.CreateDirectory(Path.GetDirectoryName(extra));
             File.WriteAllText(extra, "fixture-link");
+            string hidden = Path.Combine(fixtures, "隐藏.txt");
+            File.WriteAllText(hidden, "hidden");
+            File.SetAttributes(hidden, FileAttributes.Hidden);
+            bool hiddenRejected = false;
+            try { host.AddPickedFiles(chooseLocal, new[] { extra, hidden }); }
+            catch (InvalidOperationException error) { hiddenRejected = error.Message == References.Unavailable; }
+            Require(hiddenRejected && !app.Store.State.Tabs().Any(t => t.Items.Contains(extra) || t.Items.Contains(hidden)),
+                "本机选择器错误添加了隐藏文件或同批其他项目");
             host.AddPickedFiles(chooseLocal, new[] { document, extra });
             Require(new GridStore(root).State.Tabs().Single(item => item.Id == tab).Items.Last() == extra &&
                 File.ReadAllText(extra) == "fixture-link", "本机选择未保留原始路径和快捷方式本身");
@@ -2847,6 +2994,11 @@ internal static partial class GridAcceptance
         var folders = new[] { user, shared };
         var excluded = DesktopFolderView.Exclusions(new[] { ordinary, mapping, search }, folders);
         Require(excluded.SetEquals(new[] { first }) && !excluded.Contains(second), "筛选混淆同名文件或排除了映射目录");
+        Require(DesktopFolderView.Exclusions(new[] { ordinary }, folders, new[] { known[second] }).Count == 0 &&
+            ordinary.Items.Contains(first), "不可见项目仍从桌面排除或从布局中删除");
+        Require(!References.Displayable(Path.Combine(user, "Desktop.ini"), FileAttributes.Normal) &&
+            !References.Displayable(first, FileAttributes.Directory | FileAttributes.Hidden) &&
+            References.Displayable(first, FileAttributes.ReadOnly), "可见性校验不匹配界面规则");
         Require(DesktopFolderView.Exclusions(new[] { mapping, search }, folders).Count == 0,
             "未引用桌面项目时仍创建了替代视图");
         var recovery = new Recovery(root);

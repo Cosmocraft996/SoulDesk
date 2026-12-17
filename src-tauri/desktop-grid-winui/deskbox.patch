@@ -12,7 +12,18 @@ diff --git a/src/DeskBox/App.xaml.cs b/src/DeskBox/App.xaml.cs
  
          // An unelevated relaunch (created by the elevated instance while it
          // still held the single-instance mutex) waits here for its parent to
-@@ -1096,6 +1100,13 @@
+@@ -825,6 +829,10 @@
+     {
+         try
+         {
++#if SOULDESK_GRID_PREVIEW
++            // 上游存储服务的诊断可能包含绝对路径或文件地址。
++            if (msg.Contains(@":\") || msg.Contains(@"\\") || msg.Contains(":/")) return;
++#endif
+             string line = $"[{DateTime.Now:HH:mm:ss.fff}] {msg}{Environment.NewLine}";
+             if (Interlocked.Increment(ref s_pendingLogLineCount) > MaxQueuedLogLines)
+             {
+@@ -1096,6 +1104,13 @@
  
      protected override async void OnLaunched(LaunchActivatedEventArgs args)
      {
@@ -27,7 +38,7 @@ diff --git a/src/DeskBox/App.xaml.cs b/src/DeskBox/App.xaml.cs
          {
              Log("OnLaunched skipped: already launched");
 diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs
-index 3e8d1af..95944a5 100644
+index 3e8d1af..069ecf0 100644
 --- a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs
 +++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.xaml.cs
 @@ -335,6 +335,15 @@ public sealed partial class FileSurfaceContent :
@@ -102,7 +113,16 @@ index 3e8d1af..95944a5 100644
          _sourceDragSession.Begin(_activeDragSessionId);
          MaybeShowDragOutModifierTip(e.AllowedOperations);
          // The OLE IDataObject cannot expose the in-app token to our own
-@@ -1579,6 +1621,11 @@
+@@ -1534,7 +1576,6 @@ public sealed partial class FileSurfaceContent :
+             $"nativeShell={result.UsesNativeShellDataObject} " +
+             $"managedShortcut={isManagedShortcutDrag} " +
+             $"requested={e.Data.RequestedOperation} " +
+             $"allowed={e.AllowedOperations} mode=" +
+-            $"{(sender is ListView ? "list" : "icons")} " +
+-            $"pathSample='{string.Join(" | ", result.SourcePaths.Take(5))}'");
++            $"{(sender is ListView ? "list" : "icons")}");
+     }
+@@ -1579,6 +1620,11 @@
          bool handledAsStackMembership =
              _activeDragHandledAsStackMembership;
 +#if SOULDESK_GRID_PREVIEW
@@ -114,7 +134,7 @@ index 3e8d1af..95944a5 100644
          // after the session fields are cleared and still needs the set this
          // gesture advertised to decide whether modifiers could flip it.
          DataPackageOperation allowedOperations = _activeDragAllowedOperations;
-@@ -1606,6 +1653,9 @@
+@@ -1606,6 +1652,9 @@
          // is resolved here instead: the shortcut owns the gesture, the files
          // stay in the grid, and no reorder commits.
          bool launchedFromCompletedDrag =
@@ -124,7 +144,7 @@ index 3e8d1af..95944a5 100644
              !_isDisposed &&
              ShouldLaunchFromCompletedInternalDrag(dropResult, fromStackPopover) &&
              !WasLaunchConsumedRecently() &&
-@@ -1620,6 +1670,9 @@
+@@ -1620,6 +1669,9 @@
              if (launchedFromCompletedDrag || _isDisposed)
              {
                  return;
@@ -134,7 +154,7 @@ index 3e8d1af..95944a5 100644
 +#endif
 
              bool allowReleaseRecovery = ShouldRecoverUnhandledSourceDrop(
-@@ -1635,6 +1688,9 @@
+@@ -1635,6 +1687,9 @@
                  handledAsStackMembership = true;
              }
 
@@ -144,7 +164,7 @@ index 3e8d1af..95944a5 100644
              ExternalDragObservation observation = ResolveExternalDragObservation(
                  dropResult,
                  hasStorageItems,
-@@ -1947,6 +2003,9 @@
+@@ -1947,6 +2002,9 @@
 
      private async Task RenameItemAsync(WidgetItem item)
      {
@@ -154,7 +174,7 @@ index 3e8d1af..95944a5 100644
          if (TryBlockTransferMutation([item]))
          {
              return;
-@@ -2555,6 +2614,14 @@ public sealed partial class FileSurfaceContent :
+@@ -2555,6 +2613,14 @@ public sealed partial class FileSurfaceContent :
  
      private void Root_DragOver(object sender, DragEventArgs e)
      {
@@ -169,7 +189,7 @@ index 3e8d1af..95944a5 100644
          ApplySurfaceDragOverFeedback(
              e,
              allowInternalReorderPreview: true);
-@@ -2562,6 +2629,14 @@ public sealed partial class FileSurfaceContent :
+@@ -2562,6 +2628,14 @@ public sealed partial class FileSurfaceContent :
  
      internal void ApplyHostEdgeDragOverFeedback(DragEventArgs e)
      {
@@ -184,7 +204,7 @@ index 3e8d1af..95944a5 100644
          ApplySurfaceDragOverFeedback(
              e,
              allowInternalReorderPreview: false);
-@@ -3048,6 +3123,13 @@ public sealed partial class FileSurfaceContent :
+@@ -3048,6 +3122,13 @@ public sealed partial class FileSurfaceContent :
      private async void Root_Drop(object sender, DragEventArgs e)
      {
          e.Handled = true;
@@ -198,7 +218,7 @@ index 3e8d1af..95944a5 100644
          // Rebuilding an item projection can reenter WinUI. Revoke DragOver's
          // provisional Move before any projection or target state can change.
          e.AcceptedOperation = DataPackageOperation.None;
-@@ -5206,6 +5288,13 @@
+@@ -5206,6 +5287,13 @@
              return;
          }
 
@@ -212,7 +232,7 @@ index 3e8d1af..95944a5 100644
          ApplySurfaceReorder(position);
          if (string.IsNullOrWhiteSpace(_surfaceReorderStackKey))
          {
-@@ -5269,6 +5358,15 @@
+@@ -5269,6 +5357,15 @@
          CoreVirtualKeyStates menuState =
              InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu);
          bool alt = menuState.HasFlag(CoreVirtualKeyStates.Down);
@@ -228,7 +248,7 @@ index 3e8d1af..95944a5 100644
          if (alt && e.Key == VirtualKey.Up && ViewModel.CanNavigateUp)
          {
              e.Handled = true;
-@@ -5755,6 +5853,9 @@
+@@ -5755,6 +5852,9 @@
 
      private async Task CopySelectionToClipboardAsync(bool cut)
      {
@@ -238,7 +258,7 @@ index 3e8d1af..95944a5 100644
          if (TryBlockTransferClipboard(GetSelectedItems(), cut))
          {
              return;
-@@ -5814,6 +5915,13 @@
+@@ -5814,6 +5914,13 @@
 
      private async Task PasteFromClipboardAsync()
      {
@@ -252,7 +272,7 @@ index 3e8d1af..95944a5 100644
          if (_isDisposed ||
              _isImportBusy ||
              TryBlockTransferMutation(ViewModel.CurrentFolderPath))
-@@ -6019,6 +6127,13 @@
+@@ -6019,6 +6126,13 @@
          IReadOnlyList<WidgetItem> items,
          bool permanently = false)
      {
@@ -266,7 +286,7 @@ index 3e8d1af..95944a5 100644
          if (items.Count == 0 || TryBlockTransferMutation(items))
          {
              return;
-@@ -6276,6 +6391,10 @@
+@@ -6276,6 +6390,10 @@
          _isDisposed = true;
 +#if SOULDESK_GRID_PREVIEW
 +        _referenceDesktopDrop?.Dispose();
@@ -370,7 +390,18 @@ diff --git a/src/DeskBox/Services/DeskBoxDataPathService.cs b/src/DeskBox/Servic
 diff --git a/src/DeskBox/Services/FileService.cs b/src/DeskBox/Services/FileService.cs
 --- a/src/DeskBox/Services/FileService.cs
 +++ b/src/DeskBox/Services/FileService.cs
-@@ -1556,6 +1556,10 @@
+@@ -1312,6 +1312,10 @@
+     internal static System.IO.FileAttributes? StripBlockingAttributes(string path)
+     {
++#if SOULDESK_GRID_PREVIEW
++        // 格子只持有引用。拖放和复制不能临时改写原文件或父文件夹的属性。
++        if (ReferenceGridPreview.Current is not null) return null;
++#endif
+         try
+         {
+             lock (s_attributeStripGate)
+             {
+@@ -1556,6 +1560,10 @@
          Func<FileTransferItemError, Task<FileTransferItemAction>>? onItemError = null,
          ICollection<FileTransferSkippedItem>? skippedItems = null)
      {
@@ -381,7 +412,7 @@ diff --git a/src/DeskBox/Services/FileService.cs b/src/DeskBox/Services/FileServ
          var operations = await Task.Run(() =>
          {
              cancellationToken.ThrowIfCancellationRequested();
-@@ -1728,6 +1732,10 @@
+@@ -1728,6 +1736,10 @@
      /// </summary>
      public async Task RenameEntryAsync(string sourcePath, string destinationPath)
      {
@@ -392,7 +423,7 @@ diff --git a/src/DeskBox/Services/FileService.cs b/src/DeskBox/Services/FileServ
          string normalizedSource = Path.GetFullPath(sourcePath);
          string normalizedDestination = Path.GetFullPath(destinationPath);
          if (string.Equals(normalizedSource, normalizedDestination, StringComparison.Ordinal))
-@@ -1758,6 +1766,10 @@
+@@ -1758,6 +1770,10 @@
          bool recycle = true,
          IntPtr ownerHandle = default)
      {
@@ -403,7 +434,7 @@ diff --git a/src/DeskBox/Services/FileService.cs b/src/DeskBox/Services/FileServ
          string normalizedPath = Path.GetFullPath(path);
          if (!File.Exists(normalizedPath) && !Directory.Exists(normalizedPath))
          {
-@@ -1842,6 +1854,10 @@
+@@ -1842,6 +1858,10 @@
          bool recycle,
          IntPtr ownerHandle)
      {
@@ -414,7 +445,7 @@ diff --git a/src/DeskBox/Services/FileService.cs b/src/DeskBox/Services/FileServ
          ArgumentNullException.ThrowIfNull(paths);
          if (ownerHandle == IntPtr.Zero)
          {
-@@ -1982,6 +1998,10 @@
+@@ -1982,6 +2002,10 @@
          CancellationToken cancellationToken,
          Func<FileTransferItemError, Task<FileTransferItemAction>>? onItemError)
      {
@@ -1634,10 +1665,10 @@ index 6bb1355..2137dd6 100644
              CompleteCompactArrangementDrag();
 diff --git a/src/DeskBox/App.ReferenceGridPreview.cs b/src/DeskBox/App.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..e88c75a
+index 0000000..b1b7650
 --- /dev/null
 +++ b/src/DeskBox/App.ReferenceGridPreview.cs
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,564 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Contracts;
 +using DeskBox.Controls.WidgetContents;
@@ -1729,7 +1760,7 @@ index 0000000..e88c75a
 +            preview.MembershipChanged += () => UiDispatcherQueue.TryEnqueue(async () =>
 +            {
 +                try { await RefreshReferenceMembersAsync(); }
-+                catch (Exception error) { Log($"原地分组刷新失败 {error}"); }
++                catch (Exception error) { Log($"原地分组刷新失败 {error.GetType().Name} 0x{error.HResult:X8}"); }
 +            });
 +
 +            bool importPassed = false;
@@ -1779,7 +1810,8 @@ index 0000000..e88c75a
 +                    compact = entry.Window.IsCompactArrangementActive,
 +                    visible = entry.Window.Visible,
 +                    xaml = entry.Window.Content?.XamlRoot is not null,
-+                    entries = (entry.Content as FileWidgetContentAdapter)?.ViewModel.Items.Select(item => item.Path).ToArray() ?? [],
++                    entries = ReferenceGridPreview.UsesDesktop ? [] :
++                        (entry.Content as FileWidgetContentAdapter)?.ViewModel.Items.Select(item => item.Path).ToArray() ?? [],
 +                }).ToArray(),
 +            };
 +            File.WriteAllText(Path.Combine(ReferenceGridPreview.Root, "preview-ready.json"), JsonSerializer.Serialize(report));
@@ -1788,7 +1820,7 @@ index 0000000..e88c75a
 +        }
 +        catch (Exception error)
 +        {
-+            File.WriteAllText(Path.Combine(ReferenceGridPreview.Root, "preview-error.txt"), error.ToString());
++            ReferenceGridEntry.RecordError(error);
 +            Environment.Exit(1);
 +        }
 +    }
@@ -1857,7 +1889,7 @@ index 0000000..e88c75a
 +            }
 +            catch (Exception error)
 +            {
-+                File.WriteAllText(Path.Combine(ReferenceGridPreview.Root, "preview-error.txt"), error.ToString());
++                ReferenceGridEntry.RecordError(error);
 +                window.Close();
 +            }
 +        };
@@ -1880,7 +1912,7 @@ index 0000000..e88c75a
 +        }
 +        catch (Exception error)
 +        {
-+            File.WriteAllText(Path.Combine(ReferenceGridPreview.Root, "preview-error.txt"), error.ToString());
++            ReferenceGridEntry.RecordError(error);
 +        }
 +    }
 +
@@ -2122,16 +2154,17 @@ index 0000000..e88c75a
 +        {
 +            void Pulse()
 +            {
-+                if (!_replacingReferenceWindows)
-+                    renderer.WritePulse(_referenceWindows.Select(entry => entry.Window.WindowHandle));
++                // 仍由界面线程报活，未完成的窗口集合不能用作首帧确认。
++                renderer.WritePulse(_replacingReferenceWindows ? null :
++                    _referenceWindows.Select(entry => entry.Window.WindowHandle));
 +            }
 +            Pulse();
 +            heartbeat.Interval = TimeSpan.FromMilliseconds(750);
 +            heartbeat.Tick += (_, _) =>
 +            {
 +                try { Pulse(); }
-+                catch (IOException error) { Log($"无法写入格子界面心跳 {error.Message}"); }
-+                catch (UnauthorizedAccessException error) { Log($"无法写入格子界面心跳 {error.Message}"); }
++                catch (IOException error) { Log($"无法写入格子界面心跳 0x{error.HResult:X8}"); }
++                catch (UnauthorizedAccessException error) { Log($"无法写入格子界面心跳 0x{error.HResult:X8}"); }
 +            };
 +            heartbeat.Start();
 +        }
@@ -2152,7 +2185,10 @@ index 0000000..e88c75a
 +                    return;
 +                }
 +                if (renderer.HasPendingRequest || _referenceWindows.Any(entry => entry.Window.ReferencePlacementInProgress))
++                {
++                    renderer.PausePolling();
 +                    return;
++                }
 +                bool wasVisible = renderer.State.Visible;
 +                if (renderer.Refresh(polling: true))
 +                {
@@ -2177,7 +2213,7 @@ index 0000000..e88c75a
 +                    bool changedDefaultMode = SettingsService.Settings.WidgetCollapseBehavior != defaultMode;
 +                    SettingsService.Settings.WidgetCollapseBehavior = defaultMode;
 +                    await SetReferenceWindowsAsync(ReferenceDefinitions(renderer.State),
-+                        wasVisible != renderer.State.Visible, changedDefaultMode);
++                        wasVisible != renderer.State.Visible, changedDefaultMode).WaitAsync(TimeSpan.FromSeconds(55));
 +                }
 +                ArrangeReferenceCapsules(renderer.State);
 +            }
@@ -2185,7 +2221,7 @@ index 0000000..e88c75a
 +            {
 +                heartbeat.Stop();
 +                timer.Stop();
-+                Log($"读取 SoulDesk 格子状态失败 {error}");
++                Log($"读取 SoulDesk 格子状态失败 {error.GetType().Name} 0x{error.HResult:X8}");
 +                Exit();
 +            }
 +            finally
@@ -2201,7 +2237,7 @@ diff --git a/src/DeskBox/Program.ReferenceGridPreview.cs b/src/DeskBox/Program.R
 new file mode 100644
 --- /dev/null
 +++ b/src/DeskBox/Program.ReferenceGridPreview.cs
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,59 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Services;
 +using Microsoft.UI.Dispatching;
@@ -2225,9 +2261,20 @@ new file mode 100644
 +        }
 +        catch (Exception error)
 +        {
-+            File.WriteAllText(Path.Combine(ReferenceGridPreview.Root, "preview-error.txt"), error.ToString());
++            RecordError(error);
 +            Environment.ExitCode = 1;
 +        }
++    }
++
++    internal static void RecordError(Exception error)
++    {
++        try
++        {
++            string reason = ReferenceGridPreview.UsesDesktop || Environment.GetCommandLineArgs()[1] == "--souldesk-grid-settings"
++                ? $"格子界面异常 {error.GetType().Name} (0x{error.HResult:X8})" : error.ToString();
++            File.WriteAllText(Path.Combine(ReferenceGridPreview.Root, "preview-error.txt"), reason);
++        }
++        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException) { }
 +    }
 +
 +    [MethodImpl(MethodImplOptions.NoInlining)]
@@ -2657,10 +2704,10 @@ index 0000000..9947538
 +#endif
 diff --git a/src/DeskBox/Services/ReferenceGridRenderer.cs b/src/DeskBox/Services/ReferenceGridRenderer.cs
 new file mode 100644
-index 0000000..2782f98
+index 0000000..3a9f0d3
 --- /dev/null
 +++ b/src/DeskBox/Services/ReferenceGridRenderer.cs
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,296 @@
 +#if SOULDESK_GRID_PREVIEW
 +using System.Diagnostics;
 +using System.Globalization;
@@ -2673,6 +2720,9 @@ index 0000000..2782f98
 +
 +internal sealed class ReferenceGridRenderer
 +{
++    // 仅限控制器与当前界面的会话数据，与 LocalJson.LimitFor 一致。
++    private const int SessionLimit = 16 * 1024 * 1024;
++
 +    internal sealed record Tab(string Id, string Name, string? Folder, string Sort, bool List,
 +        bool StackByType, string[] Items, bool? SortDescending, string? FolderOpen,
 +        Dictionary<string, string>? StackSettings, Dictionary<string, string>? Artwork, bool? AutoStack, double? IconSize,
@@ -2710,13 +2760,14 @@ index 0000000..2782f98
 +    private long _pulse;
 +    private DateTime _lastStateWrite;
 +    private long _lastStateRead;
++    private long? _readFailureSince;
 +
 +    internal ReferenceGridRenderer(string directory, bool desktop, bool settingsOnly = false)
 +    {
 +        _directory = directory;
 +        _state = Read();
 +        _lastStateRead = Environment.TickCount64;
-+        if (_state.Version != 1 || Path.GetFileName(directory) != "deskbox-renderer-" + _state.Session ||
++        if (_state.Version is not (1 or 2) || Path.GetFileName(directory) != "deskbox-renderer-" + _state.Session ||
 +            !Guid.TryParseExact(_state.Session, "N", out _) || desktop != (_state.DesktopLayer is not null) ||
 +            _state.SettingsOnly != settingsOnly)
 +            throw new InvalidDataException("无法确认 SoulDesk 格子会话。");
@@ -2736,6 +2787,7 @@ index 0000000..2782f98
 +    internal bool HasPendingRequest => _submissions.CurrentCount == 0;
 +    internal bool OwnerAlive => !_owner.HasExited;
 +    internal bool Contains(string path) => _allowed.Contains(path);
++    internal void PausePolling() => _readFailureSince = null;
 +    internal IntPtr DesktopOwner
 +    {
 +        get
@@ -2772,14 +2824,21 @@ index 0000000..2782f98
 +    internal bool Refresh(bool polling = false)
 +    {
 +        // 主动交互始终直接读取。定时检查先看写入时间，同一时间戳也至多一秒复核一次。
-+        var stamp = File.GetLastWriteTimeUtc(Path.Combine(_directory, "state.json"));
-+        long now = Environment.TickCount64;
-+        if (polling && stamp == _lastStateWrite && now - _lastStateRead < 1000) return false;
++        DateTime stamp;
 +        Snapshot next;
-+        try { next = Read(); }
-+        catch (IOException error) when (polling && Temporary(error) && now - _lastStateRead < 3500)
++        try
 +        {
-+            // 正在替换的快照留到下一次轮询，期间保持窗口和心跳。持续缺失仍按失效会话处理。
++            stamp = File.GetLastWriteTimeUtc(Path.Combine(_directory, "state.json"));
++            if (polling && _readFailureSince is null && stamp == _lastStateWrite &&
++                Environment.TickCount64 - _lastStateRead < 1000) return false;
++            next = Read();
++        }
++        catch (IOException error) when (polling && Temporary(error))
++        {
++            // 移动、缩放和等待请求时暂停轮询。只计算连续读取失败的时间。
++            long now = Environment.TickCount64;
++            _readFailureSince ??= now;
++            if (now - _readFailureSince.Value >= 3500) throw;
 +            return false;
 +        }
 +        if (next.Session != _state.Session || next.OwnerStarted != _state.OwnerStarted ||
@@ -2792,17 +2851,19 @@ index 0000000..2782f98
 +            _allowed = new HashSet<string>(next.Files, StringComparer.OrdinalIgnoreCase);
 +        _state = next;
 +        _lastStateWrite = stamp;
-+        _lastStateRead = now;
++        _lastStateRead = Environment.TickCount64;
++        _readFailureSince = null;
 +        return changed;
 +    }
 +
-+    internal void WritePulse(IEnumerable<IntPtr> windows)
++    internal void WritePulse(IEnumerable<IntPtr>? windows)
 +    {
 +        string staged = Path.Combine(_directory, "pulse.tmp");
 +        File.WriteAllText(staged, JsonSerializer.Serialize(new
 +        {
 +            _state.Session, Pid = Environment.ProcessId, Counter = ++_pulse, _state.Revision,
-+            Windows = windows.Select(window => window.ToInt64()).ToArray()
++            Refreshing = windows is null,
++            Windows = windows?.Select(window => window.ToInt64()).ToArray() ?? []
 +        }));
 +        File.Move(staged, Path.Combine(_directory, "pulse.json"), overwrite: true);
 +    }
@@ -2826,10 +2887,29 @@ index 0000000..2782f98
 +    private Snapshot Read()
 +    {
 +        using var input = OpenState();
-+        if (input.Length > 4 * 1024 * 1024)
-+            throw new InvalidDataException("SoulDesk 格子布局超过 4 MiB。");
-+        return JsonSerializer.Deserialize<Snapshot>(input)
++        if (input.Length > SessionLimit)
++            throw new InvalidDataException("SoulDesk 格子界面数据超过 16 MiB。");
++        var snapshot = JsonSerializer.Deserialize<Snapshot>(input)
 +            ?? throw new InvalidDataException("SoulDesk 格子布局为空。");
++        if (snapshot.Version != 2) return snapshot;
++        var members = snapshot.Boxes.SelectMany(p => p.Box.Tabs).SelectMany(tab => tab.Items);
++        return snapshot with { Files = snapshot.Files.Concat(members).ToArray() };
++    }
++
++    private async Task<Snapshot> ReadForRequestAsync(CancellationToken token)
++    {
++        // 提交前和等待确认期间都可能遇到短暂占用。只重读状态，始终只提交一次。
++        while (true)
++        {
++            token.ThrowIfCancellationRequested();
++            try
++            {
++                var snapshot = Read();
++                _readFailureSince = null;
++                return snapshot;
++            }
++            catch (IOException error) when (Temporary(error)) { await Task.Delay(65, token); }
++        }
 +    }
 +
 +    internal async Task<IReadOnlyList<string>> SubmitAsync(string action, string tab, string[] paths,
@@ -2867,12 +2947,15 @@ index 0000000..2782f98
 +        {
 +            if (!OwnerAlive)
 +                return null;
-+            Snapshot published = Read();
-+            if (published.Session != _state.Session || published.Revision < _state.Revision)
++            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
++            timeout.CancelAfter(TimeSpan.FromSeconds(5));
++            Snapshot published = await ReadForRequestAsync(timeout.Token);
++            if (!OwnerAlive || published.Closing || published.Version != _state.Version ||
++                published.Session != _state.Session || published.Revision < _state.Revision)
 +                return null;
 +            string id = Guid.NewGuid().ToString("N");
 +            string staged = Path.Combine(_directory, "request-" + id + ".tmp");
-+            File.WriteAllText(staged, JsonSerializer.Serialize(new
++            byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new
 +            {
 +                published.Version, published.Session, published.Revision,
 +                Id = id, Action = action, Box = box, Tab = tab, Paths = paths, Before = before, Collapsed = collapsed,
@@ -2885,9 +2968,12 @@ index 0000000..2782f98
 +                    Bounds = new { move.Bounds.X, move.Bounds.Y, move.Bounds.Width, move.Bounds.Height }
 +                }),
 +                Bounds = bounds is { } rect ? new { rect.X, rect.Y, rect.Width, rect.Height } : null
-+            }));
++            });
++            if (payload.Length > SessionLimit) throw new InvalidOperationException("本次选择过大，请分批操作。");
++            timeout.Token.ThrowIfCancellationRequested();
 +            try
 +            {
++                File.WriteAllBytes(staged, payload);
 +                File.Move(staged, Path.Combine(_directory, "request.json"), overwrite: true);
 +            }
 +            finally
@@ -2896,12 +2982,10 @@ index 0000000..2782f98
 +                    File.Delete(staged);
 +            }
 +
-+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
 +            while (OwnerAlive)
 +            {
-+                Snapshot reply = Read();
-+                if (reply.Session != _state.Session)
++                Snapshot reply = await ReadForRequestAsync(timeout.Token);
++                if (reply.Closing || reply.Version != _state.Version || reply.Session != _state.Session)
 +                    break;
 +                if (reply.Completed == id)
 +                {
@@ -2922,10 +3006,10 @@ index 0000000..2782f98
 +#endif
 diff --git a/src/DeskBox/ViewModels/WidgetViewModel.ReferenceGridPreview.cs b/src/DeskBox/ViewModels/WidgetViewModel.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..9f10f23
+index 0000000..db3af3d
 --- /dev/null
 +++ b/src/DeskBox/ViewModels/WidgetViewModel.ReferenceGridPreview.cs
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,123 @@
 +#if SOULDESK_GRID_PREVIEW
 +using DeskBox.Models;
 +using DeskBox.Services;
@@ -3001,22 +3085,36 @@ index 0000000..9f10f23
 +            if (_isDisposed || !paths.SequenceEqual(workspace.GetFiles(group), StringComparer.OrdinalIgnoreCase)) return;
 +            foreach (string path in stale) existing.Remove(path);
 +        }
-+        var files = await Task.WhenAll(paths.Select(path =>
-+            existing is not null && existing.TryGetValue(path, out var cached) ? Task.FromResult<WidgetItem?>(cached) :
-+            _fileService.TryCreateWidgetItemAsync(path,
-+                hideShortcutArrowOverlay: _hideShortcutArrowOverlay,
-+                showImageFilesAsIcons: _showImageFilesAsIcons,
-+                showFileExtensions: _showFileExtensions,
-+                hideShortcutExtensionWhenShowingFileExtensions: _hideShortcutExtensionWhenShowingFileExtensions,
-+                loadIcon: false,
-+                loadFolderItemCount: false,
-+                loadShortcutTarget: false)));
++        // 限制同时探测的文件数，按原下标回填，缓存命中时不再给每项分配任务。
++        var files = new WidgetItem?[paths.Count];
++        int cursor = -1;
++        async Task LoadNextAsync()
++        {
++            while (!_isDisposed)
++            {
++                cancellationToken.ThrowIfCancellationRequested();
++                int index = Interlocked.Increment(ref cursor);
++                if (index >= paths.Count) return;
++                string path = paths[index];
++                files[index] = existing is not null && existing.TryGetValue(path, out var cached) ? cached :
++                    await _fileService.TryCreateWidgetItemAsync(path,
++                        hideShortcutArrowOverlay: _hideShortcutArrowOverlay,
++                        showImageFilesAsIcons: _showImageFilesAsIcons,
++                        showFileExtensions: _showFileExtensions,
++                        hideShortcutExtensionWhenShowingFileExtensions: _hideShortcutExtensionWhenShowingFileExtensions,
++                        loadIcon: false,
++                        loadFolderItemCount: false,
++                        loadShortcutTarget: false);
++            }
++        }
++        await Task.WhenAll(Enumerable.Range(0, Math.Min(8, paths.Count)).Select(_ => LoadNextAsync()));
 +        cancellationToken.ThrowIfCancellationRequested();
 +
 +        if (_isDisposed || !paths.SequenceEqual(workspace.GetFiles(group), StringComparer.OrdinalIgnoreCase))
 +            return;
 +        // 拖排时只调整顺序，保留已加载的图标和未变化的项目。
 +        var desired = files.OfType<WidgetItem>().ToArray();
++        if (Config.SortMode != WidgetSortMode.Manual) Array.Sort(desired, CompareItems);
 +        var retained = desired.ToHashSet();
 +        for (int i = Items.Count - 1; i >= 0; i--)
 +            if (!retained.Contains(Items[i])) Items.RemoveAt(i);
@@ -3024,20 +3122,20 @@ index 0000000..9f10f23
 +        for (int i = 0; i < desired.Length; i++)
 +        {
 +            if (i < Items.Count && ReferenceEquals(Items[i], desired[i])) continue;
-+            int old = Items.IndexOf(desired[i]);
++            int old = i < Items.Count ? Items.IndexOf(desired[i]) : -1;
 +            if (old >= 0) Items.Move(old, i);
 +            else { Items.Insert(i, desired[i]); added = true; }
 +        }
-+        SortItems();
++        NormalizeSortOrder();
 +        RebuildStackDisplayItems();
 +        if (_referenceGridHydrationEnabled && added)
-+            StartItemHydration();
++            QueuePostBatchHydration();
 +    }
 +}
 +#endif
 diff --git a/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs
 new file mode 100644
-index 0000000..136ac2b
+index 0000000..a2afc5e
 --- /dev/null
 +++ b/src/DeskBox/Controls/WidgetContents/FileSurfaceContent.ReferenceGridPreview.cs
 @@ -0,0 +1,545 @@
@@ -3176,7 +3274,7 @@ index 0000000..136ac2b
 +    {
 +        if (_isDisposed || _isImportBusy || ViewModel.MappedFolderPath is not null) return;
 +        if (!ShellClipboardHelper.TryGetFileDropList(out var paths, out bool cut) || cut ||
-+            paths.Length == 0 || paths.Any(path => !workspace.IsFixturePath(path)))
++            paths.Length == 0 || paths.Any(path => !workspace.CanRequestDrop(path)))
 +        {
 +            ShowFeedback(new WidgetFeedbackRequest("请复制桌面上的文件或快捷方式，不支持剪切。", WidgetFeedbackSeverity.Info));
 +            return;
@@ -3216,7 +3314,7 @@ index 0000000..136ac2b
 +
 +    private void ReferenceFailure(Exception error)
 +    {
-+        App.Log($"格子文件引用操作未完成 {error.Message}");
++        App.Log($"格子文件引用操作未完成 {error.GetType().Name} 0x{error.HResult:X8}");
 +        string message = error switch
 +        {
 +            OperationCanceledException => "尚未收到保存确认，请在格子管理中核对。",
@@ -3440,7 +3538,7 @@ index 0000000..136ac2b
 +            }
 +            catch (System.Runtime.InteropServices.COMException error)
 +            {
-+                App.Log($"读取桌面格子原路径拖放格式失败 {error.Message}");
++                App.Log($"读取桌面格子原路径拖放格式失败 {error.GetType().Name} 0x{error.HResult:X8}");
 +            }
 +        }
 +        if (paths.Length == 0 && HasReferenceFiles(data))

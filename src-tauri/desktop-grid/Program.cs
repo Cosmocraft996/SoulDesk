@@ -111,8 +111,10 @@ namespace SoulDesk.DesktopGrid
             catch (Exception error)
             {
                 try { LocalJson.Write(Path.Combine(root, "last-error.json"),
-                    new { message = error.Message, type = error.GetType().FullName, stack = error.StackTrace }); }
+                    new { message = isolated ? error.Message : null, type = error.GetType().FullName, code = error.HResult,
+                        stack = isolated ? error.StackTrace : new StackTrace(error, false).ToString() }); }
                 catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
                 if (args[0] == "--open")
                 {
                     if (!isolated)
@@ -551,7 +553,7 @@ namespace SoulDesk.DesktopGrid
             if (desktopView == null)
             {
                 if (filterRetrySeconds > 0 && DateTime.UtcNow >= retryFilterAt && shell != null && lease != null)
-                    UpdateDesktopFilter(DesktopFolderView.Exclusions(Store.State.Tabs(), ShellDesktop.Folders()));
+                    UpdateDesktopFilter(DesktopFolderView.Exclusions(Store.State.Tabs(), ShellDesktop.Folders(), icons));
                 return;
             }
             try
@@ -624,7 +626,11 @@ namespace SoulDesk.DesktopGrid
             CloseRenderer();
             shell = null;
             Status = message;
-            LocalJson.Write(recovery.PathFor("attach-error"), new { message });
+            string diagnostic = message.Contains(@":\") || message.Contains(@"\\") || message.Contains(":/")
+                ? "格子连接失败，请检查文件访问权限。" : message;
+            try { LocalJson.Write(recovery.PathFor("attach-error"), new { message = diagnostic }); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
             manager.RefreshState();
         }
 
@@ -661,6 +667,12 @@ namespace SoulDesk.DesktopGrid
                     Render();
                     manager.RefreshState();
                 }
+                else if (settingsRenderer.PublishTimedOut)
+                {
+                    settingsRenderer.Dispose();
+                    settingsRenderer = null;
+                    Report("格子设置窗口更新失败，请重新打开设置。");
+                }
             }
             if (renderer != null)
             {
@@ -676,6 +688,13 @@ namespace SoulDesk.DesktopGrid
                     if (renderer.AcceptedDrop) retryFilterAt = DateTime.MinValue;
                     Render();
                     manager.RefreshState();
+                }
+                if (renderer.PublishTimedOut && enabled && lease != null)
+                {
+                    // 长时间无法送达时先交还桌面，换用新会话从已保存的布局恢复。
+                    Reattach();
+                    Report("格子界面暂时无法更新，正在重新连接。");
+                    return;
                 }
             }
             if (!waitingForHost && host != null)
@@ -845,7 +864,7 @@ namespace SoulDesk.DesktopGrid
                         catch (Exception error) { FallbackToExplorer(error); }
                     }
                 }
-                if (AutoSort()) Render();
+                if (AutoSort(tracked, DateTime.UtcNow)) Render();
                 else if (changed) Render(filesOnly: true);
                 else if (visibilityChanged && renderer != null) renderer.PublishDesktopVisibility(confirmedExclusions);
                 foreach (var surface in surfaces) surface.RefreshMappedFolder();
@@ -854,23 +873,32 @@ namespace SoulDesk.DesktopGrid
             catch (UnauthorizedAccessException) { StopWatchingFiles(); }
         }
 
-        private bool AutoSort()
+        private const string AutoSortRetry = "自动整理暂时无法保存，项目仍在桌面，将自动重试。";
+
+        internal bool AutoSort(DesktopFileTracker files, DateTime now)
         {
-            if (!Store.State.AutoSort || !tracked.Waiting) return false;
-            var stable = tracked.Stable(DateTime.UtcNow, GridPreferences.Integer(Store.State, "AutoSortDelaySeconds", 4));
+            if (Status == AutoSortRetry && (!Store.State.AutoSort || !files.Retrying)) Report("桌面格子已启用");
+            if (!Store.State.AutoSort || !files.Waiting) return false;
+            var stable = files.Stable(now, GridPreferences.Integer(Store.State, "AutoSortDelaySeconds", 4));
             if (stable.Count == 0) return false;
             var changes = Propose(stable);
+            // 没有匹配规则的项目不再等待。写入受阻时只保留本次命中的路径，下次重新核对规则和文件。
+            var paths = changes.Select(change => change.Key.Id).ToArray();
+            files.Complete(stable.Select(item => item.Id).Except(paths, StringComparer.OrdinalIgnoreCase));
             if (changes.Count == 0)
                 return false;
             try
             {
                 Store.Change(state => Apply(state, changes), true);
+                files.Complete(paths);
+                if (Status == AutoSortRetry && !files.Retrying) Report("桌面格子已启用");
                 return true;
             }
             catch (InvalidDataException error) { Report("自动整理未保存，项目仍在桌面 · " + error.Message); }
-            catch (IOException error) { Report("自动整理未保存，项目仍在桌面 · " + error.Message); }
-            catch (UnauthorizedAccessException error) { Report("自动整理未保存，项目仍在桌面 · " + error.Message); }
+            catch (IOException) { files.Retry(paths, now); Report(AutoSortRetry); return false; }
+            catch (UnauthorizedAccessException) { files.Retry(paths, now); Report(AutoSortRetry); return false; }
             catch (InvalidOperationException error) { Report("自动整理未保存，项目仍在桌面 · " + error.Message); }
+            files.Complete(paths);
             return false;
         }
 
@@ -953,7 +981,8 @@ namespace SoulDesk.DesktopGrid
         {
             try
             {
-                return (File.GetAttributes(path) & (FileAttributes.Hidden | FileAttributes.System | FileAttributes.Temporary)) == 0 &&
+                var attributes = File.GetAttributes(path);
+                return References.Displayable(path, attributes) && (attributes & (FileAttributes.System | FileAttributes.Temporary)) == 0 &&
                     !path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) &&
                     !path.EndsWith(".part", StringComparison.OrdinalIgnoreCase) &&
                     !path.EndsWith(".crdownload", StringComparison.OrdinalIgnoreCase);
@@ -1065,7 +1094,12 @@ namespace SoulDesk.DesktopGrid
 
         internal void Group(string tab, IEnumerable<string> paths, string before = null, string[] displayOrder = null)
         {
-            var valid = paths.Where(TestPath).ToArray();
+            var valid = paths.ToArray();
+            if (valid.Any(path => !TestPath(path) || !References.Displayable(path)))
+            {
+                Report(References.Unavailable);
+                return;
+            }
             if (valid.Length != 0)
                 Edit(state => state.Attach(tab, valid, before, displayOrder), true);
         }
@@ -1289,9 +1323,9 @@ namespace SoulDesk.DesktopGrid
                     if (Store.State.AutoSort) icons = ShellDesktop.Files();
                     tracked.Reset(icons, Store.State.AutoSort);
                 }
-                tracked.Assigned(Store.State.Tabs().SelectMany(tab => tab.Items));
+                tracked.Complete(Store.State.Tabs().SelectMany(tab => tab.Items));
                 var desktop = shell == null ? null : new HashSet<string>(ShellDesktop.Folders(), StringComparer.OrdinalIgnoreCase);
-                var excluded = desktop == null ? null : DesktopFolderView.Exclusions(Store.State.Tabs(), desktop);
+                var excluded = desktop == null ? null : DesktopFolderView.Exclusions(Store.State.Tabs(), desktop, icons);
                 var displays = DisplayChoices();
                 var projections = renderer == null ? null : new List<GridRenderBox>();
                 foreach (var item in GridLayout.Place(Store.State, displays, topology, initialBounds, Options.OfflineDisplay))
@@ -1310,7 +1344,7 @@ namespace SoulDesk.DesktopGrid
                 {
                     // 暂时消失的桌面快捷方式只从当前画面移除，不清除布局中的引用。
                     var references = Store.State.Tabs().SelectMany(tab => tab.Items)
-                        .Where(path => desktop == null || !desktop.Contains(Path.GetDirectoryName(path)) || tracked.Contains(path));
+                        .Where(path => desktop == null || !desktop.Contains(Path.GetDirectoryName(path)));
                     var files = icons.Select(item => item.Id).Concat(references).Where(TestPath);
                     if (filesOnly)
                         renderer.PublishDesktopFiles(files, excluded, confirmedExclusions);

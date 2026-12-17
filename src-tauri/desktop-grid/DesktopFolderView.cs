@@ -251,12 +251,16 @@ namespace SoulDesk.DesktopGrid
             RemoveProp(owner, ActiveProperty);
         }
 
-        internal static HashSet<string> Exclusions(IEnumerable<GridTab> tabs, IEnumerable<string> folders)
+        internal static HashSet<string> Exclusions(IEnumerable<GridTab> tabs, IEnumerable<string> folders,
+            IEnumerable<DesktopItem> available = null)
         {
             var parents = new HashSet<string>(folders, StringComparer.OrdinalIgnoreCase);
-            return new HashSet<string>(tabs.Where(tab => tab.AcceptsReferences).SelectMany(tab => tab.Items)
+            var excluded = new HashSet<string>(tabs.Where(tab => tab.AcceptsReferences).SelectMany(tab => tab.Items)
                 .Where(path => References.IsLocalPath(path) && parents.Contains(Path.GetDirectoryName(path))),
                 StringComparer.OrdinalIgnoreCase);
+            // 已归类的文件后来变为隐藏或不可访问时，不替 Windows 隐藏它，保留原布局引用。
+            if (available != null) excluded.IntersectWith(available.Select(item => item.Id));
+            return excluded;
         }
 
         internal void PrepareDesktop(WindowIdentity desktop, HashSet<string> excluded)

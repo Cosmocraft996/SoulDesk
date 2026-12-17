@@ -13,9 +13,17 @@ namespace SoulDesk.DesktopGrid
     internal static class LocalJson
     {
         private const int Limit = 4 * 1024 * 1024;
-        private static JavaScriptSerializer Serializer()
+        private const int SessionLimit = 16 * 1024 * 1024;
+        // 布局和备份仍限 4 MiB。会话还包含文件名、拖动顺序和本次确认，单独限长。
+        private static int LimitFor<T>()
         {
-            return new JavaScriptSerializer { MaxJsonLength = Limit, RecursionLimit = 28 };
+            return typeof(T) == typeof(GridRenderState) || typeof(T) == typeof(GridRenderRequest) ||
+                typeof(T) == typeof(GridHostReply) ? SessionLimit : Limit;
+        }
+
+        private static JavaScriptSerializer Serializer(int limit = Limit)
+        {
+            return new JavaScriptSerializer { MaxJsonLength = limit, RecursionLimit = 28 };
         }
 
         internal static T Read<T>(string path, bool consume = false, Action<string> capture = null)
@@ -25,11 +33,12 @@ namespace SoulDesk.DesktopGrid
                 4096, consume ? FileOptions.DeleteOnClose : FileOptions.None))
             using (var reader = new StreamReader(file, Encoding.UTF8))
             {
-                if (file.Length > Limit)
-                    throw new InvalidDataException("格子数据超过 4 MiB。");
+                int limit = LimitFor<T>();
+                if (file.Length > limit)
+                    throw new InvalidDataException("格子数据超过 " + (limit >> 20) + " MiB。");
                 string text = reader.ReadToEnd();
                 if (capture != null) capture(text);
-                return Serializer().Deserialize<T>(text);
+                return Serializer(limit).Deserialize<T>(text);
             }
         }
 
@@ -51,14 +60,25 @@ namespace SoulDesk.DesktopGrid
             return Serializer().Deserialize<T>(Serializer().Serialize(value));
         }
 
+        internal static byte[] Encode<T>(T value)
+        {
+            int limit = LimitFor<T>();
+            byte[] data = Encoding.UTF8.GetBytes(Serializer(limit).Serialize(value));
+            if (data.Length > limit)
+                throw new InvalidDataException("格子数据超过 " + (limit >> 20) + " MiB。");
+            return data;
+        }
+
         internal static void Write<T>(string path, T value, string backup = null)
+        {
+            WriteBytes(path, Encode(value), backup);
+        }
+
+        internal static void WriteBytes(string path, byte[] data, string backup = null)
         {
             string pending = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                byte[] data = Encoding.UTF8.GetBytes(Serializer().Serialize(value));
-                if (data.Length > Limit)
-                    throw new InvalidDataException("格子数据超过 4 MiB。");
                 using (var file = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     file.Write(data, 0, data.Length);
@@ -842,6 +862,22 @@ namespace SoulDesk.DesktopGrid
     internal static class References
     {
         internal static bool Equal(string a, string b) { return StringComparer.OrdinalIgnoreCase.Equals(a, b); }
+
+        // 与 WinUI 的 FileService.ShouldDisplayEntry 一致。仅在添加时检查，旧引用始终可以移出。
+        internal static bool Displayable(string path, FileAttributes attributes)
+        {
+            return (attributes & FileAttributes.Hidden) == 0 && !Equal(Path.GetFileName(path), "desktop.ini");
+        }
+
+        internal static bool Displayable(string path)
+        {
+            if (!IsLocalPath(path)) return false;
+            try { return Displayable(path, File.GetAttributes(path)); }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        internal const string Unavailable = "所选项目包含隐藏文件、desktop.ini 或无法访问的路径，未添加任何项目。";
 
         internal static bool IsLocalPath(string value)
         {

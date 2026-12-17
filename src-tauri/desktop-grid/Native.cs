@@ -77,10 +77,11 @@ namespace SoulDesk.DesktopGrid
                 {
                     var watcher = new FileSystemWatcher(directory);
                     watchers.Add(watcher);
-                    watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName;
+                    watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.Attributes;
                     watcher.Created += Changed;
                     watcher.Deleted += Changed;
                     watcher.Renamed += Changed;
+                    watcher.Changed += Changed;
                     watcher.Error += (sender, args) => polling = true;
                     watcher.EnableRaisingEvents = true;
                 }
@@ -120,7 +121,8 @@ namespace SoulDesk.DesktopGrid
         private sealed class Pending
         {
             internal DesktopItem Item;
-            internal DateTime Changed, Since;
+            internal DateTime Changed, Since, RetryAt;
+            internal int RetrySeconds;
             internal long Size;
         }
 
@@ -129,6 +131,7 @@ namespace SoulDesk.DesktopGrid
         internal bool AutoSort { get; private set; }
         internal bool Contains(string path) { return present.Contains(path); }
         internal bool Waiting { get { return pending.Count != 0; } }
+        internal bool Retrying { get { return pending.Values.Any(entry => entry.RetrySeconds != 0); } }
 
         internal void Reset(IEnumerable<DesktopItem> items, bool autoSort)
         {
@@ -152,10 +155,21 @@ namespace SoulDesk.DesktopGrid
             return true;
         }
 
-        internal void Assigned(IEnumerable<string> paths)
+        internal void Complete(IEnumerable<string> paths)
         {
             if (Waiting)
                 foreach (var path in paths) pending.Remove(path);
+        }
+
+        internal void Retry(IEnumerable<string> paths, DateTime now)
+        {
+            foreach (var path in paths)
+            {
+                Pending entry;
+                if (!pending.TryGetValue(path, out entry)) continue;
+                entry.RetrySeconds = Math.Min(30, Math.Max(2, entry.RetrySeconds * 2));
+                entry.RetryAt = now.AddSeconds(entry.RetrySeconds);
+            }
         }
 
         // 长间隔整理只复查少数候选，不反复枚举整个桌面。文件仍在写入时重新计时。
@@ -165,6 +179,7 @@ namespace SoulDesk.DesktopGrid
             foreach (var pair in pending.ToArray())
             {
                 var entry = pair.Value;
+                if (now < entry.RetryAt) continue;
                 try
                 {
                     FileSystemInfo file = Directory.Exists(pair.Key) ? (FileSystemInfo)new DirectoryInfo(pair.Key) : new FileInfo(pair.Key);
@@ -176,11 +191,11 @@ namespace SoulDesk.DesktopGrid
                         entry.Changed = changed;
                         entry.Size = size;
                         entry.Since = now;
+                        entry.RetrySeconds = 0;
                     }
                     else if ((now - entry.Since).TotalSeconds >= seconds)
                     {
                         ready.Add(entry.Item);
-                        pending.Remove(pair.Key);
                     }
                 }
                 catch (IOException) { pending.Remove(pair.Key); }
@@ -249,9 +264,10 @@ namespace SoulDesk.DesktopGrid
             {
                 if (!Directory.Exists(folder))
                     continue;
-                foreach (string item in Directory.EnumerateFileSystemEntries(folder).Take(4097))
+                foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos().Take(4097))
                 {
-                    if (!References.IsLocalPath(item) || Path.GetFileName(item).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
+                    string item = entry.FullName;
+                    if (!References.IsLocalPath(item) || !References.Displayable(item, entry.Attributes))
                         continue;
                     var file = DesktopItem.FromPath(item);
                     file.Shared = References.Equal(folder, shared);
