@@ -14,6 +14,38 @@ namespace SoulDesk.DesktopGrid
         public bool SystemView;
     }
 
+    // 守护进程没有消息循环。两个系统时钟之差只累计睡眠和休眠，不受校时影响。
+    internal sealed class GridClock
+    {
+        private long? suspended;
+        private long graceUntil;
+        internal long ActiveMilliseconds { get; private set; }
+
+        internal bool Poll()
+        {
+            long uptime = (long)Native.GetTickCount64();
+            ulong active;
+            return Sample(uptime, Native.QueryUnbiasedInterruptTime(out active)
+                ? (long)(active / 10000) : uptime - suspended.GetValueOrDefault());
+        }
+
+        internal bool Sample(long uptime, long active)
+        {
+            long sleep = uptime - active;
+            bool resumed = suspended.HasValue && sleep - suspended.Value >= 1000;
+            suspended = sleep;
+            ActiveMilliseconds = active;
+            // 唤醒后给 Explorer 和 WinUI 恢复消息循环的时间，持续无响应仍要交还图标。
+            if (resumed) graceUntil = active + 10000;
+            return resumed;
+        }
+
+        internal bool TimedOut(long last)
+        {
+            return ActiveMilliseconds >= graceUntil && ActiveMilliseconds - last >= 4200;
+        }
+    }
+
     internal sealed class Recovery
     {
         private readonly string root;
@@ -100,11 +132,13 @@ namespace SoulDesk.DesktopGrid
                     return;
                 bool filtered = false;
                 Signal("ready", token);
-                var lastResponse = Stopwatch.StartNew();
-                var lastFrame = Stopwatch.StartNew();
+                var clock = new GridClock();
+                clock.Poll();
+                long lastResponse = clock.ActiveMilliseconds, lastFrame = lastResponse;
                 long previousPulse = pulse == null ? 0 : pulse.Counter;
                 while (ShellDesktop.Matches(lease.Desktop) && !Requested(lease))
                 {
+                    clock.Poll();
                     if (!lease.Owner.Same(WindowIdentity.Read(lease.Owner.Hwnd)))
                         break;
                     // 只有当前引擎提供了已就绪的系统文件视图，才暂时让出原列表。
@@ -128,17 +162,17 @@ namespace SoulDesk.DesktopGrid
                         if (pulse != null && pulse.Counter > previousPulse)
                         {
                             previousPulse = pulse.Counter;
-                            lastFrame.Restart();
+                            lastFrame = clock.ActiveMilliseconds;
                         }
-                        else if (lastFrame.ElapsedMilliseconds >= 4200)
+                        else if (clock.TimedOut(lastFrame))
                         {
                             rendererStalled = true;
                             break;
                         }
                     }
                     if (Native.Responsive(lease.Owner))
-                        lastResponse.Restart();
-                    else if (lastResponse.ElapsedMilliseconds >= 4200)
+                        lastResponse = clock.ActiveMilliseconds;
+                    else if (clock.TimedOut(lastResponse))
                     {
                         stalled = true;
                         break;

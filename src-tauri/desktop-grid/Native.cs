@@ -498,6 +498,8 @@ namespace SoulDesk.DesktopGrid
         }
 
         internal delegate bool WindowVisitor(IntPtr window, IntPtr state);
+        [DllImport("kernel32.dll")] internal static extern ulong GetTickCount64();
+        [DllImport("kernel32.dll")] internal static extern bool QueryUnbiasedInterruptTime(out ulong time);
         [DllImport("user32.dll")] internal static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] internal static extern bool EnumWindows(WindowVisitor callback, IntPtr state);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern IntPtr FindWindowEx(IntPtr parent, IntPtr previous, string type, string title);

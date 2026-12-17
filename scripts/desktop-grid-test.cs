@@ -30,6 +30,7 @@ internal static partial class GridAcceptance
             if (args.Length == 2 && args[0] == "--model")
             {
                 VerifyModel(Path.GetFullPath(args[1]));
+                VerifyGridClock();
                 VerifyRendererModel(Path.Combine(Path.GetFullPath(args[1]), "renderer"));
                 VerifyDropHandoff(Path.Combine(Path.GetFullPath(args[1]), "drop-handoff"));
                 VerifyLargeGrid(Path.Combine(Path.GetFullPath(args[1]), "large-grid"));
@@ -38,7 +39,7 @@ internal static partial class GridAcceptance
                 VerifyShellIdentity(Path.Combine(Path.GetFullPath(args[1]), "shell-identity"));
                 VerifyOrganization(Path.Combine(Path.GetFullPath(args[1]), "organization"));
                 VerifyHostedActions(Path.Combine(Path.GetFullPath(args[1]), "hosted"));
-                Console.WriteLine("PASS grid model, hosted actions, categories, shortcuts, reference order, desktop drop handoff, file exclusions, timed backup, undo, placement, search, renderer ownership, locked replies, large layout, auto-sort retry");
+                Console.WriteLine("PASS grid model, sleep clock, hosted actions, categories, shortcuts, reference order, desktop drop handoff, file exclusions, timed backup, undo, placement, search, renderer ownership, locked replies, large layout, auto-sort retry");
                 return 0;
             }
             if (args.Length == 2 && args[0] == "--native-folder")
@@ -64,7 +65,7 @@ internal static partial class GridAcceptance
             if (args.Length == 3 && args[0] == "--winui-surface")
             {
                 LaunchPrivateDesktop(Path.GetFullPath(args[2]), Path.GetFullPath(args[1]), winui: true);
-                Console.WriteLine("PASS isolated WinUI menus, Shell multi-file drop, reference order, F5 reuse, quick hide, placement, capsule order and shutdown");
+                Console.WriteLine("PASS isolated wake recovery, WinUI menus, Shell multi-file drop, reference order, F5 reuse, quick hide, placement, capsule order and shutdown");
                 return 0;
             }
             if (args.Length >= 3 && args[0] == "--surface-child")
@@ -2904,6 +2905,7 @@ internal static partial class GridAcceptance
             Require(!GridActivation.ShouldResume(restart, isolated: false, canEnable: false),
                 "缺少运行文件或布局损坏时仍尝试恢复");
             nextRun.ResumeIfEnabled();
+            nextRun.ResumeIfEnabled(afterSleep: true);
             Require(!nextRun.Active, "隔离运行不应自动接管桌面");
             nextRun.SetEnabled(false);
             nextRun.Stop(true);
@@ -3374,11 +3376,67 @@ internal static partial class GridAcceptance
         finally { Marshal.ReleaseComObject(link); }
     }
 
+    private static void VerifyGridClock()
+    {
+        var clock = new GridClock();
+        Require(!clock.Poll() && clock.ActiveMilliseconds > 0, "无法读取系统工作时间");
+        clock = new GridClock();
+        Require(!clock.Sample(20000, 10000) && !clock.Sample(24199, 14199) && !clock.TimedOut(10000),
+            "已有休眠历史或正常心跳被当成唤醒或超时");
+        Require(!clock.Sample(24200, 14200) && clock.TimedOut(10000), "常规卡死没有在 4.2 秒触发保护");
+        Require(clock.Sample(3624300, 14300) && !clock.TimedOut(14200), "一小时休眠误计入守护超时");
+        Require(!clock.Sample(3634299, 24299) && !clock.TimedOut(14200), "唤醒宽限不足或重复触发");
+        Require(!clock.Sample(3634300, 24300) && clock.TimedOut(14200) && !clock.TimedOut(24299),
+            "唤醒宽限结束后没有独立判断控制器和渲染器心跳");
+    }
+
+    // 仅在隐藏桌面向本测试窗口发送电源消息。禁用自动计时和实际接管，手动驱动心跳。
+    private static void VerifyGridWake(string root, string renderer)
+    {
+        Directory.CreateDirectory(root);
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var type = typeof(GridApplication);
+        using (var app = new GridApplication(root, false, null, rendererExecutable: renderer, hostRequests: root))
+        {
+            ((System.Windows.Forms.Timer)type.GetField("timer", flags).GetValue(app)).Stop();
+            type.GetField("nextAttach", flags).SetValue(app, DateTime.MaxValue);
+            var owner = (GridControlWindow)type.GetField("owner", flags).GetValue(app);
+            Action wake = () =>
+            {
+                SendListMessage(owner.Handle, 0x218, new IntPtr(0x12), IntPtr.Zero);
+                Require(owner.Resumed, "未接收自动唤醒通知");
+                SendListMessage(owner.Handle, 0x218, new IntPtr(7), IntPtr.Zero);
+                type.GetMethod("Tick", flags).Invoke(app, new object[] { null, EventArgs.Empty });
+                Require(!owner.Resumed, "重复的唤醒通知未合并");
+            };
+            wake();
+            Require(!app.Active, "没有保存启用选择时唤醒接管了桌面");
+            GridActivation.Save(root, true);
+            app.ResumeIfEnabled();
+            type.GetField("enabled", flags).SetValue(app, true);
+            app.ToggleVisibility();
+            Require(!app.ShouldReconnect(true, DateTime.UtcNow) && app.ShouldReconnect(false, DateTime.UtcNow),
+                "常规守护退出与 Explorer 重建的策略混淆");
+            app.ResumeIfEnabled(afterSleep: true);
+            Require(app.Phase == "attached" && app.QuickHidden && app.ShouldReconnect(true, DateTime.UtcNow) &&
+                !app.ShouldReconnect(true, DateTime.UtcNow.AddSeconds(91)), "唤醒改写了显隐或没有限时重连");
+            app.Stop(false);
+            wake();
+            Require(app.Phase == "attaching", "守护已退出时，迟到的唤醒通知未恢复启用选择");
+            app.SetEnabled(false);
+            wake();
+            Require(!app.Active && !app.ShouldReconnect(true, DateTime.UtcNow) && !GridActivation.Saved(root),
+                "主动暂停没有取消唤醒重连");
+            app.Stop(true);
+        }
+    }
+
     private static void VerifyWinUISurface(string root, string renderer)
     {
         Native.DpiAware();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        VerifyGridWake(Path.Combine(root, "wake"), renderer);
         string mapped = Path.Combine(root, "fixtures", "mapping");
         Directory.CreateDirectory(mapped);
         File.WriteAllText(Path.Combine(mapped, "mapped-grid-probe.txt"), "mapping probe");

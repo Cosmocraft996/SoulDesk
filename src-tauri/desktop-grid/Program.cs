@@ -175,6 +175,7 @@ namespace SoulDesk.DesktopGrid
         private ShellDesktop shell;
         private Process guard;
         private GridLease lease;
+        private readonly GridClock clock = new GridClock();
         private Stopwatch preparing;
         private bool enabled, desired, exiting, waitingForHost, rebuilding, reattachOnDetach, threadExited;
         private bool organizing;
@@ -389,11 +390,24 @@ namespace SoulDesk.DesktopGrid
             manager.RefreshState();
         }
 
-        internal void ResumeIfEnabled()
+        internal void ResumeIfEnabled(bool afterSleep = false)
         {
-            if (Active || lease != null || !GridActivation.ShouldResume(root, Isolated, CanEnable)) return;
+            if (exiting || !GridActivation.ShouldResume(root, Isolated, CanEnable)) return;
+            if (afterSleep)
+            {
+                // 守护可能先于电源通知退出，也可能还在交还图标。健康会话只预留重连时间。
+                reconnectUntil = DateTime.UtcNow.AddSeconds(90);
+                if (preparing != null) preparing.Restart();
+            }
+            if (Active || lease != null) return;
             desired = true;
             Status = "正在恢复桌面格子";
+        }
+
+        internal bool ShouldReconnect(bool sameDesktop, DateTime now)
+        {
+            // 已经接管过的同一桌面也可能在唤醒期间失去守护。窗口期外仍按故障交还。
+            return reattachOnDetach || (desired && (!sameDesktop || now < reconnectUntil));
         }
 
         internal void SetEnabled(bool value)
@@ -652,6 +666,11 @@ namespace SoulDesk.DesktopGrid
                 ExitAfterHistoryCloses();
                 return;
             }
+            if (Hosted && !Isolated && !exiting && (clock.Poll() || owner.Resumed))
+            {
+                owner.Resumed = false;
+                ResumeIfEnabled(afterSleep: true);
+            }
             if (settingsRenderer != null)
             {
                 if (settingsRenderer.Exited)
@@ -725,8 +744,7 @@ namespace SoulDesk.DesktopGrid
                 bool guardExited = guard.HasExited;
                 if (!sameDesktop || guardExited)
                 {
-                    bool retry = !enabled && desired && DateTime.UtcNow < reconnectUntil;
-                    bool shouldResume = reattachOnDetach || (desired && !sameDesktop) || retry;
+                    bool shouldResume = ShouldReconnect(sameDesktop, DateTime.UtcNow);
                     ReleaseDesktopSurfaces();
                     if (sameDesktop && !recovery.Signaled("done", lease.Token))
                     {
@@ -741,7 +759,7 @@ namespace SoulDesk.DesktopGrid
                     enabled = false;
                     desired = shouldResume;
                     reattachOnDetach = false;
-                    if (shouldResume && !retry)
+                    if (shouldResume && DateTime.UtcNow >= reconnectUntil)
                         reconnectUntil = DateTime.UtcNow.AddSeconds(90);
                     nextAttach = DateTime.UtcNow.AddMilliseconds(1600);
                     Status = shouldResume ? "正在等待 Explorer 恢复" : "Windows 桌面图标正在显示";
@@ -1409,7 +1427,7 @@ namespace SoulDesk.DesktopGrid
     {
         private readonly Action search, visibility;
         private int searchId, visibilityId;
-        internal bool WallpaperChanged;
+        internal bool WallpaperChanged, Resumed;
         internal bool SearchRegistered { get { return searchId != 0; } }
         internal bool VisibilityRegistered { get { return visibilityId != 0; } }
 
@@ -1447,6 +1465,9 @@ namespace SoulDesk.DesktopGrid
 
         protected override void WndProc(ref Message message)
         {
+            // WM_POWERBROADCAST 的自动唤醒和用户唤醒可能连续到达，留到下一次心跳处理。
+            if (message.Msg == 0x0218 && (message.WParam == new IntPtr(0x12) || message.WParam == new IntPtr(7)))
+                Resumed = true;
             // 桌面背景或系统颜色改变。仅标记，合并同一轮通知后再读取一次。
             if (message.Msg == 0x15 || (message.Msg == 0x1A && message.WParam == new IntPtr(0x14)))
                 WallpaperChanged = true;
