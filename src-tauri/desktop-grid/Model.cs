@@ -517,11 +517,40 @@ namespace SoulDesk.DesktopGrid
             tabs.Insert(to, item);
         }
 
-        internal GridPosition Position(string topology, string box, IEnumerable<string> screens)
+        // 主屏位置沿用原布局格式。独立键只取决于这块屏幕，不含副屏、工作区或缩放。
+        private static string PrimaryKey(string monitor)
+        {
+            using (var hash = SHA256.Create())
+                return "primary:" + Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(monitor)));
+        }
+
+        internal Dictionary<string, GridPosition> PrimaryPositions(string monitor)
+        {
+            Dictionary<string, GridPosition> positions;
+            if (Layouts.TryGetValue(PrimaryKey(monitor), out positions)) return positions;
+
+            // 旧版只按整套屏幕保存。先选主屏记录最完整的一套，再补缺少的格子。
+            // 同样完整时固定顺序，避免换副屏时切换来源。只读预览和热插拔不写入布局。
+            positions = new Dictionary<string, GridPosition>();
+            foreach (var profile in Layouts.OrderByDescending(pair => pair.Value.Values.Count(pos => pos.Monitor == monitor))
+                .ThenBy(pair => pair.Key, StringComparer.Ordinal))
+                foreach (var item in profile.Value)
+                    if (item.Value.Monitor == monitor && !positions.ContainsKey(item.Key))
+                        positions.Add(item.Key, item.Value);
+            return positions;
+        }
+
+        internal GridPosition Position(string topology, string box, IEnumerable<string> screens,
+            Dictionary<string, GridPosition> primary = null)
         {
             Dictionary<string, GridPosition> profile;
-            GridPosition result;
-            if (Layouts.TryGetValue(topology, out profile) && profile.TryGetValue(box, out result))
+            GridPosition result = null, shared;
+            if (Layouts.TryGetValue(topology, out profile)) profile.TryGetValue(box, out result);
+            // 当前组合中明确放在副屏上的格子仍回到副屏。
+            if (primary != null && primary.TryGetValue(box, out shared) &&
+                (result == null || result.Monitor == shared.Monitor))
+                return shared;
+            if (result != null)
                 return result;
 
             // 暂无当前组合的布局时找一个仍连接的屏幕，避免覆盖拔屏前的位置。
@@ -531,16 +560,24 @@ namespace SoulDesk.DesktopGrid
                 .FirstOrDefault(position => position != null && screenIds.Contains(position.Monitor));
         }
 
-        internal void Place(string topology, string box, GridPosition position)
+        internal void Place(string topology, string box, GridPosition position, string primary = null)
         {
+            // 首次手动移到副屏时也保留原主屏位置，拔屏后可直接恢复。
+            string key = primary == null ? null : PrimaryKey(primary);
+            if (key != null)
+            {
+                var shared = PrimaryPositions(primary);
+                if (position.Monitor == primary) shared[box] = position;
+                if (shared.Count != 0) Layouts[key] = shared;
+            }
             Dictionary<string, GridPosition> profile;
             if (!Layouts.TryGetValue(topology, out profile))
-            {
-                if (Layouts.Count == 64)
-                    Layouts.Remove(Layouts.Keys.OrderBy(key => key, StringComparer.Ordinal).First());
                 Layouts[topology] = profile = new Dictionary<string, GridPosition>();
-            }
             profile[box] = position;
+            while (Layouts.Count > 64)
+                Layouts.Remove(Layouts.Keys.Where(id => id != key && id != topology)
+                    .OrderBy(id => id.StartsWith("primary:", StringComparison.Ordinal))
+                    .ThenBy(id => id, StringComparer.Ordinal).First());
         }
 
         internal static bool Matches(GridTab tab, string name)

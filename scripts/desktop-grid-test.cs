@@ -31,6 +31,7 @@ internal static partial class GridAcceptance
             {
                 VerifyModel(Path.GetFullPath(args[1]));
                 VerifyGridClock();
+                VerifySharedPrimary(Path.Combine(Path.GetFullPath(args[1]), "shared-primary"));
                 VerifyRendererModel(Path.Combine(Path.GetFullPath(args[1]), "renderer"));
                 VerifyDropHandoff(Path.Combine(Path.GetFullPath(args[1]), "drop-handoff"));
                 VerifyLargeGrid(Path.Combine(Path.GetFullPath(args[1]), "large-grid"));
@@ -39,7 +40,7 @@ internal static partial class GridAcceptance
                 VerifyShellIdentity(Path.Combine(Path.GetFullPath(args[1]), "shell-identity"));
                 VerifyOrganization(Path.Combine(Path.GetFullPath(args[1]), "organization"));
                 VerifyHostedActions(Path.Combine(Path.GetFullPath(args[1]), "hosted"));
-                Console.WriteLine("PASS grid model, sleep clock, hosted actions, categories, shortcuts, reference order, desktop drop handoff, file exclusions, timed backup, undo, placement, search, renderer ownership, locked replies, large layout, auto-sort retry");
+                Console.WriteLine("PASS grid model, sleep clock, shared primary layout, hosted actions, categories, shortcuts, reference order, desktop drop handoff, file exclusions, timed backup, undo, placement, search, renderer ownership, locked replies, large layout, auto-sort retry");
                 return 0;
             }
             if (args.Length == 2 && args[0] == "--native-folder")
@@ -1685,6 +1686,63 @@ internal static partial class GridAcceptance
         damaged.Recover("layout-recover-timed", candidates.First().Id);
         Require(!damaged.NeedsRecovery && !damaged.State.IncludePublic && !damaged.State.SearchIndexed &&
             damaged.State.Boxes.Single().Current().Name == "变更3", "未能用定时快照安全恢复损坏的布局");
+    }
+
+    private static void VerifySharedPrimary(string root)
+    {
+        Directory.CreateDirectory(root);
+        var main = new GridDisplayInfo { Id = "内屏", Primary = true, Scale = 150, Work = new Rectangle(0, 0, 2560, 1528) };
+        var home = new GridDisplayInfo { Id = "家", Scale = 150, Work = new Rectangle(-2560, 0, 2560, 1368) };
+        var office = new GridDisplayInfo { Id = "公司", Work = new Rectangle(2560, 0, 1920, 1040) };
+        var store = new GridStore(root);
+        store.Change(state =>
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                var box = state.Add("格子" + i, null);
+                state.Place("B", box.Id, new GridPosition { Monitor = main.Id, Width = 314, Height = 450,
+                    X = .50 + .24 * (i % 3), Y = i < 3 ? .03 : .87 });
+                // 排在最前的旧组合只有四个位置，首格与完整布局的右上格重叠。
+                if (i < 4) state.Place("A", box.Id, new GridPosition { Monitor = main.Id, X = .98, Y = .03 });
+            }
+        });
+        Func<GridState, string, GridDisplayInfo[], GridRenderBox[]> plan = (state, key, screens) =>
+            GridLayout.Place(state, screens, key, new Dictionary<string, Rectangle>(), "move");
+        Func<GridRenderBox, Rectangle> bounds = b => new Rectangle(b.X, b.Y, b.Width, b.Height);
+        var original = LocalJson.Encode(store.State);
+        var baseline = plan(store.State, "B", new[] { main, office }).Select(bounds).ToArray();
+        var current = plan(store.State, "A", new[] { home, main });
+        Require(baseline.Distinct().Count() == 6 && baseline.All(r => r.Width == 471 && r.Height == 675 &&
+            baseline.Count(other => r.IntersectsWith(other)) == 1) && current.Select(bounds).SequenceEqual(baseline) &&
+            plan(store.State, "单屏", new[] { main }).Select(bounds).SequenceEqual(baseline) &&
+            original.SequenceEqual(LocalJson.Encode(store.State)), "切换副屏混用旧位置、改变尺寸或写入了回落布局");
+
+        string first = current[0].Box.Id;
+        using (var renderer = new GridRendererSession(root))
+        {
+            renderer.Publish(current, new string[0], true, displays: new[] { home, main });
+            var dir = Directory.GetDirectories(root, "deskbox-renderer-*").Single();
+            var frame = LocalJson.Read<GridRenderState>(Path.Combine(dir, "state.json"));
+            LocalJson.Write(Path.Combine(dir, "request.json"), new GridRenderRequest {
+                Version = frame.Version, Session = frame.Session, Revision = frame.Revision, Id = GridState.NewId(),
+                Action = "resize", Box = first, Bounds = new GridRenderBounds { Width = 450, Height = 600 } });
+            Require(renderer.ApplyRequest(store, "A", (box, rect) => new GridPosition {
+                Monitor = main.Id, Width = main.Logical(rect.Width), Height = main.Logical(rect.Height) }),
+                "主屏缩放请求失败");
+        }
+        var saved = new GridStore(root).State;
+        var resized = plan(saved, "B", new[] { main, office }).Select(bounds).ToArray();
+        Require(resized[0] == new Rectangle(0, 0, 450, 600) && resized.Skip(1).SequenceEqual(baseline.Skip(1)) &&
+            plan(saved, "单屏", new[] { main }).Select(bounds).SequenceEqual(resized), "重开后主屏编辑没有跨组合生效");
+        saved.Place("B", first, new GridPosition { Monitor = office.Id, Width = 350, Height = 200 }, main.Id);
+        Require(plan(saved, "B", new[] { main, office })[0].Display == office &&
+            bounds(plan(saved, "单屏", new[] { main })[0]) == resized[0], "主动移到副屏或拔屏恢复主屏位置失败");
+        var arranged = GridLayout.Place(saved, new[] { home, main }, "A", new Dictionary<string, Rectangle>(), "move", true);
+        GridLayout.Save(saved, arranged, "A", false);
+        Require(plan(saved, "单屏", new[] { main }).Select(bounds).SequenceEqual(arranged.Select(bounds)) &&
+            plan(saved, "B", new[] { main, office })[0].Display == office, "自动排布没有共享主屏布局或覆盖了副屏");
+        saved.RemoveBox(first);
+        saved.Validate();
     }
 
     private static void VerifyDisplayPlan()

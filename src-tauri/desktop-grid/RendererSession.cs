@@ -490,7 +490,12 @@ namespace SoulDesk.DesktopGrid
             return true;
         }
 
-        private static bool ApplyPosition(GridStore store, GridRenderRequest request, string topology,
+        private string PrimaryMonitor()
+        {
+            return state.Displays.Where(display => display.Primary).Select(display => display.Id).FirstOrDefault();
+        }
+
+        private bool ApplyPosition(GridStore store, GridRenderRequest request, string topology,
             Func<GridBox, Rectangle, GridPosition> locate)
         {
             var box = store.State.Boxes.SingleOrDefault(item => item.Id == request.Box);
@@ -501,7 +506,7 @@ namespace SoulDesk.DesktopGrid
             var position = locate(box, new Rectangle(bounds.X, bounds.Y, bounds.Width, bounds.Height));
             store.Change(next =>
             {
-                next.Place(topology, box.Id, position);
+                next.Place(topology, box.Id, position, PrimaryMonitor());
                 if (request.Action == "resize" && request.CapsuleWidth.HasValue)
                     next.Boxes.Single(item => item.Id == box.Id).CapsuleWidth = request.CapsuleWidth;
             });
@@ -621,7 +626,7 @@ namespace SoulDesk.DesktopGrid
             return enabled;
         }
 
-        private static bool ApplyMoveMany(GridStore store, GridMoveRequest[] moves, string topology,
+        private bool ApplyMoveMany(GridStore store, GridMoveRequest[] moves, string topology,
             Func<GridBox, Rectangle, GridPosition> locate)
         {
             if (!store.State.CoordinatedMove || moves == null || moves.Length < 2 || moves.Length > 64 ||
@@ -636,9 +641,10 @@ namespace SoulDesk.DesktopGrid
                     throw new InvalidOperationException("参与联动的格子已变更，请重新拖动。");
                 positions.Add(box.Id, locate(box, new Rectangle(bounds.X, bounds.Y, bounds.Width, bounds.Height)));
             }
+            string primary = PrimaryMonitor();
             store.Change(state =>
             {
-                foreach (var position in positions) state.Place(topology, position.Key, position.Value);
+                foreach (var position in positions) state.Place(topology, position.Key, position.Value, primary);
             }, true);
             return true;
         }

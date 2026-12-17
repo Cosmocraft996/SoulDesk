@@ -1198,8 +1198,10 @@ namespace SoulDesk.DesktopGrid
 
         internal void Place(GridBox box, Rectangle rectangle)
         {
-            var position = PositionForBounds(box, rectangle);
-            Edit(state => state.Place(topology, box.Id, position));
+            if (topology != Topology()) return;
+            string primary = Native.MonitorId(Screen.PrimaryScreen);
+            var position = PositionForBounds(box, rectangle, primary);
+            Edit(state => state.Place(topology, box.Id, position, primary));
         }
 
         private GridPosition PositionForRenderer(GridBox box, Rectangle rectangle)
@@ -1266,7 +1268,7 @@ namespace SoulDesk.DesktopGrid
             RefreshAfterSettings();
         }
 
-        private GridPosition PositionForBounds(GridBox box, Rectangle rectangle)
+        private GridPosition PositionForBounds(GridBox box, Rectangle rectangle, string primary)
         {
             var screen = Screen.FromPoint(new Point(rectangle.Left + rectangle.Width / 2,
                 rectangle.Top + Math.Min(rectangle.Height / 2, 28)));
@@ -1288,7 +1290,8 @@ namespace SoulDesk.DesktopGrid
             }
             x = Math.Max(work.Left, Math.Min(x, work.Right - rectangle.Width));
             y = Math.Max(work.Top, Math.Min(y, work.Bottom - rectangle.Height));
-            var prior = Store.State.Position(topology, box.Id, Screens().Select(Native.MonitorId));
+            var prior = Store.State.Position(topology, box.Id, Screens().Select(Native.MonitorId),
+                Store.State.PrimaryPositions(primary));
             int height = box.Collapsed ? prior == null ? 255 : prior.Height : Native.Unscale(screen, rectangle.Height);
             return new GridPosition {
                 Monitor = Native.MonitorId(screen), X = Fraction(x - work.Left, work.Width - rectangle.Width),

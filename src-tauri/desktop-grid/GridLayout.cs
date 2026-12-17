@@ -13,6 +13,7 @@ namespace SoulDesk.DesktopGrid
         {
             if (screens.Length == 0) return new GridRenderBox[0];
             var primary = screens.FirstOrDefault(screen => screen.Primary) ?? screens[0];
+            var shared = state.PrimaryPositions(primary.Id);
             var ids = screens.Select(screen => screen.Id).ToArray();
             var occupied = screens.ToDictionary(screen => screen, screen => new List<Rectangle>());
             var planned = new Dictionary<string, GridRenderBox>();
@@ -20,9 +21,9 @@ namespace SoulDesk.DesktopGrid
             int defaultWidth = GridPreferences.Integer(state, "DefaultWidgetWidth", 324);
             foreach (var box in state.Boxes)
             {
-                var pos = state.Position(topology, box.Id, ids);
                 var binding = box.BoundMonitor;
                 var bound = binding == "@primary" ? primary : screens.FirstOrDefault(screen => screen.Id == binding);
+                var pos = state.Position(topology, box.Id, ids, binding == null || bound == primary ? shared : null);
                 bool offline = binding != null && bound == null;
                 if (pos == null && offline)
                     pos = state.Position(topology, box.Id, new[] { binding });
@@ -86,6 +87,7 @@ namespace SoulDesk.DesktopGrid
 
         internal static void Save(GridState state, GridRenderBox[] plan, string topology, bool bind)
         {
+            string primary = plan.Where(item => item.Display.Primary).Select(item => item.Display.Id).FirstOrDefault();
             foreach (var item in plan.Where(entry => !entry.Box.Hidden && !entry.Offline))
             {
                 var box = state.Boxes.Single(entry => entry.Id == item.Box.Id);
@@ -96,7 +98,7 @@ namespace SoulDesk.DesktopGrid
                     Monitor = item.Display.Id, X = (double)(item.X - work.Left) / Math.Max(1, work.Width - item.Width),
                     Y = (double)(item.Y - work.Top) / Math.Max(1, work.Height - item.Height),
                     Width = Math.Max(144, item.LogicalWidth), Height = Math.Max(80, item.LogicalHeight)
-                });
+                }, primary);
             }
         }
     }
