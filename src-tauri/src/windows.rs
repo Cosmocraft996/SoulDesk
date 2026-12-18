@@ -1985,11 +1985,15 @@ pub(crate) fn open_notification_source(app: &AppHandle, id: &str) -> AppResult<(
         show_instance(app, id)
     }
 }
-pub fn show_panel_on_hover(app: &AppHandle) -> AppResult<bool> {
-    let Some(edge) = desktop_edge::handle().or_else(|| {
+fn edge_handle(app: &AppHandle) -> Option<usize> {
+    desktop_edge::handle().or_else(|| {
         app.get_webview_window("edge")
             .and_then(|w| native::handle(&w).ok())
-    }) else {
+    })
+}
+
+pub fn show_panel_on_hover(app: &AppHandle) -> AppResult<bool> {
+    let Some(edge) = edge_handle(app) else {
         return Ok(false);
     };
     if hidden(app)? || scene_is_foreground(panel_scene()) || !edge_visible(edge) {
@@ -2564,8 +2568,9 @@ fn show_edge(app: &AppHandle, settings: &Preferences) -> AppResult<usize> {
     let edge = edge_window(app)?;
     place_edge(&edge, area, settings.edge_style, settings.edge)?;
     emit_edge(app, "edge", settings.edge_style, settings.edge)?;
-    native::show(&edge)?;
-    native::handle(&edge)
+    let raw = native::handle(&edge)?;
+    native::sync_edge_layer(raw, true)?;
+    Ok(raw)
 }
 
 pub fn edge_window(app: &AppHandle) -> AppResult<WebviewWindow> {
@@ -3738,6 +3743,11 @@ pub fn monitor_changes(app: &AppHandle) -> AppResult<()> {
     if changed {
         app.state::<Core>().assistant.monitor_changed(app)?;
         repair(app)?;
+    }
+    if let Some(edge) = edge_handle(app) {
+        if let Err(error) = native::sync_edge_layer(edge, false) {
+            app.state::<Core>().report(error);
+        }
     }
     if let Some(panel) = app.get_webview_window("panel") {
         if let Err(error) =

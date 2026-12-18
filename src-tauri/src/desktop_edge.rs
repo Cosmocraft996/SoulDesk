@@ -105,7 +105,7 @@ pub(crate) fn place(app: &AppHandle, visual: Visual, show: bool) -> AppResult<()
                 });
             }
             if show {
-                unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                desktop_native::sync_edge_layer(raw, true)?;
             }
             return Ok(());
         }
@@ -182,7 +182,7 @@ fn create(app: AppHandle, visual: Visual, show: bool) -> AppResult<()> {
         });
         HANDLE.store(hwnd as usize, Ordering::Release);
         if show {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            desktop_native::sync_edge_layer(hwnd as usize, true)?;
         }
     }
     Ok(())

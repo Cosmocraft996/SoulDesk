@@ -780,6 +780,47 @@ fn is_topmost(h: HWND) -> bool {
     unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 }
 }
 
+fn edge_obstructed(edge: HWND) -> Result<bool, String> {
+    if !is_topmost(edge) {
+        return Ok(true);
+    }
+    // 同为置顶窗口时，后打开的应用仍可能挡住挂件。网页入口的子窗口也算命中。
+    let mut rect = RECT::default();
+    unsafe {
+        if GetWindowRect(edge, &mut rect) == 0 {
+            return Err(winerr("读取侧边挂件位置失败"));
+        }
+        let hit = WindowFromPoint(POINT {
+            x: rect.left + (rect.right - rect.left) / 2,
+            y: rect.top + (rect.bottom - rect.top) / 2,
+        });
+        let root = GetAncestor(hit, GA_ROOT);
+        Ok(!root.is_null()
+            && root != edge
+            && !matches!(class(root).as_str(), "#32768" | "tooltips_class32"))
+    }
+}
+
+pub(crate) fn sync_edge_layer(raw: usize, show: bool) -> Result<(), String> {
+    let edge = raw as HWND;
+    // 巡检只能调整可见入口的层级，不能把展开面板时隐藏的挂件重新显示出来。
+    if !show
+        && (!owned_alive(raw) || unsafe { IsWindowVisible(edge) } == 0 || !edge_obstructed(edge)?)
+    {
+        return Ok(());
+    }
+    let flags = if show { SWP_SHOWWINDOW } else { 0 };
+    move_to_slot(edge, HWND_TOPMOST, flags)?;
+    // 层级请求返回成功后，窗口消息仍可能改写结果。与面板一样只补一次，挂件始终不激活。
+    if !is_topmost(edge) {
+        move_to_slot(edge, HWND_TOPMOST, flags | SWP_NOSENDCHANGING)?;
+        if !is_topmost(edge) {
+            return Err("侧边挂件未能恢复置顶".into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn panel_is_topmost(window: &WebviewWindow) -> Result<bool, String> {
     Ok(is_topmost(handle(window)? as HWND))
 }
@@ -907,10 +948,10 @@ unsafe extern "system" fn keep_panel_order(
     DefSubclassProc(hwnd, message, wparam, lparam)
 }
 
-fn move_panel_to_slot(panel: HWND, after: HWND, flags: SET_WINDOW_POS_FLAGS) -> Result<(), String> {
+fn move_to_slot(window: HWND, after: HWND, flags: SET_WINDOW_POS_FLAGS) -> Result<(), String> {
     if unsafe {
         SetWindowPos(
-            panel,
+            window,
             after,
             0,
             0,
@@ -920,7 +961,7 @@ fn move_panel_to_slot(panel: HWND, after: HWND, flags: SET_WINDOW_POS_FLAGS) -> 
         )
     } == 0
     {
-        return Err(winerr("调整面板层级失败"));
+        return Err(winerr("调整侧栏窗口层级失败"));
     }
     Ok(())
 }
@@ -933,7 +974,7 @@ fn place_panel_above_desktop(panel: HWND) -> Result<(), String> {
         } else {
             after
         };
-        move_panel_to_slot(panel, after, SWP_NOSENDCHANGING)?;
+        move_to_slot(panel, after, SWP_NOSENDCHANGING)?;
     }
     Ok(())
 }
@@ -952,14 +993,14 @@ pub fn set_panel_layer(
                 if foreground {
                     RemoveWindowSubclass(panel, Some(keep_panel_order), PANEL_ORDER_SUBCLASS);
                     (|| {
-                        move_panel_to_slot(panel, HWND_TOPMOST, 0)?;
+                        move_to_slot(panel, HWND_TOPMOST, 0)?;
                         if !is_topmost(panel) {
                             // 显式打开允许尝试激活目标，再重新申请置顶。
                             if activate_on_retry {
                                 SetForegroundWindow(panel);
                             }
                             // 窗口消息可能改写第一次请求。仅在实际仍未置顶时绕过该消息补一次。
-                            move_panel_to_slot(panel, HWND_TOPMOST, SWP_NOSENDCHANGING)?;
+                            move_to_slot(panel, HWND_TOPMOST, SWP_NOSENDCHANGING)?;
                         }
                         verify_attachment(panel, true)
                     })()
@@ -1186,10 +1227,13 @@ impl Drop for HiddenWindow {
 #[cfg(test)]
 impl HiddenWindow {
     fn new(extra: u32) -> Self {
+        Self::with_class(extra, "STATIC")
+    }
+    fn with_class(extra: u32, class: &str) -> Self {
         let h = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | extra,
-                wide("STATIC").as_ptr(),
+                wide(class).as_ptr(),
                 wide("SoulDesk hidden native test").as_ptr(),
                 WS_POPUP,
                 0,
@@ -1205,6 +1249,50 @@ impl HiddenWindow {
         assert!(!h.is_null());
         Self(h)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn edge_monitor_leaves_hidden_entry_alone() {
+    let edge = HiddenWindow::new(WS_EX_NOACTIVATE);
+    sync_edge_layer(edge.0 as usize, false).unwrap();
+    assert_eq!(unsafe { IsWindowVisible(edge.0) }, 0);
+    assert!(!is_topmost(edge.0));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "需要交互式 Windows 桌面，短暂显示两个不激活的测试窗口"]
+fn edge_recovers_after_demotion_and_topmost_overlap_without_focus() {
+    // WindowFromPoint 会穿透静态文本控件，使用可命中的窗口模拟挂件和遮挡窗口。
+    let edge = HiddenWindow::with_class(WS_EX_NOACTIVATE | WS_EX_TOPMOST, "BUTTON");
+    let other = HiddenWindow::with_class(WS_EX_NOACTIVATE | WS_EX_TOPMOST, "BUTTON");
+    let raw = edge.0 as usize;
+    let before = foreground();
+    sync_edge_layer(raw, true).unwrap();
+    assert!(is_topmost(edge.0));
+    assert!(!edge_obstructed(edge.0).unwrap());
+    move_to_slot(edge.0, HWND_NOTOPMOST, 0).unwrap();
+    assert!(!is_topmost(edge.0));
+    // 模拟普通的层级请求被窗口消息拦截，验证回读后能恢复。
+    unsafe {
+        assert_ne!(
+            SetWindowSubclass(edge.0, Some(keep_panel_order), PANEL_ORDER_SUBCLASS, 0),
+            0
+        );
+    }
+    sync_edge_layer(raw, false).unwrap();
+    assert!(is_topmost(edge.0));
+    unsafe {
+        RemoveWindowSubclass(edge.0, Some(keep_panel_order), PANEL_ORDER_SUBCLASS);
+    }
+
+    move_to_slot(other.0, HWND_TOPMOST, SWP_SHOWWINDOW).unwrap();
+    assert!(is_topmost(edge.0));
+    assert!(edge_obstructed(edge.0).unwrap());
+    sync_edge_layer(raw, false).unwrap();
+    assert!(!edge_obstructed(edge.0).unwrap());
+    assert_eq!(foreground(), before);
 }
 
 #[cfg(test)]
